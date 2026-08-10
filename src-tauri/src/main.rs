@@ -28,7 +28,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use once_cell::sync::Lazy;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::mpsc;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -36,11 +35,14 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 #[cfg(windows)]
-use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::System::SystemInformation::GetTickCount;
+#[cfg(windows)]
+use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+#[cfg(windows)]
+use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+#[cfg(windows)]
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
 
-mod browser_detector;
-use browser_detector::BrowserDetector;
-static BROWSER_DETECTOR: Lazy<BrowserDetector> = Lazy::new(|| BrowserDetector::new());
 static OVERLAY_OPEN: Lazy<std::sync::atomic::AtomicBool> = Lazy::new(|| std::sync::atomic::AtomicBool::new(false));
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const DELAY_TIMEOUT_KEY: &str = "delayTimeOutAtTimeOfChange";
@@ -66,9 +68,39 @@ static PROTECTION_STOP: Lazy<Mutex<Option<Arc<AtomicBool>>>> = Lazy::new(|| Mute
 static CURRENT_PAGE: Lazy<Mutex<String>> = Lazy::new(|| Mutex::new(String::new()));
 static BLOCK_DATA_CACHE: Lazy<Mutex<Option<Map<String, Value>>>> = Lazy::new(|| Mutex::new(None));
 static SAVED_PREFERENCES_CACHE: Lazy<Mutex<Option<Map<String, Value>>>> = Lazy::new(|| Mutex::new(None));
+static KNOWN_BROWSERS: Lazy<HashSet<String>> = Lazy::new(|| {
+    [
+        "chrome.exe",
+        "firefox.exe",
+        "msedge.exe",
+        "iexplore.exe",
+        "opera.exe",
+        "brave.exe",
+        "vivaldi.exe",
+        "safari.exe",
+        "tor.exe",
+        "waterfox.exe",
+        "palemoon.exe",
+        "seamonkey.exe",
+        "yandex.exe",
+        "maxthon.exe",
+        "ucbrowser.exe",
+        "360chrome.exe",
+        "duckduckgo.exe",
+        "chromium.exe",
+        "edge.exe",
+        "arc.exe",
+        "avgbrowser.exe",
+        "chrome_proxy.exe",
+        "opera_gx.exe",
+        "shift.exe",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect::<HashSet<String>>()
+});
 static UNSUPPORTED_BROWSER_PROCS: Lazy<HashSet<String>> = Lazy::new(|| {
-    BROWSER_DETECTOR
-        .known_browsers
+    KNOWN_BROWSERS
         .iter()
         .map(|b| b.to_lowercase())
         .filter(|p| p != "chrome.exe" && p != "msedge.exe")
@@ -76,7 +108,7 @@ static UNSUPPORTED_BROWSER_PROCS: Lazy<HashSet<String>> = Lazy::new(|| {
 });
 
 static VPN_EXT_CACHE: Lazy<Mutex<Option<(Vec<serde_json::Value>, std::time::Instant)>>> = Lazy::new(|| Mutex::new(None));
-const VPN_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(45);
+const VPN_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(90);
 
 static VPN_WORKER_HANDLE: Lazy<Mutex<Option<std::thread::JoinHandle<()>>>> = Lazy::new(|| Mutex::new(None));
 static VPN_WORKER_STOP: Lazy<Mutex<Option<Arc<AtomicBool>>>> = Lazy::new(|| Mutex::new(None));
@@ -100,7 +132,11 @@ const PROTECTED_SYSTEM_APPS : [(&str, &[&str]); 3] = [
 const TASK_NAME: &str = "Eagle Task Schedule";
 const HOSTS_PATH: &str = r"C:\Windows\System32\drivers\etc\hosts";
 const DELAY_SETTINGS: &str = "delayTimeOut";
+const ONE_SHOT_TEST_DELAY_MS: u64 = 30_000;
+const ENABLE_ONE_SHOT_TEST_DELAY: bool = true;
 const UNINSTALL_OVERLAY_DISPLAY: &str = "Uninstaller";
+const DISABLE_OVERLAY_FOR_TESTING: bool = false;
+static ONE_SHOT_TEST_DELAY_USED: Lazy<AtomicBool> = Lazy::new(|| AtomicBool::new(false));
 
 const RUN_VALUE_NAME: &str = "EagleBlocker";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -535,37 +571,28 @@ async fn enable_safe_search(app_handle: tauri::AppHandle) -> Result<bool, String
     Ok(true)
 }
 
-static WINDOW_TITLE_SCRIPT: Lazy<String> = Lazy::new(|| {
-    r#"
-Add-Type @"
-    using System;
-    using System.Runtime.InteropServices;
-    using System.Text;
-    public class Win32 {
-        [DllImport("user32.dll")]
-        public static extern IntPtr GetForegroundWindow();
-        [DllImport("user32.dll")]
-        public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
-    }
-"@
-$hwnd = [Win32]::GetForegroundWindow()
-$title = New-Object System.Text.StringBuilder 256
-[Win32]::GetWindowText($hwnd, $title, 256)
-$title.ToString()
-"#.to_string()
-});
-
 fn get_active_window_title_fast() -> Result<String, String> {
-    let output = run_hidden_output("powershell", &[
-        "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", 
-        "-Command", &WINDOW_TITLE_SCRIPT
-    ]).map_err(|e| format!("powershell spawn failed: {}", e))?;
+    #[cfg(windows)]
+    {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.0.is_null() {
+                return Ok(String::new());
+            }
 
-    if output.status.success() {
-        let title = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        Ok(title)
-    } else {
-        Err("Failed to get active window title".into())
+            let mut buf = [0u16; 512];
+            let len = GetWindowTextW(hwnd, &mut buf);
+            if len <= 0 {
+                return Ok(String::new());
+            }
+
+            let title = String::from_utf16_lossy(&buf[..len as usize]).trim().to_string();
+            return Ok(title);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Active window title check is only supported on Windows".into())
     }
 }
 
@@ -576,7 +603,10 @@ fn check_active_window_for_flags() -> Result<bool, String> {
         "eagleblocker uninstall",
         "task manager",
         "task scheduler", 
-        "apps & features"
+        "apps & features",
+        "installed apps",
+        "programs and features",
+        "add or remove programs"
     ];
 
     let title = get_active_window_title_fast()?;
@@ -597,63 +627,58 @@ fn check_active_window_for_flags() -> Result<bool, String> {
 
 fn get_running_process_names() -> Result<HashSet<String>, String> {
     let start_time = std::time::Instant::now();
-    
-    // Remove /V flag - much faster!
-    let output = run_hidden_output("tasklist", &["/FO", "CSV", "/NH"])
-        .map_err(|e| format!("tasklist spawn failed: {}", e))?;
 
-    if !output.status.success() {
-        return Err("tasklist failed".into());
-    }
+    #[cfg(windows)]
+    let set = {
+        let snapshot = unsafe {
+            CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+                .map_err(|e| format!("CreateToolhelp32Snapshot failed: {}", e))?
+        };
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut set = HashSet::new();
-
-    for line in stdout.lines() {
-        if line.trim().is_empty() { continue; }
-        
-        let fields = parse_csv_line(line);
-        if !fields.is_empty() {
-            let process_name = fields[0].trim_matches('"').to_lowercase();
-            if !process_name.is_empty() {
-                set.insert(process_name);
-            }
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Err("CreateToolhelp32Snapshot returned invalid handle".into());
         }
-    }
+
+        let mut set = HashSet::new();
+        let mut entry = PROCESSENTRY32W::default();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+
+        let mut has_entry = false;
+        unsafe {
+            if Process32FirstW(snapshot, &mut entry).is_ok() {
+                has_entry = true;
+                loop {
+                    let raw_name = &entry.szExeFile;
+                    let end = raw_name.iter().position(|&c| c == 0).unwrap_or(raw_name.len());
+                    let proc_name = String::from_utf16_lossy(&raw_name[..end]).trim().to_lowercase();
+                    if !proc_name.is_empty() {
+                        set.insert(proc_name);
+                    }
+
+                    if Process32NextW(snapshot, &mut entry).is_err() {
+                        break;
+                    }
+                }
+            }
+
+            let _ = CloseHandle(snapshot);
+        }
+
+        if !has_entry {
+            return Err("Process32FirstW failed".into());
+        }
+
+        set
+    };
+
+    #[cfg(not(windows))]
+    let set = {
+        HashSet::new()
+    };
 
     let duration = start_time.elapsed();
     println!("get_running_process_names: completed in {:?} ({} processes)", duration, set.len());
     Ok(set)
-}
-
-fn parse_csv_line(line: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_quotes = false;
-    let mut chars = line.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => {
-                if in_quotes {
-                    if matches!(chars.peek(), Some('"')) {
-                        cur.push('"');
-                        let _ = chars.next();
-                    } else {
-                        in_quotes = false;
-                    }
-                } else {
-                    in_quotes = true;
-                }
-            }
-            ',' if !in_quotes => {
-                out.push(cur.trim().to_string());
-                cur.clear();
-            }
-            _ => cur.push(ch),
-        }
-    }
-    out.push(cur.trim().to_string());
-    out
 }
 
 fn load_block_data(app_handle: &tauri::AppHandle) -> Result<serde_json::Map<String, serde_json::Value>, String> {
@@ -699,66 +724,6 @@ fn is_embedded_webview(process_name: &str) -> bool {
     p.contains("msedgewebview2") || p.contains("webview2") || p.contains("bravecrashhandler")
 }
 
-fn has_any_of_flagged_titles() -> Result<bool, String> {
-    let start_time = std::time::Instant::now();
-    
-    let flagged_titles = [
-        "eagleblocker uninstall",
-        "task manager",
-        "task scheduler", 
-        "apps & features"
-    ];
-
-    let output = run_hidden_output("tasklist", &["/FO", "CSV", "/NH", "/V"])
-        .map_err(|e| format!("tasklist /V spawn failed: {}", e))?;
-    
-    if !output.status.success() {
-        let duration = start_time.elapsed();
-        println!("has_any_of_flagged_titles: completed in {:?} (tasklist failed)", duration);
-        return Ok(false);
-    }
-    
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    
-    for line in stdout.lines() {
-        if line.trim().is_empty() { continue; }
-        let cols = parse_csv_line(line);
-        if cols.is_empty() { continue; }
-        
-        let window_title = cols.last().map(|s| s.trim_matches('"')).unwrap_or("");
-        if window_title.is_empty() { continue; }
-        
-        let title_lower = window_title.to_lowercase();
-        
-        for flagged in &flagged_titles {
-            if title_lower.contains(flagged) {
-                let duration = start_time.elapsed();
-                println!("has_any_of_flagged_titles: found flagged title '{}' contains '{}' in {:?}", window_title, flagged, duration);
-                return Ok(true);
-            }
-        }
-    }
-    
-    let duration = start_time.elapsed();
-    println!("has_any_of_flagged_titles: completed in {:?} (no flagged titles found)", duration);
-    Ok(false)
-}
-
-fn should_flag_window_title(title: &str) -> bool {
-    let title_lower = title.to_lowercase();
-    let flagged_titles = [
-        "task manager", 
-        "task scheduler", 
-        "control panel", 
-        "registry editor", 
-        "hosts",
-        "eagleblocker uninstall", 
-        "apps & features" 
-    ];
-    
-    flagged_titles.iter().any(|flagged| title_lower.contains(flagged))
-}
-
 #[cfg(windows)]
 fn get_idle_millis() -> Result<u64, String> {
     unsafe {
@@ -769,8 +734,8 @@ fn get_idle_millis() -> Result<u64, String> {
         if !GetLastInputInfo(&mut lii).as_bool() {
             return Err("GetLastInputInfo failed".into());
         }
-        let now = GetTickCount64();
-        let idle_ms = now.saturating_sub(lii.dwTime as u64);
+        let now = GetTickCount();
+        let idle_ms = now.wrapping_sub(lii.dwTime) as u64;
         Ok(idle_ms)
     }
 }
@@ -790,6 +755,11 @@ fn is_pc_idle(threshold_ms: u64) -> Result<bool, String> {
 fn flag_protected_apps(app_handle: tauri::AppHandle, running: HashSet<String>) -> Result<bool, String> {
     for (display, procs) in PROTECTED_SYSTEM_APPS.iter() {
         if procs.iter().any(|p| running.contains(*p)) {
+            println!(
+                "flag path: protected-system-app (display='{}', process='{}')",
+                display,
+                procs[0]
+            );
             let arguments = serde_json::json!({
                 "displayName": display,
                 "processName": procs[0],
@@ -809,6 +779,11 @@ fn flag_blocked_apps(app_clone: tauri::AppHandle, running: HashSet<String>) -> R
         let blocked_apps = collect_blocked_apps(&block_map);
         for (proc_name, display_name) in blocked_apps.iter() {
             if process_matches_running(proc_name, &running) {
+                println!(
+                    "flag path: blocked-app (display='{}', process='{}')",
+                    display_name,
+                    proc_name
+                );
                 let arguments = serde_json::json!({
                     "displayName": display_name,
                     "processName": proc_name,
@@ -825,6 +800,10 @@ fn flag_blocked_apps(app_clone: tauri::AppHandle, running: HashSet<String>) -> R
 fn flag_proxies_and_dns_bypassers(app_clone: tauri::AppHandle, running: HashSet<String>) -> Result<bool, String> {
     for process_name in UNSUPPORTED_BROWSER_PROCS.iter() {
         if running.contains(process_name) && !is_embedded_webview(process_name) {
+            println!(
+                "flag path: unsupported_browser (process='{}')",
+                process_name
+            );
             let arguments = serde_json::json!({
                 "displayName": process_name,
                 "processName": process_name,
@@ -868,6 +847,11 @@ fn flag_supported_browser_with_vpn_extension(app_clone: tauri::AppHandle, runnin
     for b in browsers {
         if let Some((display, exe)) = map_proc(&b) {
             if running.contains(&exe.to_lowercase()) {
+                println!(
+                    "flag path: browser-with-vpn (browser='{}', process='{}')",
+                    display,
+                    exe
+                );
                 let _ = show_overlay(
                     &app_clone,
                     serde_json::json!({
@@ -965,10 +949,10 @@ fn flag_vpn_proxy(app_clone: tauri::AppHandle, running: HashSet<String>) -> Resu
 
 #[tauri::command]
 fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<bool, String> {
-    let start_time = std::time::Instant::now();
-    
+    println!("turn_on_settings_and_app_protection: invoked");
     let mut guard = PROTECTION_HANDLE.lock().map_err(|e| e.to_string())?;
     if guard.is_some() {
+        println!("turn_on_settings_and_app_protection: protection thread already running");
         return Ok(true);
     }
 
@@ -976,74 +960,100 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
     *PROTECTION_STOP.lock().map_err(|e| e.to_string())? = Some(stop_flag.clone());
 
     let is_settings_protection_on = read_preferences_for_key(&app_handle.clone(), "blockSettingsSwitch").unwrap_or(false);
+    println!("turn_on_settings_and_app_protection: blockSettingsSwitch={}", is_settings_protection_on);
 
     if !is_settings_protection_on {
+        println!("turn_on_settings_and_app_protection: exiting because blockSettingsSwitch is false");
         return Ok(false);
     }
 
+    start_vpn_detector_worker();
+
     let app_clone = app_handle.clone();
     let handle = std::thread::spawn(move || {
-        let interval = Duration::from_secs(2);
+        println!("turn_on_settings_and_app_protection: protection thread started");
+        let interval = Duration::from_secs(4);
+        let process_refresh_interval = Duration::from_secs(10);
+        let title_refresh_interval = Duration::from_secs(20);
+        let dns_pref_refresh_interval = Duration::from_secs(10);
         let sync_interval = Duration::from_secs(90);
         let mut last_sync = std::time::Instant::now();
+        let mut last_process_refresh = std::time::Instant::now() - process_refresh_interval;
+        let mut last_title_refresh = std::time::Instant::now() - title_refresh_interval;
+        let mut last_dns_pref_refresh = std::time::Instant::now() - dns_pref_refresh_interval;
+        let mut running_snapshot: HashSet<String> = HashSet::new();
+        let mut title_flagged_snapshot = false;
+        let mut is_dns_protection_on = false;
         
         loop {
             let loop_start_time = std::time::Instant::now();
             
             if stop_flag.load(Ordering::SeqCst) {
+                println!("turn_on_settings_and_app_protection: stop flag received");
                 break;
             }
 
             if is_pc_idle(2 * 60 * 1000).unwrap_or(false) {
+                println!("turn_on_settings_and_app_protection: skipping checks because PC is idle");
                 std::thread::sleep(interval);
                 continue;
             }
 
             if last_sync.elapsed() >= sync_interval {
-                let sync_start = std::time::Instant::now();
                 if let Err(e) = perform_sync_recovery(&app_clone) {
                     eprintln!("protection thread: sync/recovery failed: {}", e);
                 }
                 last_sync = std::time::Instant::now();
             }
 
-            let is_dns_protection_on = read_preferences_for_key(&app_clone, "enableProtectiveDNS").unwrap_or(false);
+            if last_dns_pref_refresh.elapsed() >= dns_pref_refresh_interval {
+                is_dns_protection_on = read_preferences_for_key(&app_clone, "enableProtectiveDNS").unwrap_or(false);
+                last_dns_pref_refresh = std::time::Instant::now();
+            }
+
+            if last_title_refresh.elapsed() >= title_refresh_interval {
+                title_flagged_snapshot = check_active_window_for_flags().unwrap_or(false);
+                last_title_refresh = std::time::Instant::now();
+            }
+
+            if last_process_refresh.elapsed() >= process_refresh_interval {
+                println!("turn_on_settings_and_app_protection: refreshing running process snapshot");
+                match get_running_process_names() {
+                    Ok(running) => {
+                        println!("turn_on_settings_and_app_protection: process snapshot refreshed ({} entries)", running.len());
+                        running_snapshot = running;
+                    }
+                    Err(e) => eprintln!("protection thread: getting running processes failed: {}", e),
+                }
+                last_process_refresh = std::time::Instant::now();
+            }
 
             let mut has_flagged = false;
             
-            if !has_flagged {
-                let titles_start = std::time::Instant::now();
-                if check_active_window_for_flags().unwrap_or(false) {
-                    let arguments = serde_json::json!({
-                        "displayName": UNINSTALL_OVERLAY_DISPLAY,
-                        "processName": "uninstaller",
-                        "code" : "uninstaller-window-detected"
-                    });
-                    let _ = show_overlay(&app_clone, arguments);
-                    has_flagged = true;
-                }
+            if title_flagged_snapshot {
+                println!("flag path: uninstaller-window-detected");
+                let arguments = serde_json::json!({
+                    "displayName": UNINSTALL_OVERLAY_DISPLAY,
+                    "processName": "uninstaller",
+                    "code" : "uninstaller-window-detected"
+                });
+                let _ = show_overlay(&app_clone, arguments);
+                has_flagged = true;
             }
 
             if !has_flagged {
-                let processes_start = std::time::Instant::now();
-                match get_running_process_names() {
-                    Ok(running) => {
-                        let process_check_start = std::time::Instant::now();
-                        has_flagged = flag_protected_apps(app_clone.clone(), running.clone()).unwrap_or(false);
+                has_flagged = flag_protected_apps(app_clone.clone(), running_snapshot.clone()).unwrap_or(false);
 
-                        if !has_flagged {
-                            has_flagged = flag_blocked_apps(app_clone.clone(), running.clone()).unwrap_or(false);
-                        }
-                        
-                        if !has_flagged && is_dns_protection_on {
-                            has_flagged = flag_proxies_and_dns_bypassers(app_clone.clone(), running.clone()).unwrap_or(false);
-                        }
-                        
-                        if !has_flagged && is_supported_browser_running(running.clone()).unwrap_or(false) {
-                            has_flagged = flag_vpn_proxy(app_clone.clone(), running.clone()).unwrap_or(false);
-                        }
-                    }
-                    Err(e) => eprintln!("protection thread: getting the running processes call failed: {}", e),
+                if !has_flagged {
+                    has_flagged = flag_blocked_apps(app_clone.clone(), running_snapshot.clone()).unwrap_or(false);
+                }
+                
+                if !has_flagged && is_dns_protection_on {
+                    has_flagged = flag_proxies_and_dns_bypassers(app_clone.clone(), running_snapshot.clone()).unwrap_or(false);
+                }
+                
+                if !has_flagged && is_supported_browser_running(running_snapshot.clone()).unwrap_or(false) {
+                    has_flagged = flag_vpn_proxy(app_clone.clone(), running_snapshot.clone()).unwrap_or(false);
                 }
             }
 
@@ -1224,9 +1234,6 @@ fn detect_vpn_proxy_all_browsers() -> Result<Vec<serde_json::Value>, String> {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .ok_or("LOCALAPPDATA not found")?;
-    let appdata_base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .ok_or("APPDATA not found")?;
     let mut vpn_extensions = Vec::new();
     let browser_paths = vec![
         ("Chrome", base.clone(), "Google\\Chrome\\User Data\\Default\\extensions"),
@@ -1360,17 +1367,6 @@ fn restore_default_preferences(app_handle: &tauri::AppHandle) -> Result<(), Stri
     write_json_map(&path, &default_prefs)
 }
 
-fn check_task_schedule_exists() -> Result<(), String> {
-    let output = run_hidden_output("schtasks", &["/Query", "/TN", TASK_NAME])
-        .map_err(|e| format!("failed to query task schedule: {}", e))?;
-    
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err("task schedule not found".into())
-    }
-}
-
 fn is_file_corrupted(path: &std::path::PathBuf) -> bool {
     match std::fs::read_to_string(path) {
         Ok(content) => {
@@ -1434,6 +1430,34 @@ fn read_preferences_for_key(app_handle: &tauri::AppHandle, key: &str) -> Result<
     let path = get_preferences_path(app_handle)?;
     let prefs = read_preferences_file(&path)?;
     Ok(prefs.get(key).and_then(|v| v.as_bool()).unwrap_or(false))
+}
+
+fn resolve_effective_delay_for_timer(
+    setting_id: &str,
+    remaining_time: Option<u64>,
+    app_handle: &tauri::AppHandle,
+) -> Result<u64, String> {
+    if let Some(rem) = remaining_time {
+        return Ok(rem);
+    }
+
+    let configured = get_delay_time_out(app_handle.clone())?;
+
+    if ENABLE_ONE_SHOT_TEST_DELAY
+        && setting_id.contains("-->")
+        && ONE_SHOT_TEST_DELAY_USED
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    {
+        println!(
+            "resolve_effective_delay_for_timer: applying one-shot test delay of {} ms for '{}'",
+            ONE_SHOT_TEST_DELAY_MS,
+            setting_id
+        );
+        return Ok(ONE_SHOT_TEST_DELAY_MS);
+    }
+
+    Ok(configured)
 }
 
 #[tauri::command]
@@ -1753,7 +1777,7 @@ fn start_countdown_timer(setting_id: String, remaining_time: Option<u64>, target
         .map(|d| d.as_millis() as u64)
         .map_err(|e| e.to_string())?;
 
-    let effective_delay = remaining_time.unwrap_or(get_delay_time_out(app_handle.clone())?);
+    let effective_delay = resolve_effective_delay_for_timer(&setting_id, remaining_time, &app_handle)?;
 
     let path = get_app_file_path(&app_handle, "savedPreferences.json")?;
     let mut prefs = read_json_map(&path)?;
@@ -2311,39 +2335,30 @@ fn resolve_app_exe_path() -> Result<String, String> {
     Ok(exe.to_string_lossy().into_owned())
 }
 
-fn get_user_eagle_dir() -> Result<PathBuf, String> {
-    let base = std::env::var_os("APPDATA").ok_or("APPDATA not found")?;
-    let mut dir = PathBuf::from(base);
-    dir.push("EagleBlocker");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("create dir failed: {}", e))?;
-    Ok(dir)
-}
-
-fn ensure_hidden_launcher_vbs() -> Result<PathBuf, String> {
-    let exe = resolve_app_exe_path()?;
-    let mut vbs = get_user_eagle_dir()?;
-    vbs.push("launch_eagle_hidden.vbs");
-
-    let content = format!(
-        r#"Set sh = CreateObject("WScript.Shell")
-sh.Run """" & "{exe}" & """", 0, False
-"#,
-        exe = exe.replace('"', "\"\"")
-    );
-
-    std::fs::write(&vbs, content).map_err(|e| format!("write vbs failed: {}", e))?;
-    Ok(vbs)
+fn is_installed_prod_exe_path(exe_path: &str) -> bool {
+    let p = exe_path.to_lowercase();
+    p.starts_with(r"c:\program files\eagleblocker\") || p.starts_with(r"c:\program files (x86)\eagleblocker\")
 }
 
 fn create_eagle_recurring_task() -> Result<bool, String> {
     let task_name = "Eagle Recurring Start";
+
+    let exe_path = resolve_prod_exe_path()?;
+    if !is_installed_prod_exe_path(&exe_path) {
+        println!(
+            "create_eagle_recurring_task: skipping recurring task for non-installed exe path: {}",
+            exe_path
+        );
+        let _ = delete_eagle_task_schedule(task_name);
+        return Ok(true);
+    }
+
     if let Ok(q) = run_hidden_output("schtasks", &["/Query", "/TN", &task_name]) {
         if q.status.success() {
             return Ok(true);
         }
     }
 
-    let exe_path = resolve_prod_exe_path()?;
     let tr_value = format!(r#""{}""#, exe_path.replace('"', "\\\""));
 
     let args = [
@@ -2401,10 +2416,6 @@ async fn activate_app_and_settings_protection(app_handle: tauri::AppHandle) -> R
         },
         Err(e) => Err(format!("failed to turn on protection: {}", e)),
     }
-}
-
-fn remove_eagle_task_schedule_simple() -> Result<bool, String> {
-    delete_all_eagle_tasks()
 }
 
 fn delete_eagle_task_schedule(task_name: &str) -> Result<bool, String> {
@@ -2470,6 +2481,12 @@ fn percent_encode(s: &str) -> String {
 
 #[tauri::command]
 fn show_overlay(app_handle: &tauri::AppHandle, arguments: serde_json::Value) -> Result<(), String> {
+    if DISABLE_OVERLAY_FOR_TESTING {
+        close_window(app_handle, "overlay_window");
+        OVERLAY_OPEN.store(false, Ordering::SeqCst);
+        return Ok(());
+    }
+
     if let Some(win) = app_handle.get_window("overlay_window") {
         let _ = win.show();
         let _ = win.set_focus();
@@ -2506,7 +2523,7 @@ fn show_overlay(app_handle: &tauri::AppHandle, arguments: serde_json::Value) -> 
 
     if let Err(e) = tauri::WindowBuilder::new(app_handle, "overlay_window", tauri::WindowUrl::App(url.into()))
         .title("Overlay")
-        .fullscreen(false)
+        .fullscreen(true)
         .decorations(false)
         .always_on_top(false)
         .focused(true)

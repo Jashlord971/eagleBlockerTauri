@@ -3,6 +3,52 @@ const {emit, listen} = window.__TAURI__.event;
 
 let settingId;
 let remainingTime;
+let preferredDisplayName = '';
+
+function getPreferredTargetName(rawSettingId, preferredName) {
+    const { kind, target } = parseDeleteTargetFromSettingId(rawSettingId);
+    const preferred = String(preferredName || '').trim();
+    if (kind === 'app' && preferred) {
+        return preferred;
+    }
+    return target;
+}
+
+function parseDeleteTargetFromSettingId(rawSettingId) {
+    const [scope, targetRaw] = String(rawSettingId || '').split('-->');
+    const target = (targetRaw || 'Unknown').trim();
+    const kind = String(scope || '').toLowerCase().includes('websites') ? 'website' : 'app';
+    return { kind, target };
+}
+
+function buildDeleteProgressTitle(rawSettingId, preferredName = '') {
+    const { kind } = parseDeleteTargetFromSettingId(rawSettingId);
+    const target = getPreferredTargetName(rawSettingId, preferredName);
+    return `Delay change in progress to delete ${kind}: ${target}`;
+}
+
+function isDeletionSettingId(rawSettingId) {
+    return String(rawSettingId || '').includes('-->');
+}
+
+function configureConfirmCopy(rawSettingId, preferredName = '') {
+    const titleEl = document.getElementById('confirmTitle');
+    const bodyEl = document.getElementById('confirmBody');
+    if (!titleEl || !bodyEl) {
+        return;
+    }
+
+    if (isDeletionSettingId(rawSettingId)) {
+        const { kind } = parseDeleteTargetFromSettingId(rawSettingId);
+        const target = getPreferredTargetName(rawSettingId, preferredName);
+        titleEl.textContent = `Confirm ${kind} deletion`;
+        bodyEl.textContent = `Are you sure you want to delete this ${kind} from the list: ${target}? If you confirm, it will move to Pending Deletion and will be removable after the delay timeout.`;
+        return;
+    }
+
+    titleEl.textContent = 'Confirm Action';
+    bodyEl.textContent = 'Are you sure you would like to disable this configuration? Clicking yes will set a timer and the setting will only be disabled once the delay timeout at the time of prompting has passed.';
+}
 
 async function init(){
     const modal = document.querySelector('.modal-content');
@@ -11,10 +57,14 @@ async function init(){
 
     const params = new URLSearchParams(window.location.search);
     settingId = params.get('key');
+    preferredDisplayName = (params.get('displayName') || '').trim();
+    document.title = isDeletionSettingId(settingId)
+        ? buildDeleteProgressTitle(settingId, preferredDisplayName)
+        : 'Delay Status';
+    configureConfirmCopy(settingId, preferredDisplayName);
 
     invoke('get_change_status', { settingId })
         .then(statusChange => {
-            console.log("statusChange:", statusChange);
             if(!statusChange.isChanging){
                 return;
             }
@@ -40,11 +90,11 @@ async function init(){
 
             invoke('start_countdown_timer', {settingId})
                 .then(() => {
-                    console.log("Successfully started a timer");
                     closeModal();
                 });
         });
     }
+
 }
 
 init();
@@ -56,6 +106,7 @@ function closeModal(){
 function showProgressBar(timeRemaining, delayTimeOutAtTimeOfChange){
     const confirmDialog = document.getElementById("confirm-modal");
     const progressContainer = document.getElementById('progressContainer');
+    const progressTitleEl = document.getElementById('progressTitle');
     const timeEl = document.getElementById('timeRemaining');
     const barEl = document.getElementById('progressBar');
     const cancelBtnForProgressBar = document.getElementById('cancelBtnForProgressBar');
@@ -68,6 +119,9 @@ function showProgressBar(timeRemaining, delayTimeOutAtTimeOfChange){
 
     confirmDialog.style.display = 'none';
     progressContainer.style.display = 'block';
+    if (progressTitleEl) {
+        progressTitleEl.textContent = buildDeleteProgressTitle(settingId, preferredDisplayName);
+    }
 
     const total = Number(delayTimeOutAtTimeOfChange) || Number(timeRemaining) || 1;
     const endTime = Date.now() + (Number(timeRemaining) || 0);
@@ -85,7 +139,6 @@ function showProgressBar(timeRemaining, delayTimeOutAtTimeOfChange){
         const remaining = Math.max(endTime - Date.now(), 0);
 
         const percentagePassed = (remaining / delayTimeOutAtTimeOfChange);
-        console.log(percentagePassed);
         const percent = 100 - Math.floor(percentagePassed * 100);
 
         timeEl.innerText = `${Math.ceil(remaining / 1000)}s`;

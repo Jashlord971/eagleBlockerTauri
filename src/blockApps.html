@@ -43,6 +43,14 @@
       border: 1px solid white;
     }
 
+    th {
+      text-align: left;
+    }
+
+    #data-table td:nth-child(3) {
+      text-align: left;
+    }
+
     .modal {
       display: none; /* hidden by default */
       position: fixed;
@@ -133,7 +141,13 @@
 </div>
 
 <table id="data-table">
-  <thead></thead>
+  <thead>
+  <tr>
+    <th>Status</th>
+    <th>Application Name</th>
+    <th>Action</th>
+  </tr>
+  </thead>
   <tbody></tbody>
 </table>
 

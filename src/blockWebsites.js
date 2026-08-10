@@ -4,8 +4,29 @@ const { WebviewWindow } = window.__TAURI__.window;
 const HOSTS_FILE = 'C:\\Windows\\System32\\drivers\\etc\\hosts';
 
 let confirmDialog;
+let confirmDialogSequence = 0;
+let renderSequence = 0;
 
 let list;
+
+function normalizeWebsite(value) {
+    return String(value || '').trim().toLowerCase();
+}
+
+function dedupeBlockedWebsites(blockedWebsites = []) {
+    const byKey = new Map();
+    for (const raw of blockedWebsites) {
+        const value = String(raw || '').trim();
+        const key = normalizeWebsite(value);
+        if (!key) {
+            continue;
+        }
+        if (!byKey.has(key)) {
+            byKey.set(key, value);
+        }
+    }
+    return Array.from(byKey.values());
+}
 
 function init(){
     if(!window){
@@ -66,6 +87,7 @@ function removeWebsite(index){
 
 function initializeListener(){
     listen("block-data-updated", () => renderTable());
+    listen("timer-updated", () => renderTable());
 }
 
 init();
@@ -79,21 +101,19 @@ function createEmptyRow(message) {
     return row;
 }
 
-function createDataRow(item, index, isAllowedToDelete) {
+function createDataRow(item, index, isAllowedToDelete, isPreparingForDeletion) {
     const row = document.createElement('tr');
     const iconCell = document.createElement('td');
     const icon = document.createElement('span');
     icon.textContent = '✅';
     icon.setAttribute('data-timr', '1');
+    const deletionKey = "allowedForUnblockWebsites-->" + item;
 
-    if (!isAllowedToDelete) {
-        const key = "allowedForUnblockWebsites-->" + item;
-        invoke("get_change_status", { settingId: key })
-            .then(statusChange => {
-                if (statusChange && statusChange.isChanging) {
-                    icon.textContent = '⏱️';
-                }
-            });
+    if (isPreparingForDeletion) {
+        icon.textContent = '⏱️';
+        icon.style.cursor = 'pointer';
+        icon.title = 'Open pending deletion timer';
+        icon.addEventListener('click', () => openConfirmationDialog(deletionKey));
     }
     iconCell.appendChild(icon);
 
@@ -101,8 +121,8 @@ function createDataRow(item, index, isAllowedToDelete) {
     nameCell.textContent = typeof item === 'string' ? item : item.displayName;
 
     const deleteCell = document.createElement('td');
-    const deleteButton = createDeleteButton(item, index, isAllowedToDelete);
-    deleteCell.appendChild(deleteButton);
+    const deleteActions = createDeleteButton(item, index, isAllowedToDelete, isPreparingForDeletion, deletionKey);
+    deleteCell.appendChild(deleteActions);
 
     row.appendChild(iconCell);
     row.appendChild(nameCell);
@@ -111,9 +131,38 @@ function createDataRow(item, index, isAllowedToDelete) {
     return row;
 }
 
-function createDeleteButton(item, index, isAllowedToDelete) {
+function removeFromInstantDeleteWebsitesList(site) {
+    const website = String(site || '').trim();
+    if (!website) {
+        return Promise.resolve(false);
+    }
+
+    return invoke('get_block_data')
+        .then(blockData => {
+            const currentAllowList = Array.from(blockData?.allowedForUnblockWebsites || []);
+            const nextAllowList = currentAllowList.filter(s => String(s || '').trim() !== website);
+
+            const nextBlockData = {
+                ...blockData,
+                allowedForUnblockWebsites: nextAllowList
+            };
+
+            return invoke('save_block_data', { data: nextBlockData });
+        })
+        .then(() => renderTable())
+        .catch(error => {
+            console.error('Failed to remove website from instant-delete allowlist:', error);
+            return false;
+        });
+}
+
+function createDeleteButton(item, index, isAllowedToDelete, isPreparingForDeletion = false, deletionKey = '') {
+    const actionContainer = document.createElement('div');
+    actionContainer.style.display = 'flex';
+    actionContainer.style.gap = '8px';
+
     const button = document.createElement('button');
-    const { label, color } = getButtonTextAndColour(isAllowedToDelete);
+    const { label, color } = getButtonTextAndColour(isAllowedToDelete, isPreparingForDeletion);
 
     button.textContent = label;
     button.style.backgroundColor = '#FF5555';
@@ -124,67 +173,119 @@ function createDeleteButton(item, index, isAllowedToDelete) {
     button.style.cursor = 'pointer';
 
     button.onclick = () => {
+        if (isPreparingForDeletion) {
+            if (deletionKey) {
+                openConfirmationDialog(deletionKey);
+            }
+            return;
+        }
+
         if (isAllowedToDelete) {
             removeItem(index);
-        } else {
-            const key = "allowedForUnblockWebsites-->" + item;
-            invoke("get_change_status", {settingId: key})
-                .then(statusChange => {
-                    if(statusChange.isChanging){
-                        openConfirmationDialog(key);
-                    }
-                    else{
-                        const payload = {
-                            itemType: "website",
-                            name: item
-                        }
-                        invoke("prime_for_deletion", payload).then(() => {
-                            const row = button.closest('tr');
-                            const timr = row?.querySelector('[data-timr]');
-                            if (timr) timr.textContent = '⏱️';
-                        });
-                    }
-                });
+            return;
         }
+
+        const key = deletionKey || ("allowedForUnblockWebsites-->" + item);
+        invoke("get_change_status", {settingId: key})
+            .then(statusChange => {
+                if(statusChange.isChanging){
+                    openConfirmationDialog(key);
+                }
+                else{
+                    const payload = {
+                        itemType: "website",
+                        name: item
+                    }
+                    invoke("prime_for_deletion", payload).then(() => renderTable());
+                }
+            });
     };
 
-    return button;
+    actionContainer.appendChild(button);
+
+    if (isAllowedToDelete && !isPreparingForDeletion) {
+        const removeFromListButton = document.createElement('button');
+        removeFromListButton.textContent = 'Remove Instant Delete';
+        removeFromListButton.style.backgroundColor = '#2E8B57';
+        removeFromListButton.style.color = '#fff';
+        removeFromListButton.style.border = 'none';
+        removeFromListButton.style.padding = '5px 10px';
+        removeFromListButton.style.borderRadius = '5px';
+        removeFromListButton.style.cursor = 'pointer';
+        removeFromListButton.onclick = () => {
+            removeFromInstantDeleteWebsitesList(item);
+        };
+        actionContainer.appendChild(removeFromListButton);
+    }
+
+    return actionContainer;
 }
 
 async function renderTable() {
+    const currentRender = ++renderSequence;
     const tbody = document.querySelector('#data-table tbody');
     tbody.innerHTML = '';
     
     return invoke('get_block_data_for_block_websites')
         .then(blockData => {
-            const blockedWebsites = new Set(Array.from(blockData?.blockedWebsites || []));
+            const blockedWebsites = dedupeBlockedWebsites(Array.from(blockData?.blockedWebsites || []));
+            if (currentRender !== renderSequence) {
+                return;
+            }
+
             if (!blockedWebsites || blockedWebsites.length === 0) {
                 tbody.appendChild(createEmptyRow("No websites blocked yet."));
             }
             else{
-                const allowedWebsitesForDeletions = new Set(Array.from(blockData.allowedForUnblockWebsites ?? []));
-                Array.from(blockedWebsites).forEach((item, index) => {
-                    const isAllowedToDelete = allowedWebsitesForDeletions.has(item);
-                    const row = createDataRow(item, index, isAllowedToDelete);
+                const allowedWebsitesForDeletions = new Set(
+                    Array.from(blockData.allowedForUnblockWebsites ?? []).map(normalizeWebsite)
+                );
+                blockedWebsites.forEach(async (item, index) => {
+                    const isAllowedToDelete = allowedWebsitesForDeletions.has(normalizeWebsite(item));
+                    let isPreparingForDeletion = false;
+                    const key = "allowedForUnblockWebsites-->" + item;
+                    const statusChange = await invoke("get_change_status", { settingId: key });
+                    isPreparingForDeletion = !!(statusChange && statusChange.isChanging);
+
+                    if (currentRender !== renderSequence) {
+                        return;
+                    }
+
+                    const row = createDataRow(item, index, isAllowedToDelete, isPreparingForDeletion);
                     tbody.appendChild(row);
                 });
-                list = Array.from(blockedWebsites);
+                list = blockedWebsites;
             }
         });
 }
 
-function getButtonTextAndColour(isAllowedToDelete){
+function getButtonTextAndColour(isAllowedToDelete, isPreparingForDeletion){
     if(isAllowedToDelete){
         return {
-            label: "Delete",
+            label: "Delete Instantly",
             color: '#fff'
         }
     }
 
-    return {
-        color: 'green',
-        label: "Prepare for Deletion"
+    if (isPreparingForDeletion) {
+        return {
+            color: 'green',
+            label: "Pending Deletion"
+        }
     }
+
+    return {
+        color: '#fff',
+        label: "Delete"
+    }
+}
+
+function buildDelayDialogTitle(key) {
+    const raw = String(key || '');
+    const [scope, targetRaw] = raw.split('-->');
+    const target = (targetRaw || 'Unknown').trim();
+    const kind = String(scope || '').toLowerCase().includes('websites') ? 'website' : 'app';
+    return `Deleting in Progress - ${kind}: ${target}`;
 }
 
 function closeModal(modal){
@@ -256,31 +357,43 @@ function listenForPrimeDeletion(){
     });
 }
 
-function openConfirmationDialog(key){
+async function openConfirmationDialog(key){
     if (!key) return;
+    const title = buildDelayDialogTitle(key);
 
     if (confirmDialog) {
         try {
-            confirmDialog.show();
-            confirmDialog.setFocus();
-            confirmDialog.emit('update-confirm-key', { key });
-        } catch (e) {
-            console.warn('openConfirmationDialog: existing dialog focus/emit failed, recreating', e);
-            confirmDialog = null;
+            await Promise.resolve(confirmDialog.close());
+        } catch (_e) {
+            // Ignore close failures for stale handles and continue with a new window.
         }
+        confirmDialog = null;
     }
 
-    if (!confirmDialog) {
-        const url = `confirmDialog.html?key=${encodeURIComponent(key)}`;
-        const config = {
-            url,
-            title: 'Delay Status',
-            width: 450,
-            height: 250,
-            alwaysOnTop: true,
-            focus: true
-        };
-        confirmDialog = new WebviewWindow('confirmDialog', config);
-        confirmDialog.once('tauri://destroyed', () => { confirmDialog = null; });
-    }
+    const url = `confirmDialog.html?key=${encodeURIComponent(key)}`;
+    const label = `confirmDialog-web-${Date.now()}-${confirmDialogSequence++}`;
+    const config = {
+        url,
+        title,
+        width: 450,
+        height: 250,
+        resizable: false,
+        maximizable: false,
+        minimizable: false,
+        decorations: true,
+        alwaysOnTop: true,
+        focus: true
+    };
+    confirmDialog = new WebviewWindow(label, config);
+    confirmDialog.once('tauri://created', () => {
+        if (!confirmDialog) {
+            return;
+        }
+        Promise.resolve(confirmDialog.setFocus()).catch(() => {});
+    });
+    confirmDialog.once('tauri://error', (event) => {
+        console.error('openConfirmationDialog: failed to create confirm dialog', event?.payload || event);
+        confirmDialog = null;
+    });
+    confirmDialog.once('tauri://destroyed', () => { confirmDialog = null; });
 }

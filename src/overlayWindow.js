@@ -17,6 +17,34 @@ function hideButton(){
     if (alt) alt.style.display = 'inline-block';
 }
 
+function formatAppName(displayName, processName) {
+    const rawDisplay = (displayName || '').trim();
+    const rawProcess = (processName || '').trim();
+    const processFile = rawProcess.toLowerCase().split('\\').pop().split('/').pop();
+
+    if (rawDisplay && !rawDisplay.toLowerCase().endsWith('.exe')) {
+        return rawDisplay;
+    }
+
+    const exe = (rawDisplay || processFile || '').toLowerCase();
+    const known = {
+        'brave.exe': 'Brave',
+        'chrome.exe': 'Google Chrome',
+        'msedge.exe': 'Microsoft Edge',
+        'firefox.exe': 'Firefox',
+        'opera.exe': 'Opera'
+    };
+    if (known[exe]) {
+        return known[exe];
+    }
+
+    const base = exe.replace(/\.exe$/i, '');
+    if (!base) {
+        return '';
+    }
+    return base.replace(/[_-]+/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+}
+
 function setUpAppInfo(){
     const params = new URLSearchParams(window.location.search);
     appInfo = {
@@ -32,14 +60,18 @@ function setUpAppInfo(){
     const rawProc = (appInfo.processName || '').trim();
     const processNameLower = rawProc.toLowerCase();
     const processFile = processNameLower.split('\\').pop().split('/').pop();
+    const exactDisplayName = (appInfo.displayName || '').trim();
+    const exactProcessName = rawProc || processFile || 'unknown process';
+    const friendlyAppName = formatAppName(exactDisplayName, exactProcessName);
 
     const code = appInfo.code || '';
     const paragraph = document.getElementById('warning-paragraph');
+    paragraph.style.whiteSpace = 'normal';
 
     if (code === 'protected-system-app') {
         paragraph.textContent =
-                "We noticed a protected system app is open (Task Manager, Task Scheduler, or Control Panel). " +
-                "Please close that window from the taskbar to allow this overlay to close automatically.";
+                "We noticed this protected system app is open: " + (friendlyAppName || exactDisplayName || exactProcessName) + ". " +
+                "Press the Windows button, then close the smaller app window from the taskbar to allow this overlay to close automatically.";
 
         hideButton();
     }
@@ -52,14 +84,14 @@ function setUpAppInfo(){
     else if(code === "uninstaller-window-detected"){
         paragraph.textContent =
                 "We detected that the Eagle Blocker uninstaller window is open. " +
-                "Please close the uninstaller window to allow this overlay to close automatically.";
+                "Press the Windows button, then close the smaller app window from the taskbar to allow this overlay to close automatically.";
 
         hideButton();
     }
     else if(code == "unsupported_browser"){
         paragraph.textContent =
-                "We detected that you are using an unsupported browser. " +
-                "Please close the browser to allow this overlay to close automatically.";
+            "We detected an unsupported browser. Detected app: " + (friendlyAppName || exactProcessName) + ". Detected process: " + exactProcessName + ". " +
+            "Please close this browser to allow this overlay to close automatically.";
     }
     else if(code === "browser-with-vpn"){
         paragraph.textContent =

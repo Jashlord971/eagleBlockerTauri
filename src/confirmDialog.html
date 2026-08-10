@@ -75,10 +75,10 @@
 
 <div class="modal-content" id = "confirm-modal">
   <div class="modal-header">
-    <h2>Confirm Action</h2>
+    <h2 id="confirmTitle">Confirm Action</h2>
   </div>
 
-  <p>Are you sure you would like to disable this configuration? Clicking yes will set a timer and the setting will only be disabled once the delay timeout at the
+  <p id="confirmBody">Are you sure you would like to disable this configuration? Clicking yes will set a timer and the setting will only be disabled once the delay timeout at the
     time of prompting has passed. </p>
 
   <div class="modal-buttons">
@@ -88,7 +88,9 @@
 </div>
 
 <div class="modal-content" id="progressContainer" style="display: none;">
-    <h2>Delay timeout change in progress...</h2>
+  <div class="modal-header">
+    <h2 id="progressTitle">Deleting in Progress...</h2>
+  </div>
     <p id="progressLabel">Time remaining: <span id="timeRemaining">--</span></p>
 
     <div style="background: #666; height: 20px; border-radius: 10px; overflow: hidden;">
