@@ -747,6 +747,18 @@ fn missing_host_entries(current: &str, site: &str) -> Vec<String> {
         .collect()
 }
 
+fn hosts_with_website(current: &str, site: &str) -> String {
+    let names = with_www(site);
+    let mut lines: Vec<String> = current
+        .lines()
+        .filter(|line| host_line(line).map_or(true, |(address, name)| address == "127.0.0.1" || !names.iter().any(|own| own == name)))
+        .map(str::to_string)
+        .collect();
+    let missing = missing_host_entries(&lines.join("\n"), site);
+    lines.extend(missing);
+    lines.join("\r\n") + "\r\n"
+}
+
 fn remove_host_entries(current: &str, site: &str) -> Result<String, String> {
     let pattern = format!(r"(?m)^[ \t]*127\.0\.0\.1[ \t]+(www\.)?{}[ \t]*\r?(\n|$)", regex::escape(site));
     let re = Regex::new(&pattern).map_err(|e| e.to_string())?;
@@ -2488,16 +2500,29 @@ fn menu_id_to_page(id: &str) -> Option<&'static str> {
     }
 }
 
+fn add_to_block_list(block_data: &mut Map<String, Value>, key: &str, site: &str) -> bool {
+    let list = block_data.entry(key.to_string()).or_insert(Value::Array(Vec::new()));
+    if !list.is_array() {
+        *list = Value::Array(Vec::new());
+    }
+    match list {
+        Value::Array(sites) if !sites.iter().any(|existing| existing.as_str() == Some(site)) => {
+            sites.push(Value::String(site.to_string()));
+            true
+        }
+        _ => false,
+    }
+}
+
 #[tauri::command]
 async fn add_block_website(site: String, app_handle: tauri::AppHandle) -> Result<bool, String> {
     let site = normalize_host(&site).ok_or("invalid website")?;
     let site = site.as_str();
 
     let current = std::fs::read_to_string(HOSTS_PATH).unwrap_or_default();
-    let missing = missing_host_entries(&current, site);
-    let mut has_added = false;
+    let updated = hosts_with_website(&current, site);
 
-    if !missing.is_empty() {
+    if !updated.lines().eq(current.lines()) {
         let mut tmp_path = env::temp_dir();
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2509,12 +2534,7 @@ async fn add_block_website(site: String, app_handle: tauri::AppHandle) -> Result
         println!("add_block_website: writing temp hosts to {}", tmp_path_str);
 
         let mut f = File::create(&tmp_path).map_err(|e| format!("failed to create temp hosts file: {}", e))?;
-        f.write_all(current.as_bytes()).map_err(|e| format!("failed to write current hosts to temp file: {}", e))?;
-        if !current.ends_with('\n') {
-            f.write_all(b"\n").map_err(|e| format!("failed to write newline to temp file: {}", e))?;
-        }
-        f.write_all(missing.join("\r\n").as_bytes()).map_err(|e| format!("failed to append entry to temp file: {}", e))?;
-        f.write_all(b"\r\n").map_err(|e| format!("failed to append newline to temp file: {}", e))?;
+        f.write_all(updated.as_bytes()).map_err(|e| format!("failed to write hosts to temp file: {}", e))?;
 
         let cmd = replace_file_command(&tmp_path_str, HOSTS_PATH);
         println!("add_block_website: requesting elevation to run: {}", cmd);
@@ -2524,43 +2544,15 @@ async fn add_block_website(site: String, app_handle: tauri::AppHandle) -> Result
         result.map_err(|e| format!("elevated hosts update failed: {}", e))?;
 
         println!("add_block_website: hosts updated successfully");
-        has_added = true;
     } else {
         println!("add_block_website: hosts already contains entry for '{}'", site);
     }
 
-    if !has_added {
-        return Ok(false);
-    }
-
     let path = get_app_file_path(&app_handle, "blockData.json")?;
     let mut block_data = read_json_map(&path)?;
-    let mut should_write = false;
-
     let key = "blockedWebsites";
-    let arr_val = block_data
-        .entry(key.to_string())
-        .or_insert(Value::Array(Vec::new()));
 
-    if let Value::Array(ref mut arr) = arr_val {
-        let exists = arr.iter().any(|v| v.as_str().map(|s| s == site).unwrap_or(false));
-        if !exists {
-            arr.push(Value::String(site.to_string()));
-            should_write = true;
-            println!("add_block_website: appended '{}' to {}", site, key);
-        } else {
-            println!("add_block_website: '{}' already present in {}", site, key);
-        }
-    } else {
-        block_data.insert(
-            key.to_string(),
-            Value::Array(vec![Value::String(site.to_string())]),
-        );
-        should_write = true;
-        println!("add_block_website: created {} with '{}'", key, site);
-    }
-
-    if should_write {
+    if add_to_block_list(&mut block_data, key, site) {
         write_json_map(&path, &block_data)?;
         println!("add_block_website: appended '{}' to {}", site, key);
     }
@@ -3646,6 +3638,40 @@ mod tests {
 
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(fs::read_to_string(HOSTS_PATH).unwrap(), real);
+    }
+
+    #[test]
+    fn blocking_a_search_engine_replaces_its_safe_search_line() {
+        let entries = search_hosts(|_| Some("10.0.0.1".parse().unwrap())).unwrap();
+        let on = apply_search_hosts("127.0.0.1 example.com\r\n", &entries);
+
+        let blocked = hosts_with_website(&on, "google.com");
+
+        for name in ["google.com", "www.google.com"] {
+            let found: Vec<&str> = blocked.lines().filter_map(host_line).filter(|(_, n)| *n == name).map(|(a, _)| a).collect();
+            assert_eq!(found, ["127.0.0.1"], "{name}");
+        }
+        assert!(search_hosts_enforced(&blocked));
+        assert!(blocked.lines().any(|line| line == "10.0.0.1 bing.com"));
+        assert_eq!(hosts_with_website(&blocked, "google.com"), blocked);
+        let unblocked = hosts_without_website(&blocked, "google.com", Some(&entries)).unwrap();
+        assert!(unblocked.lines().any(|line| line == "10.0.0.1 google.com"));
+    }
+
+    #[test]
+    fn a_site_safe_search_already_blocks_is_still_added_to_the_list() {
+        let entries = search_hosts(|_| Some("10.0.0.1".parse().unwrap())).unwrap();
+        let on = apply_search_hosts("", &entries);
+        assert_eq!(hosts_with_website(&on, "yandex.com"), on);
+
+        let mut data = Map::new();
+        assert!(add_to_block_list(&mut data, "blockedWebsites", "yandex.com"));
+        assert!(!add_to_block_list(&mut data, "blockedWebsites", "yandex.com"));
+        assert_eq!(data["blockedWebsites"], json!(["yandex.com"]));
+
+        let off = remove_search_hosts(&on, &HashSet::from(["yandex.com".to_string()]));
+        assert!(off.lines().any(|line| line == "127.0.0.1 yandex.com"));
+        assert!(off.lines().any(|line| line == "127.0.0.1 www.yandex.com"));
     }
 
     #[test]
