@@ -102,7 +102,6 @@ function initializeConfirmButton(confirmBtn){
                 else {
                     const payload = {
                         settingId,
-                        remainingTime : delayTimeoutValue,
                         targetTimeout: selectedValue
                     };
                     invoke('start_countdown_timer', payload);

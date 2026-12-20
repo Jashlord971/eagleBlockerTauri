@@ -160,35 +160,12 @@ function getButtonTextAndColour(isAllowedToDelete, isPreparingForDeletion){
     }
 }
 
-function removeBlockedAppByProcessName(processName, options = {}) {
-    const normalizedTarget = normalizeProcessName(processName);
-    if (!normalizedTarget) {
+function removeBlockedAppByProcessName(processName) {
+    if (!normalizeProcessName(processName)) {
         return Promise.resolve(false);
     }
 
-    const removeFromAllowList = !!options.removeFromAllowList;
-
-    return getBlockData()
-        .then(blockData => {
-            const currentBlockedApps = dedupeBlockedApps(blockData?.blockedApps || []);
-            const filteredBlockedApps = currentBlockedApps.filter(
-                app => normalizeProcessName(app?.processName) !== normalizedTarget
-            );
-
-            const nextBlockData = {
-                ...blockData,
-                blockedApps: filteredBlockedApps
-            };
-
-            if (removeFromAllowList) {
-                const currentAllowList = Array.from(blockData?.allowedForUnblockApps || []);
-                nextBlockData.allowedForUnblockApps = currentAllowList.filter(
-                    raw => normalizeProcessName(raw) !== normalizedTarget
-                );
-            }
-
-            return invoke('save_block_data', { data: nextBlockData });
-        })
+    return invoke('remove_blocked_app', { processName })
         .then(() => renderTable())
         .catch(error => {
             console.error('Failed to remove blocked app by process name:', error);
@@ -197,25 +174,11 @@ function removeBlockedAppByProcessName(processName, options = {}) {
 }
 
 function removeFromInstantDeleteList(processName) {
-    const normalizedTarget = normalizeProcessName(processName);
-    if (!normalizedTarget) {
+    if (!normalizeProcessName(processName)) {
         return Promise.resolve(false);
     }
 
-    return getBlockData()
-        .then(blockData => {
-            const currentAllowList = Array.from(blockData?.allowedForUnblockApps || []);
-            const nextAllowList = currentAllowList.filter(
-                raw => normalizeProcessName(raw) !== normalizedTarget
-            );
-
-            const nextBlockData = {
-                ...blockData,
-                allowedForUnblockApps: nextAllowList
-            };
-
-            return invoke('save_block_data', { data: nextBlockData });
-        })
+    return invoke('revoke_instant_delete', { listKey: 'allowedForUnblockApps', name: processName })
         .then(() => renderTable())
         .catch(error => {
             console.error('Failed to remove app from instant-delete allowlist:', error);
@@ -263,7 +226,7 @@ function createDeleteButton(item, index, isAllowedToDelete, isPreparingForDeleti
 
         const key = deletionKey || ("allowedForUnblockApps-->" + item.processName);
         if (isAllowedToDelete) {
-            removeBlockedAppByProcessName(item.processName, { removeFromAllowList: true });
+            removeBlockedAppByProcessName(item.processName);
             return;
         }
 
@@ -365,42 +328,8 @@ function renderTable(list = null) {
         });
 }
 
-function removeItemAtIndex(index) {
-    return getBlockedAppsList()
-        .then(list => {
-            if (!list || list.length === 0) {
-                return;
-            }
-
-            const updatedList = [...list];
-            updatedList.splice(index, 1);
-
-            return saveBlockedAppsList(updatedList)
-                .then(() => {
-                    console.log("Deletion of object at index: " + index + " was successful");
-                    processBlockedAppsAndRenderTable(updatedList);
-                });
-        })
-        .catch(error => {
-            console.error('Failed to remove item:', error);
-        });
-}
-
 function saveBlockedAppsList(newList) {
-    const dedupedList = dedupeBlockedApps(newList);
-    return getBlockData()
-        .then(blockData => {
-            const newData = {
-                ...blockData,
-                blockedApps: dedupedList
-            };
-            return invoke('save_block_data', { data: newData })
-                .then(() => newData)
-                .catch(err => {
-                    console.error('Failed to save blocked apps list:', err);
-                    throw err;
-                });
-        })
+    return invoke('add_blocked_apps', { apps: dedupeBlockedApps(newList) })
         .catch(error => {
             console.error('Failed to save blocked apps list:', error);
             throw error;
@@ -503,10 +432,6 @@ function renderAppSearchModal() {
     topCancelButton.onclick = () => modal.style.display = 'none';
 }
 
-window.removeItem = function(index) {
-    removeItemAtIndex(index);
-};
-
 window.addEventListener('DOMContentLoaded', () => {
     const modal = document.getElementById('modal');
     const input = document.getElementById('modal-input');
@@ -546,16 +471,8 @@ window.addEventListener('DOMContentLoaded', () => {
 
             if (!value) return;
 
-            getBlockData()
-                .then(blockData => {
-                    const list = [...(blockData.blockedApps || [])];
-                    list.push(value);
-
-                    const newData = { ...blockData, blockedApps: list };
-                    invoke('save_block_data', { data: newData });
-
-                    return renderTable();
-                })
+            saveBlockedAppsList([value])
+                .then(() => renderTable())
                 .then(() => {
                     if (modal) modal.style.display = 'none';
                     if (input) input.value = '';

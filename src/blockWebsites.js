@@ -137,18 +137,7 @@ function removeFromInstantDeleteWebsitesList(site) {
         return Promise.resolve(false);
     }
 
-    return invoke('get_block_data')
-        .then(blockData => {
-            const currentAllowList = Array.from(blockData?.allowedForUnblockWebsites || []);
-            const nextAllowList = currentAllowList.filter(s => String(s || '').trim() !== website);
-
-            const nextBlockData = {
-                ...blockData,
-                allowedForUnblockWebsites: nextAllowList
-            };
-
-            return invoke('save_block_data', { data: nextBlockData });
-        })
+    return invoke('revoke_instant_delete', { listKey: 'allowedForUnblockWebsites', name: website })
         .then(() => renderTable())
         .catch(error => {
             console.error('Failed to remove website from instant-delete allowlist:', error);

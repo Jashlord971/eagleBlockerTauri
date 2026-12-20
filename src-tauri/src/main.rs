@@ -62,8 +62,8 @@ static ACTIVE_TIMERS: Lazy<Mutex<HashMap<String, (Arc<AtomicBool>, std::thread::
 static PROTECTION_HANDLE: Lazy<Mutex<Option<thread::JoinHandle<()>>>> = Lazy::new(|| Mutex::new(None));
 static PROTECTION_STOP: Lazy<Mutex<Option<Arc<AtomicBool>>>> = Lazy::new(|| Mutex::new(None));
 static CURRENT_PAGE: Lazy<Mutex<String>> = Lazy::new(|| Mutex::new(String::new()));
-static BLOCK_DATA_CACHE: Lazy<Mutex<Option<Map<String, Value>>>> = Lazy::new(|| Mutex::new(None));
-static SAVED_PREFERENCES_CACHE: Lazy<Mutex<Option<Map<String, Value>>>> = Lazy::new(|| Mutex::new(None));
+static STORE: Lazy<Mutex<HashMap<PathBuf, Map<String, Value>>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+const BACKUP_KEY: &str = r"Software\EagleBlocker\Backup";
 static KNOWN_BROWSERS: Lazy<HashSet<String>> = Lazy::new(|| {
     [
         "chrome.exe",
@@ -170,11 +170,7 @@ fn get_preferences_path(app_handle: &tauri::AppHandle) -> Result<PathBuf, String
 }
 
 fn read_preferences_file(path: &PathBuf) -> Result<Map<String, Value>, String> {
-    if !path.exists() {
-        return Ok(Map::new());
-    }
-    let content = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    return serde_json::from_str(&content).map_err(|e| e.to_string());
+    read_json_map(path)
 }
 
 fn write_preferences_file(path: &PathBuf, preferences: &Map<String, Value>) -> Result<(), String> {
@@ -188,8 +184,25 @@ fn apply_preference(preferences: &mut Map<String, Value>, key: &str, value: Valu
     preferences.insert(key.to_string(), value);
 }
 
+fn ui_may_save(current_delay: u64, key: &str, value: &Value) -> bool {
+    match key {
+        "enableProtectiveDNS" | "enforceSafeSearch" | "blockSettingsSwitch" | "overlayRestrictedContent" => {
+            *value == Value::Bool(true)
+        }
+        DELAY_SETTINGS => value.as_u64().is_some_and(|delay| delay > current_delay),
+        _ => false,
+    }
+}
+
 #[tauri::command]
 fn save_preference(key: String, value: serde_json::Value, app_handle: tauri::AppHandle) -> Result<(), String> {
+    if !ui_may_save(get_delay_time_out(app_handle.clone())?, &key, &value) {
+        return Err(format!("'{}' cannot be changed without waiting for the delay", key));
+    }
+    store_preference(key, value, app_handle)
+}
+
+fn store_preference(key: String, value: serde_json::Value, app_handle: tauri::AppHandle) -> Result<(), String> {
     println!("save_preference: adding/updating key = '{}'", &key);
 
     let path = get_preferences_path(&app_handle)?;
@@ -226,68 +239,47 @@ fn get_app_file_path(app_handle: &tauri::AppHandle, filename: &str) -> Result<Pa
     Ok(path)
 }
 
-fn backup_corrupted_file(path: &PathBuf, content: &str) -> Result<PathBuf, String> {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let file_name = match path.file_name().and_then(|n| n.to_str()) {
-        Some(n) => format!("{}.corrupt.{}", n, ts),
-        None => format!("corrupt.{}", ts),
-    };
-    if let Some(parent) = path.parent() {
-        let mut corrupt_path = parent.to_path_buf();
-        corrupt_path.push(file_name);
-        fs::write(&corrupt_path, content).map_err(|e| format!("failed to write corrupt backup: {}", e))?;
-        return Ok(corrupt_path);
+fn read_backup(path: &PathBuf) -> Option<Map<String, Value>> {
+    let key = RegKey::predef(HKEY_CURRENT_USER).open_subkey(BACKUP_KEY).ok()?;
+    let content: String = key.get_value(path.to_string_lossy().as_ref()).ok()?;
+    serde_json::from_str(&content).ok()
+}
+
+fn write_backup(path: &PathBuf, content: &str) -> Result<(), String> {
+    let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(BACKUP_KEY).map_err(|e| e.to_string())?;
+    key.set_value(path.to_string_lossy().as_ref(), &content.to_string()).map_err(|e| e.to_string())
+}
+
+fn settings_for_damaged_file(path: &PathBuf) -> Map<String, Value> {
+    let mut map = Map::new();
+    if path.file_name().and_then(|n| n.to_str()) == Some("savedPreferences.json") {
+        map.insert("blockSettingsSwitch".to_string(), Value::Bool(true));
     }
-    Err("failed to determine parent dir for corrupt backup".into())
+    map
+}
+
+fn load_from_disk(path: &PathBuf) -> Result<Map<String, Value>, String> {
+    if let Some(backup) = read_backup(path) {
+        return Ok(backup);
+    }
+    match fs::read_to_string(path) {
+        Ok(content) => Ok(serde_json::from_str(&content).unwrap_or_else(|_| settings_for_damaged_file(path))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Ok(settings_for_damaged_file(path)),
+        Err(e) => Err(format!("failed to read {}: {}", path.display(), e)),
+    }
 }
 
 fn read_json_map(path: &PathBuf) -> Result<Map<String, Value>, String> {
     let _guard = FILE_IO_LOCK.lock().map_err(|e| e.to_string())?;
+    let mut store = STORE.lock().map_err(|e| e.to_string())?;
 
-    if !path.exists() {
-        println!("read_json_map: file does not exist: {}", path.display());
-        return Ok(Map::new());
+    if let Some(map) = store.get(path) {
+        return Ok(map.clone());
     }
-
-    let content = fs::read_to_string(path).map_err(|e| format!("read_json_map read error: {}", e))?;
-
-    match serde_json::from_str::<Map<String, Value>>(&content) {
-        Ok(map) => return Ok(map),
-        Err(parse_err) => {
-            eprintln!("read_json_map: failed to parse {}: {}", path.display(), parse_err);
-            if let (Some(first), Some(last)) = (content.find('{'), content.rfind('}')) {
-                if last > first {
-                    let candidate = &content[first..=last];
-                    match serde_json::from_str::<Map<String, Value>>(candidate) {
-                        Ok(repaired_map) => {
-                            println!("read_json_map: salvage succeeded for {}, backing up original and writing repaired JSON", path.display());
-
-                            if let Err(e) = backup_corrupted_file(path, &content) {
-                                eprintln!("read_json_map: backup_corrupted_file failed: {}", e);
-                            }
-                            let pretty = serde_json::to_string_pretty(&repaired_map).map_err(|e| format!("salvaged to_string_pretty error: {}", e))?;
-                            let mut tmp = path.clone();
-                            tmp.set_extension("tmp");
-                            fs::write(&tmp, pretty.as_bytes()).map_err(|e| format!("failed to write temp repaired file: {}", e))?;
-                            fs::rename(&tmp, path).map_err(|e| format!("failed to move repaired file into place: {}", e))?;
-                            return Ok(repaired_map);
-                        }
-                        Err(_) => {
-                            eprintln!("read_json_map: salvage attempt failed for {}. Backing up corrupted file and returning empty prefs.", path.display());
-                            let _ = backup_corrupted_file(path, &content);
-                            return Ok(Map::new());
-                        }
-                    }
-                }
-            }
-            eprintln!("read_json_map: no salvage possible for {}, backing up and returning empty prefs", path.display());
-            let _ = backup_corrupted_file(path, &content);
-            return Ok(Map::new());
-        }
-    }
+    let map = load_from_disk(path)?;
+    store.insert(path.clone(), map.clone());
+    Ok(map)
 }
 
 fn write_json_map(path: &PathBuf, map: &Map<String, Value>) -> Result<(), String> {
@@ -312,22 +304,9 @@ fn write_json_map(path: &PathBuf, map: &Map<String, Value>) -> Result<(), String
 
     fs::rename(&tmp, path).map_err(|e| format!("failed to rename temp to target: {}", e))?;
 
-    if let Some(filename) = path.file_name().and_then(|n| n.to_str()) {
-        match filename {
-            "blockData.json" => {
-                if let Ok(mut guard) = BLOCK_DATA_CACHE.lock() {
-                    *guard = Some(map.clone());
-                    println!("write_json_map: updated blockData cache");
-                }
-            }
-            "savedPreferences.json" => {
-                if let Ok(mut guard) = SAVED_PREFERENCES_CACHE.lock() {
-                    *guard = Some(map.clone());
-                    println!("write_json_map: updated savedPreferences cache");
-                }
-            }
-            _ => {}
-        }
+    STORE.lock().map_err(|e| e.to_string())?.insert(path.clone(), map.clone());
+    if let Err(e) = write_backup(path, &content) {
+        eprintln!("write_json_map: failed to back up {}: {}", path.display(), e);
     }
 
     Ok(())
@@ -359,10 +338,87 @@ fn get_block_data(app_handle: tauri::AppHandle) -> Result<Map<String, Value>, St
     read_json_map(&path)
 }
 
-#[tauri::command]
-fn save_block_data(data: Map<String, Value>, app_handle: tauri::AppHandle) -> Result<(), String> {
-    let path = get_app_file_path(&app_handle, "blockData.json")?;
+fn process_key(entry: &Value) -> String {
+    entry
+        .as_str()
+        .or_else(|| entry.get("processName").and_then(Value::as_str))
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase()
+}
+
+fn list_mut<'a>(data: &'a mut Map<String, Value>, key: &str) -> &'a mut Vec<Value> {
+    let entry = data.entry(key.to_string()).or_insert_with(|| Value::Array(Vec::new()));
+    if !entry.is_array() {
+        *entry = Value::Array(Vec::new());
+    }
+    entry.as_array_mut().expect("entry was just made an array")
+}
+
+fn may_remove(data: &Map<String, Value>, allowed_key: &str, name: &str, delay: u64) -> bool {
+    let name = name.trim().to_lowercase();
+    delay == 0
+        || data
+            .get(allowed_key)
+            .and_then(Value::as_array)
+            .is_some_and(|allowed| allowed.iter().any(|entry| process_key(entry) == name))
+}
+
+fn add_apps(data: &mut Map<String, Value>, apps: Vec<Value>) {
+    let blocked = list_mut(data, "blockedApps");
+    for app in apps {
+        let key = process_key(&app);
+        if !key.is_empty() && !blocked.iter().any(|entry| process_key(entry) == key) {
+            blocked.push(app);
+        }
+    }
+}
+
+fn remove_app(data: &mut Map<String, Value>, process_name: &str, delay: u64) -> Result<(), String> {
+    if !may_remove(data, "allowedForUnblockApps", process_name, delay) {
+        return Err("this app cannot be removed without waiting for the delay".into());
+    }
+    let name = process_name.trim().to_lowercase();
+    for key in ["blockedApps", "allowedForUnblockApps"] {
+        list_mut(data, key).retain(|entry| process_key(entry) != name);
+    }
+    Ok(())
+}
+
+fn change_block_data(
+    app_handle: &tauri::AppHandle,
+    change: impl FnOnce(&mut Map<String, Value>) -> Result<(), String>,
+) -> Result<(), String> {
+    let path = get_app_file_path(app_handle, "blockData.json")?;
+    let mut data = read_json_map(&path)?;
+    change(&mut data)?;
     write_json_map(&path, &data)
+}
+
+#[tauri::command]
+fn add_blocked_apps(apps: Vec<Value>, app_handle: tauri::AppHandle) -> Result<(), String> {
+    change_block_data(&app_handle, |data| {
+        add_apps(data, apps);
+        Ok(())
+    })
+}
+
+#[tauri::command]
+fn remove_blocked_app(process_name: String, app_handle: tauri::AppHandle) -> Result<(), String> {
+    let delay = get_delay_time_out(app_handle.clone())?;
+    change_block_data(&app_handle, |data| remove_app(data, &process_name, delay))
+}
+
+#[tauri::command]
+fn revoke_instant_delete(list_key: String, name: String, app_handle: tauri::AppHandle) -> Result<(), String> {
+    if !["allowedForUnblockApps", "allowedForUnblockWebsites"].contains(&list_key.as_str()) {
+        return Err("unknown list".into());
+    }
+    let name = name.trim().to_lowercase();
+    change_block_data(&app_handle, |data| {
+        list_mut(data, &list_key).retain(|entry| process_key(entry) != name);
+        Ok(())
+    })
 }
 
 #[tauri::command]
@@ -411,7 +467,7 @@ async fn turn_on_dns(is_strict: bool, app_handle: tauri::AppHandle) -> Result<()
 
     dns_cache_set(true);
 
-    save_preference(
+    store_preference(
         "enableProtectiveDNS".to_string(),
         serde_json::Value::Bool(true),
         app_handle.clone(),
@@ -719,8 +775,8 @@ async fn turn_off_safe_search(app_handle: tauri::AppHandle) -> Result<(), String
         return Err("safe search is locked".into());
     }
     disable_safe_search(&app_handle).await?;
-    save_preference("enforceSafeSearch".to_string(), Value::Bool(false), app_handle.clone())?;
-    save_preference(SAFE_SEARCH_UNLOCKED.to_string(), Value::Bool(false), app_handle)
+    store_preference("enforceSafeSearch".to_string(), Value::Bool(false), app_handle.clone())?;
+    store_preference(SAFE_SEARCH_UNLOCKED.to_string(), Value::Bool(false), app_handle)
 }
 
 #[tauri::command]
@@ -752,7 +808,7 @@ async fn enable_safe_search(app_handle: tauri::AppHandle) -> Result<bool, String
     let _ = std::fs::remove_file(&temp_path);
     result.map_err(|e| format!("elevated copy failed: {}", e))?;
 
-    if let Err(e) = save_preference(
+    if let Err(e) = store_preference(
         "enforceSafeSearch".to_string(),
         serde_json::Value::Bool(true),
         app_handle,
@@ -1441,34 +1497,8 @@ fn perform_sync_recovery(app_handle: &tauri::AppHandle) -> Result<(), String> {
         let res: Result<(), String> = (|| {
             let _= create_eagle_recurring_task();
 
-            let block_path = get_app_file_path(&app_handle, "blockData.json")?;
-            if !block_path.exists() || is_file_corrupted(&block_path) {
-                restore_default_block_data(&app_handle)?;
-            }
-
-            let prefs_path = get_app_file_path(&app_handle, "savedPreferences.json")?;
-            if !prefs_path.exists() || is_file_corrupted(&prefs_path) {
-                restore_default_preferences(&app_handle)?;
-            }
-
-            if let Ok(mut guard) = BLOCK_DATA_CACHE.lock() {
-                if guard.is_none() && block_path.exists() {
-                    if let Ok(map) = read_json_map(&block_path) {
-                        *guard = Some(map);
-                    }
-                }
-            }
-
-            if let Ok(mut guard) = SAVED_PREFERENCES_CACHE.lock() {
-                if guard.is_none() && prefs_path.exists() {
-                    if let Ok(map) = read_json_map(&prefs_path) {
-                        *guard = Some(map);
-                    }
-                }
-            }
-
-            restore_from_cache(&BLOCK_DATA_CACHE, &block_path)?;
-            restore_from_cache(&SAVED_PREFERENCES_CACHE, &prefs_path)?;
+            restore_from_memory(&get_app_file_path(&app_handle, "blockData.json")?)?;
+            restore_from_memory(&get_app_file_path(&app_handle, "savedPreferences.json")?)?;
 
             Ok(())
         })();
@@ -1481,47 +1511,15 @@ fn perform_sync_recovery(app_handle: &tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-fn restore_from_cache(cache: &Mutex<Option<Map<String, Value>>>, path: &PathBuf) -> Result<(), String> {
-    let cached = cache.lock().map_err(|e| e.to_string())?.clone();
-    if let Some(cached) = cached {
-        if read_json_map(path).map_or(true, |stored| stored != cached) {
-            write_json_map(path, &cached)?;
-        }
+fn restore_from_memory(path: &PathBuf) -> Result<(), String> {
+    let kept = read_json_map(path)?;
+    let on_disk = fs::read_to_string(path)
+        .ok()
+        .and_then(|content| serde_json::from_str::<Map<String, Value>>(&content).ok());
+    if on_disk.as_ref() != Some(&kept) {
+        write_json_map(path, &kept)?;
     }
     Ok(())
-}
-
-fn restore_default_block_data(app_handle: &tauri::AppHandle) -> Result<(), String> {
-    let path = get_app_file_path(app_handle, "blockData.json")?;
-    let default_data = serde_json::Map::new();
-    write_json_map(&path, &default_data)?;
-    
-    if let Ok(mut guard) = BLOCK_DATA_CACHE.lock() {
-        *guard = Some(default_data);
-    }
-    
-    Ok(())
-}
-
-fn restore_default_preferences(app_handle: &tauri::AppHandle) -> Result<(), String> {
-    let path = get_app_file_path(app_handle, "savedPreferences.json")?;
-    let mut default_prefs = serde_json::Map::new();
-
-    default_prefs.insert("delayTimeOut".to_string(), serde_json::Value::Number(serde_json::Number::from(180000u64)));
-    default_prefs.insert("blockSettingsSwitch".to_string(), serde_json::Value::Bool(false));
-    default_prefs.insert("enableProtectiveDNS".to_string(), serde_json::Value::Bool(false));
-    default_prefs.insert("enforceSafeSearch".to_string(), serde_json::Value::Bool(false));
-    
-    write_json_map(&path, &default_prefs)
-}
-
-fn is_file_corrupted(path: &std::path::PathBuf) -> bool {
-    match std::fs::read_to_string(path) {
-        Ok(content) => {
-            serde_json::from_str::<serde_json::Value>(&content).is_err()
-        }
-        Err(_) => true,
-    }
 }
 
 fn resolve_prod_exe_path() -> Result<String, String> {
@@ -1548,7 +1546,7 @@ fn enable_autostart(app_handle: tauri::AppHandle) -> Result<bool, String> {
     let (key, _) = hkcu.create_subkey(RUN_KEY).map_err(|e| e.to_string())?;
     key.set_value(RUN_VALUE_NAME, &quoted).map_err(|e| e.to_string())?;
 
-    let _ = save_preference("autoStart".to_string(), serde_json::Value::Bool(true), app_handle);
+    let _ = store_preference("autoStart".to_string(), serde_json::Value::Bool(true), app_handle);
     Ok(true)
 }
 
@@ -1566,7 +1564,10 @@ fn stop_settings_protection_worker() {
 }
 
 #[tauri::command]
-async fn stop_settings_and_app_protection() -> Result<bool, String> {
+async fn stop_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<bool, String> {
+    if read_preferences_for_key(&app_handle, "blockSettingsSwitch")? {
+        return Err("protection is still switched on".into());
+    }
     tauri::async_runtime::spawn_blocking(|| {
         let _ = delete_all_eagle_tasks();
         stop_vpn_detector_worker();
@@ -1840,7 +1841,7 @@ fn handle_delay_changes(setting_id: String, value: Option<serde_json::Value>,app
     if setting_id == DELAY_SETTINGS {
         let v = value.unwrap_or(serde_json::Value::Null);
         println!("handle_delay_changes: saving delayTimeOut = {}", v);
-        save_preference(DELAY_SETTINGS.to_string(), v, app_handle.clone())?;
+        store_preference(DELAY_SETTINGS.to_string(), v, app_handle.clone())?;
     }
     else if setting_id.contains("-->") {
         let parts: Vec<&str> = setting_id.splitn(2, "-->").collect();
@@ -1887,10 +1888,10 @@ fn handle_delay_changes(setting_id: String, value: Option<serde_json::Value>,app
     else {
         println!("handle_delay_changes: setting '{}' -> saving false", setting_id);
         if setting_id == "enforceSafeSearch" {
-            save_preference(SAFE_SEARCH_UNLOCKED.to_string(), Value::Bool(true), app_handle.clone())?;
+            store_preference(SAFE_SEARCH_UNLOCKED.to_string(), Value::Bool(true), app_handle.clone())?;
             let _ = app_handle.emit_all("preferences-updated", json!({}));
         } else {
-            save_preference(setting_id.clone(), serde_json::Value::Bool(false), app_handle.clone())?;
+            store_preference(setting_id.clone(), serde_json::Value::Bool(false), app_handle.clone())?;
         }
     }
 
@@ -1913,7 +1914,11 @@ fn stop_timer(setting_id: &str) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn start_countdown_timer(setting_id: String, remaining_time: Option<u64>, target_timeout: Option<u64>, app_handle: tauri::AppHandle) -> Result<(), String> {
+fn start_countdown_timer(setting_id: String, target_timeout: Option<u64>, app_handle: tauri::AppHandle) -> Result<(), String> {
+    start_timer(setting_id, None, target_timeout, app_handle)
+}
+
+fn start_timer(setting_id: String, remaining_time: Option<u64>, target_timeout: Option<u64>, app_handle: tauri::AppHandle) -> Result<(), String> {
     stop_timer(&setting_id)?;
 
     let now_ms = SystemTime::now()
@@ -2297,7 +2302,6 @@ async fn add_block_website(site: String, app_handle: tauri::AppHandle) -> Result
     if should_write {
         write_json_map(&path, &block_data)?;
         println!("add_block_website: appended '{}' to {}", site, key);
-        store_block_data_cached(&app_handle, &block_data)?;
     }
 
     let _ = tauri::Manager::emit_all(
@@ -2314,6 +2318,12 @@ async fn remove_block_website(site: String, app_handle: tauri::AppHandle) -> Res
     let site = site.trim();
     if site.is_empty() {
         return Err("empty site".into());
+    }
+
+    let delay = get_delay_time_out(app_handle.clone())?;
+    let block_data = read_json_map(&get_app_file_path(&app_handle, "blockData.json")?)?;
+    if !may_remove(&block_data, "allowedForUnblockWebsites", site, delay) {
+        return Err("this website cannot be removed without waiting for the delay".into());
     }
 
     println!("remove_block_website: removing {}", site);
@@ -2372,7 +2382,6 @@ async fn remove_block_website(site: String, app_handle: tauri::AppHandle) -> Res
 
     if changed {
         write_json_map(&path, &block_data)?;
-        store_block_data_cached(&app_handle, &block_data)?;
         let _ = tauri::Manager::emit_all(
             &app_handle,
             "block-data-updated",
@@ -2392,7 +2401,7 @@ fn prime_for_deletion(item_type: String, name: String, app_handle: tauri::AppHan
 
     println!("prime_for_deletion: priming '{}' for deletion (setting_id='{}')", name, setting_id);
 
-    start_countdown_timer(setting_id.clone(), None, None, app_handle.clone())
+    start_timer(setting_id.clone(), None, None, app_handle.clone())
         .map_err(|e| format!("prime_for_deletion: failed to start timer: {}", e))?;
 
     Ok(true)
@@ -2433,7 +2442,7 @@ fn reactivate_timers(app_handle: &tauri::AppHandle) -> Result<(), String> {
                     let target_opt_u64: Option<u64> = entry.get("targetTimeout")
                         .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok())));
 
-                    let _ = start_countdown_timer(
+                    let _ = start_timer(
                         setting_id.clone(),
                         Some(remaining),
                         target_opt_u64,
@@ -2676,26 +2685,9 @@ fn show_overlay(app_handle: &tauri::AppHandle, arguments: serde_json::Value) -> 
     Ok(())
 }
 
-fn load_block_data_cached(app_handle: &tauri::AppHandle) -> Result<Map<String, Value>, String> {
-    let mut guard = BLOCK_DATA_CACHE.lock().map_err(|e| e.to_string())?;
-    if let Some(m) = guard.as_ref() {
-        return Ok(m.clone());
-    }
-    let path = get_app_file_path(app_handle, "blockData.json")?;
-    let map = read_json_map(&path)?;
-    *guard = Some(map.clone());
-    Ok(map)
-}
-
-fn store_block_data_cached(_app_handle: &tauri::AppHandle, data: &Map<String, Value>) -> Result<(), String> {
-    let mut guard = BLOCK_DATA_CACHE.lock().map_err(|e| e.to_string())?;
-    *guard = Some(data.clone());
-    Ok(())
-}
-
 #[tauri::command]
 fn get_block_data_for_block_websites(app_handle: tauri::AppHandle) -> Result<Map<String, Value>, String> {
-    load_block_data_cached(&app_handle)
+    get_block_data(app_handle)
 }
 
 fn ensure_overlay_below_main(app_handle: &tauri::AppHandle) {
@@ -2817,7 +2809,9 @@ fn main() {
             turn_on_settings_and_app_protection,
             close_app,
             get_block_data,
-            save_block_data,
+            add_blocked_apps,
+            remove_blocked_app,
+            revoke_instant_delete,
             get_all_installed_apps,
             get_delay_time_out,
             start_countdown_timer,
@@ -2879,16 +2873,99 @@ mod tests {
         write_preferences_file(&path, &prefs).unwrap();
         prefs.insert(DELAY_SETTINGS.to_string(), json!(259200));
         write_preferences_file(&path, &prefs).unwrap();
-        assert_eq!(SAVED_PREFERENCES_CACHE.lock().unwrap().as_ref(), Some(&prefs));
 
         fs::write(&path, "{}").unwrap();
         let (done, finished) = std::sync::mpsc::channel();
         let target = path.clone();
-        thread::spawn(move || done.send(restore_from_cache(&SAVED_PREFERENCES_CACHE, &target)));
+        thread::spawn(move || done.send(restore_from_memory(&target)));
 
         assert_eq!(finished.recv_timeout(Duration::from_secs(5)), Ok(Ok(())));
-        assert_eq!(read_json_map(&path).unwrap(), prefs);
+        assert_eq!(serde_json::from_str::<Map<String, Value>>(&fs::read_to_string(&path).unwrap()).unwrap(), prefs);
+        forget(&path);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn forget(path: &PathBuf) {
+        STORE.lock().unwrap().remove(path);
+        if let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(BACKUP_KEY, winreg::enums::KEY_SET_VALUE) {
+            let _ = key.delete_value(path.to_string_lossy().as_ref());
+        }
+    }
+
+    fn test_file(name: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!("eagleblocker_{}_{}", name, std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("savedPreferences.json")
+    }
+
+    #[test]
+    fn edits_and_deletion_do_not_change_settings() {
+        let path = test_file("tamper");
+        let mut prefs = Map::new();
+        prefs.insert("blockSettingsSwitch".to_string(), json!(true));
+        write_json_map(&path, &prefs).unwrap();
+
+        fs::write(&path, r#"{"blockSettingsSwitch":false}"#).unwrap();
+        assert_eq!(read_json_map(&path).unwrap(), prefs);
+
+        fs::remove_file(&path).unwrap();
+        assert_eq!(read_json_map(&path).unwrap(), prefs);
+        restore_from_memory(&path).unwrap();
+        assert!(path.exists());
+
+        fs::write(&path, r#"{"blockSettingsSwitch":false}"#).unwrap();
+        STORE.lock().unwrap().remove(&path);
+        assert_eq!(read_json_map(&path).unwrap(), prefs);
+
+        fs::remove_file(&path).unwrap();
+        STORE.lock().unwrap().remove(&path);
+        assert_eq!(read_json_map(&path).unwrap(), prefs);
+
+        forget(&path);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn damaged_settings_without_a_backup_keep_protection_on() {
+        let path = test_file("damaged");
+        assert_eq!(read_json_map(&path).unwrap(), Map::new());
+
+        forget(&path);
+        fs::write(&path, "not json").unwrap();
+        assert_eq!(read_json_map(&path).unwrap().get("blockSettingsSwitch"), Some(&json!(true)));
+
+        forget(&path);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn ui_can_only_make_settings_stricter() {
+        for switch in ["enableProtectiveDNS", "enforceSafeSearch", "blockSettingsSwitch"] {
+            assert!(ui_may_save(1000, switch, &json!(true)));
+            assert!(!ui_may_save(1000, switch, &json!(false)));
+        }
+        assert!(ui_may_save(1000, DELAY_SETTINGS, &json!(2000)));
+        for delay in [json!(1000), json!(1), json!(null), json!("5000")] {
+            assert!(!ui_may_save(1000, DELAY_SETTINGS, &delay));
+        }
+        for key in [SAFE_SEARCH_UNLOCKED, "timerInfo"] {
+            assert!(!ui_may_save(1000, key, &json!(true)));
+        }
+    }
+
+    #[test]
+    fn blocked_items_are_only_removed_after_the_delay() {
+        let mut data = Map::new();
+        add_apps(&mut data, vec![json!({"processName": "Game.exe"}), json!("game.exe")]);
+        assert_eq!(data["blockedApps"], json!([{"processName": "Game.exe"}]));
+
+        assert!(remove_app(&mut data, "game.exe", 1000).is_err());
+        assert!(!may_remove(&data, "allowedForUnblockWebsites", "example.com", 1000));
+
+        data.insert("allowedForUnblockApps".to_string(), json!(["Game.exe"]));
+        remove_app(&mut data, "game.exe", 1000).unwrap();
+        assert_eq!(data["blockedApps"], json!([]));
+        assert_eq!(data["allowedForUnblockApps"], json!([]));
     }
 
     #[test]
