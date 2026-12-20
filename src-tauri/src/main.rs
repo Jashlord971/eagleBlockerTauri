@@ -3165,6 +3165,31 @@ fn get_user_specific_lock_port() -> Result<String, String> {
     Ok(format!("127.0.0.1:{}", port))
 }
 
+fn run_elevated_exe(file: &str, argument: &str) -> Result<(), String> {
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; $p = Start-Process -FilePath '{}' -ArgumentList '{}' -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode",
+        file.replace('\'', "''"),
+        argument.replace('\'', "''")
+    );
+    let output = run_hidden_output("powershell", &["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+        .map_err(|e| format!("failed to spawn powershell: {}", e))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(format!("{} {} failed with code {:?}: {}", file, argument, output.status.code(), String::from_utf8_lossy(&output.stderr)))
+}
+
+fn ensure_service_running() {
+    thread::spawn(|| {
+        let Ok(exe) = env::current_exe() else { return };
+        let roots: Vec<String> = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"].iter().filter_map(|name| env::var(name).ok()).collect();
+        let Some((file, argument)) = service::action_for(&exe, &service::state(), &roots) else { return };
+        if let Err(e) = run_elevated_exe(&file, &argument) {
+            eprintln!("ensure_service_running: {}", e);
+        }
+    });
+}
+
 fn run_service_command(argument: &str) -> Option<i32> {
     let outcome = match argument {
         "--service" => service::run_as_service(),
@@ -3211,8 +3236,8 @@ fn main() {
             let app_handle = app.app_handle();
             let app_clone = app_handle.clone();
             enable_autostart(app_clone)?;
-    
-    
+            ensure_service_running();
+
             if let Err(e) = reactivate_timers(&app_handle) {
                 eprintln!("reactivate_timers failed during setup: {}", e);
             }

@@ -283,7 +283,58 @@ pub fn put(file: &str, content: &str) -> Result<(), ServiceError> {
     put_to(PIPE_NAME, file, content)
 }
 
+#[derive(Debug, PartialEq)]
+pub enum Condition {
+    Missing,
+    Stopped,
+    Running,
+}
+
+pub fn state() -> Condition {
+    if cfg!(test) {
+        return Condition::Missing;
+    }
+    let opened = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .and_then(|manager| manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS));
+    match opened.and_then(|service| service.query_status()) {
+        Ok(status) if status.current_state == ServiceState::Running => Condition::Running,
+        Ok(_) => Condition::Stopped,
+        Err(_) => Condition::Missing,
+    }
+}
+
+pub fn protected_install_path_in(exe: &Path, roots: &[String]) -> bool {
+    let exe = exe.to_string_lossy().to_lowercase().replace('/', "\\");
+    roots.iter().any(|root| {
+        let root = root.to_lowercase().replace('/', "\\");
+        let root = root.trim_end_matches('\\');
+        !root.is_empty() && exe.starts_with(&format!("{root}\\"))
+    })
+}
+
+pub fn protected_install_path(exe: &Path) -> bool {
+    let roots: Vec<String> = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .collect();
+    protected_install_path_in(exe, &roots)
+}
+
+pub fn action_for(exe: &Path, state: &Condition, roots: &[String]) -> Option<(String, String)> {
+    if !protected_install_path_in(exe, roots) {
+        return None;
+    }
+    match state {
+        Condition::Missing => Some((exe.to_string_lossy().to_string(), "--install-service".to_string())),
+        Condition::Stopped => Some(("sc.exe".to_string(), format!("start {SERVICE_NAME}"))),
+        Condition::Running => None,
+    }
+}
+
 pub fn install_service(exe: &Path) -> Result<(), String> {
+    if !protected_install_path(exe) {
+        return Err("the service can only be installed from a Program Files folder, which normal users cannot change".to_string());
+    }
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)
         .map_err(|e| format!("could not open the service manager: {e}"))?;
     let info = ServiceInfo {
@@ -412,6 +463,38 @@ mod tests {
         assert!(!client_path_allowed(Path::new(r"C:\Users\someone\eagleblocker.exe"), dir));
         assert!(!client_path_allowed(Path::new(r"C:\Program Files\EagleBlocker\sub\eagleblocker.exe"), dir));
         assert!(!client_path_allowed(Path::new(r"C:\Program Files\EagleBlockerEvil\eagleblocker.exe"), dir));
+    }
+
+    #[test]
+    fn the_service_is_only_installed_from_program_files() {
+        let roots = vec![r"C:\Program Files".to_string(), r"C:\Program Files (x86)\".to_string()];
+        let installed = Path::new(r"C:\Program Files\EagleBlocker\eagleblocker.exe");
+        let in_appdata = Path::new(r"C:\Users\someone\AppData\Local\eagleblocker\eagleblocker.exe");
+        let lookalike = Path::new(r"C:\Program Files Evil\eagleblocker.exe");
+        assert!(protected_install_path_in(installed, &roots));
+        assert!(protected_install_path_in(Path::new(r"c:\program files (x86)\EagleBlocker\eagleblocker.exe"), &roots));
+        assert!(!protected_install_path_in(in_appdata, &roots));
+        assert!(!protected_install_path_in(lookalike, &roots));
+        assert!(!protected_install_path_in(installed, &[]));
+        assert!(!protected_install_path_in(installed, &[String::new()]));
+    }
+
+    #[test]
+    fn app_launch_installs_or_starts_the_service_only_for_installed_copies() {
+        let roots = vec![r"C:\Program Files".to_string()];
+        let installed = Path::new(r"C:\Program Files\EagleBlocker\eagleblocker.exe");
+        let dev = Path::new(r"C:\Users\someone\eagleBlockerTauri\src-tauri\target\debug\eagleblocker.exe");
+        assert_eq!(
+            action_for(installed, &Condition::Missing, &roots),
+            Some((installed.to_string_lossy().to_string(), "--install-service".to_string()))
+        );
+        assert_eq!(
+            action_for(installed, &Condition::Stopped, &roots),
+            Some(("sc.exe".to_string(), format!("start {SERVICE_NAME}")))
+        );
+        assert_eq!(action_for(installed, &Condition::Running, &roots), None);
+        assert_eq!(action_for(dev, &Condition::Missing, &roots), None);
+        assert_eq!(action_for(dev, &Condition::Stopped, &roots), None);
     }
 
     #[test]
