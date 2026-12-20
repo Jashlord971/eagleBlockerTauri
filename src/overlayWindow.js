@@ -121,10 +121,6 @@ function hideElement(id) {
     }
 }
 
-function closeOverlay(){
-    invoke('close_overlay_window');
-}
-
 function initializeCloseButton(){
     const closeButton = document.getElementById('closeBtn');
     if(!closeButton){

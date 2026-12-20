@@ -1790,7 +1790,6 @@ fn close_invoking_window(window: tauri::Window) -> Result<(), String> {
     window.close().map_err(|e| e.to_string())
 }
 
-#[tauri::command]
 fn close_overlay_window(app_handle: tauri::AppHandle){
     close_window(&app_handle, "overlay_window");
     OVERLAY_OPEN.store(false, Ordering::SeqCst);
@@ -2954,7 +2953,7 @@ fn main() {
         .on_window_event(|event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event.event() {
                 let label  = event.window().label();
-                if label == "main1" || label == "overlay_window1" {
+                if label == "main1" || label == "overlay_window" {
                     let should_block = read_preferences_for_key(&event.window().app_handle(), "blockSettingsSwitch").unwrap_or(false);
                     if should_block {
                         api.prevent_close();
@@ -3015,7 +3014,6 @@ fn main() {
             get_change_status,
             prime_for_deletion,
             remove_block_website,
-            close_overlay_window,
             show_delay_for_priming_deletion,
             close_invoking_window,
             close_confirmation_dialog,
