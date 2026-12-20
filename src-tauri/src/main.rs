@@ -1543,7 +1543,7 @@ fn extract_vpn_extension(manifest: &serde_json::Value, manifest_text: &str, mani
         .and_then(|p| p.as_array())
         .map(|a| {
             a.iter().any(|v| {
-                v.as_str().map(|s| s == "proxy" || s == "webRequest").unwrap_or(false)
+                v.as_str().map(|s| s == "proxy").unwrap_or(false)
             })
         })
         .unwrap_or(false);
@@ -1610,125 +1610,36 @@ fn extract_vpn_extension(manifest: &serde_json::Value, manifest_text: &str, mani
     }))
 }
 
-fn run_powershell_hidden(script: &str) -> Result<std::process::Output, String> {
-    let args = [
-        "-NoLogo",
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy", "Bypass",
-        "-WindowStyle", "Hidden",
-        "-Command",
-        script,
-    ];
-    run_hidden_output("powershell.exe", &args)
+fn subfolders(path: &Path) -> Vec<PathBuf> {
+    fs::read_dir(path)
+        .map(|entries| entries.flatten().map(|entry| entry.path()).filter(|path| path.is_dir()).collect())
+        .unwrap_or_default()
+}
+
+fn vpn_extensions_in(user_data: &Path, browser_name: &str) -> Vec<serde_json::Value> {
+    subfolders(user_data)
+        .iter()
+        .flat_map(|profile| subfolders(&profile.join("Extensions")))
+        .flat_map(|extension| subfolders(&extension))
+        .filter_map(|version| {
+            let manifest_path = version.join("manifest.json");
+            let text = fs::read_to_string(&manifest_path).ok()?;
+            let text = text.trim_start_matches('\u{feff}');
+            let manifest = serde_json::from_str(text).ok()?;
+            extract_vpn_extension(&manifest, text, &manifest_path, browser_name)
+        })
+        .collect()
 }
 
 fn detect_vpn_proxy_all_browsers() -> Result<Vec<serde_json::Value>, String> {
-    let ps = r#"
-    $ErrorActionPreference = 'SilentlyContinue'
-    $result = @()
-    $local = $env:LOCALAPPDATA
-    $targets = @(
-        @{ Name='Chrome'; Path=(Join-Path $local 'Google\Chrome\User Data\Default\extensions') },
-        @{ Name='Edge'; Path=(Join-Path $local 'Microsoft\Edge\User Data\Default\extensions') }
-    )
-    foreach($t in $targets){
-        if(Test-Path $t.Path){
-            Get-ChildItem $t.Path -Directory -ErrorAction SilentlyContinue | ForEach-Object {
-                $extId = $_.Name
-                Get-ChildItem $_.FullName -Directory -ErrorAction SilentlyContinue | ForEach-Object {
-                    $mf = Join-Path $_.FullName 'manifest.json'
-                    if(Test-Path $mf){
-                        try {
-                            $j = Get-Content $mf -Raw | ConvertFrom-Json
-                            $perms = @()
-                            if($j.permissions){ $perms = @($j.permissions) }
-                            $hasProxy = $perms -contains 'proxy' -or $perms -contains 'webRequest'
-                            $text = Get-Content $mf -Raw
-                            $name = $j.name
-                            $desc = $j.description
-                            $home = $j.homepage_url
-                            $isVPN = ($text -match '(?i)vpn|veepn') -or ($name -match '(?i)vpn') -or ($desc -match '(?i)vpn') -or ($home -match '(?i)vpn')
-                            if($hasProxy -and $isVPN){
-                                $result += [pscustomobject]@{
-                                    id = $extId
-                                    name = $name
-                                    version = $j.version
-                                    homepage_url = $home
-                                    description = $desc
-                                    permissions = $perms
-                                    browser = $t.Name
-                                    has_proxy_permission = $hasProxy
-                                    is_vpn = $true
-                                    manifest_path = $mf
-                                }
-                            }
-                        } catch {}
-                    }
-                }
-            }
-        }
-    }
-
-    $result | ConvertTo-Json -Compress
-    "#;
-
-    if let Ok(out) = run_powershell_hidden(ps) {
-        if out.status.success() {
-            let mut s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if s.starts_with('\u{feff}') {
-                s = s.trim_start_matches('\u{feff}').to_string();
-            }
-            if s.starts_with('[') {
-                if let Ok(parsed) = serde_json::from_str::<Vec<serde_json::Value>>(&s) {
-                    if !parsed.is_empty() {
-                        return Ok(parsed);
-                    }
-                }
-            } else if s.starts_with('{') {
-                if let Ok(one) = serde_json::from_str::<serde_json::Value>(&s) {
-                    return Ok(vec![one]);
-                }
-            }
-        }
-    }
-
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .ok_or("LOCALAPPDATA not found")?;
-    let mut vpn_extensions = Vec::new();
-    let browser_paths = vec![
-        ("Chrome", base.clone(), "Google\\Chrome\\User Data\\Default\\extensions"),
-        ("Edge", base.clone(), "Microsoft\\Edge\\User Data\\Default\\extensions"),
-    ];
 
-    for (browser_name, base_path, rel_path) in browser_paths {
-        let mut full_path = base_path.clone();
-        full_path.push(rel_path);
-        if !full_path.exists() { continue; }
-        if let Ok(entries) = fs::read_dir(&full_path) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_dir() { continue; }
-                if let Ok(version_entries) = fs::read_dir(&path) {
-                    for version_entry in version_entries.flatten() {
-                        let version_path = version_entry.path();
-                        let manifest_path = version_path.join("manifest.json");
-                        if manifest_path.exists() {
-                            if let Ok(manifest_text) = fs::read_to_string(&manifest_path) {
-                                if let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&manifest_text) {
-                                    if let Some(vpn_ext) = extract_vpn_extension(&manifest, &manifest_text, &manifest_path, browser_name) {
-                                        vpn_extensions.push(vpn_ext);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(vpn_extensions)
+    Ok([("Chrome", r"Google\Chrome\User Data"), ("Edge", r"Microsoft\Edge\User Data")]
+        .iter()
+        .flat_map(|(browser_name, folder)| vpn_extensions_in(&base.join(folder), browser_name))
+        .collect())
 }
 
 fn perform_sync_recovery(app_handle: &tauri::AppHandle) -> Result<(), String> {
@@ -3430,6 +3341,33 @@ mod tests {
         );
         let fixed_v6 = "Statically Configured DNS Servers:    2606:4700:4700::1111\r\n";
         assert_eq!(static_dns_servers(fixed_v6), ["2606:4700:4700::1111"]);
+    }
+
+    #[test]
+    fn vpn_extensions_are_found_in_every_profile() {
+        let root = env::temp_dir().join(format!("eagleblocker_profiles_{}", std::process::id()));
+        let manifest = "\u{feff}{\"name\":\"Some VPN\",\"version\":\"1\",\"permissions\":[\"proxy\"]}";
+        for profile in ["Default", "Profile 1", "Profile 2"] {
+            let version = root.join(profile).join("Extensions").join("abc").join("1.0");
+            fs::create_dir_all(&version).unwrap();
+            fs::write(version.join("manifest.json"), manifest).unwrap();
+        }
+
+        let found = vpn_extensions_in(&root, "Chrome");
+        fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(found.len(), 3);
+    }
+
+    #[test]
+    fn an_ad_blocker_that_mentions_vpns_is_not_a_vpn() {
+        let flagged = |permissions: Value| {
+            let manifest = json!({ "name": "AdBlock", "description": "Also works with your VPN", "permissions": permissions });
+            extract_vpn_extension(&manifest, &manifest.to_string(), &PathBuf::from("manifest.json"), "Edge").is_some()
+        };
+
+        assert!(!flagged(json!(["webRequest", "storage"])));
+        assert!(flagged(json!(["proxy", "storage"])));
     }
 
     #[test]
