@@ -1393,10 +1393,9 @@ fn stop_settings_protection_worker() {
         }
     }
     
-    if let Ok(mut gh) = PROTECTION_HANDLE.lock() {
-        if let Some(h) = gh.take() {
-            let _ = h.join();
-        }
+    let handle = PROTECTION_HANDLE.lock().ok().and_then(|mut gh| gh.take());
+    if let Some(h) = handle {
+        let _ = h.join();
     }
 }
 
@@ -2753,5 +2752,26 @@ mod tests {
         thread::spawn(move || done.send(stop_timer("test-timer")));
 
         assert_eq!(finished.recv_timeout(Duration::from_secs(5)), Ok(Ok(())));
+    }
+
+    #[test]
+    fn stopping_protection_releases_the_lock_before_waiting() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen = stop.clone();
+        *PROTECTION_STOP.lock().unwrap() = Some(stop);
+        *PROTECTION_HANDLE.lock().unwrap() = Some(thread::spawn(move || {
+            while !seen.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            drop(PROTECTION_HANDLE.lock().unwrap());
+        }));
+
+        let (done, finished) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            stop_settings_protection_worker();
+            done.send(())
+        });
+
+        assert_eq!(finished.recv_timeout(Duration::from_secs(5)), Ok(()));
     }
 }
