@@ -153,6 +153,12 @@ const DNS_STRICT: &str = "dnsStrict";
 const DNS_BEFORE: &str = "dnsBefore";
 const STRICT_DNS: [&str; 2] = ["185.228.168.168", "185.228.169.168"];
 const LENIENT_DNS: [&str; 2] = ["208.67.222.123", "208.67.220.123"];
+const STRICT_DNS_V6: [&str; 2] = ["2a0d:2a00:1::", "2a0d:2a00:2::"];
+const LENIENT_DNS_V6: [&str; 2] = ["2620:119:35::123", "2620:119:53::123"];
+const BROWSER_REGISTRY_KEYS: [&str; 2] = [
+    r"SOFTWARE\Clients\StartMenuInternet",
+    r"SOFTWARE\WOW6432Node\Clients\StartMenuInternet",
+];
 
 const PROTECTED_SYSTEM_APPS : [(&str, &[&str]); 3] = [
     ("Task Manager", &["taskmgr.exe"]),
@@ -466,14 +472,19 @@ fn is_dns_made_safe_cached() -> Result<bool, String> {
 async fn turn_on_dns(is_strict: bool, app_handle: tauri::AppHandle) -> Result<(), String> {
     let interface_name = get_active_interface_name()?;
     let preferences = read_json_map(&get_preferences_path(&app_handle)?)?;
-    let shown = show_dns_servers(&interface_name)?;
+    let shown = show_dns_servers("ipv4", &interface_name)?;
 
     if !is_strict && lenient_needs_delay(&preferences, &shown) {
         return Err("switching to the less strict level needs the delay first".into());
     }
 
     if !uses_safe_dns(&shown) {
-        let before = json!({ "interface": interface_name, "servers": static_dns_servers(&shown) });
+        let shown_v6 = show_dns_servers("ipv6", &interface_name)?;
+        let before = json!({
+            "interface": interface_name,
+            "servers": static_dns_servers(&shown),
+            "servers6": static_dns_servers(&shown_v6)
+        });
         store_preference(DNS_BEFORE.to_string(), before, app_handle.clone())?;
     }
 
@@ -533,7 +544,7 @@ fn get_active_interface_name() -> Result<String, String> {
 }
 
 fn is_safe_dns(interface_name: &str) -> Result<bool, String> {
-    Ok(uses_safe_dns(&show_dns_servers(interface_name)?))
+    Ok(uses_safe_dns(&show_dns_servers("ipv4", interface_name)?))
 }
 
 fn uses_safe_dns(shown: &str) -> bool {
@@ -546,8 +557,11 @@ fn static_dns_servers(shown: &str) -> Vec<String> {
     if !shown.contains("Statically Configured") {
         return Vec::new();
     }
-    let address = Regex::new(r"\b\d{1,3}(\.\d{1,3}){3}\b").expect("valid pattern");
-    address.find_iter(shown).map(|found| found.as_str().to_string()).collect()
+    shown
+        .split_whitespace()
+        .filter(|word| word.parse::<IpAddr>().is_ok())
+        .map(str::to_string)
+        .collect()
 }
 
 fn strict_in_use(preferences: &Map<String, Value>, shown: &str) -> bool {
@@ -568,20 +582,48 @@ fn lenient_needs_delay(preferences: &Map<String, Value>, shown: &str) -> bool {
 #[tauri::command]
 async fn is_dns_strict(app_handle: tauri::AppHandle) -> Result<bool, String> {
     let preferences = read_json_map(&get_preferences_path(&app_handle)?)?;
-    let shown = show_dns_servers(&get_active_interface_name()?)?;
+    let shown = show_dns_servers("ipv4", &get_active_interface_name()?)?;
     Ok(strict_in_use(&preferences, &shown))
 }
 
-fn restore_dns_command(interface_name: &str, servers: &[String]) -> String {
+fn dns_command(family: &str, interface_name: &str, servers: &[String]) -> String {
     let name = interface_name.replace('"', "");
     let Some((primary, others)) = servers.split_first() else {
-        return format!("netsh interface ipv4 set dns name=\"{name}\" dhcp");
+        return format!("netsh interface {family} set dns name=\"{name}\" dhcp");
     };
-    let mut commands = vec![format!("netsh interface ipv4 set dns name=\"{name}\" static {primary} primary")];
+    let mut commands = vec![format!(
+        "netsh interface {family} set dns name=\"{name}\" static {primary} primary validate=no"
+    )];
     for (index, server) in others.iter().enumerate() {
-        commands.push(format!("netsh interface ipv4 add dns name=\"{name}\" {server} index={}", index + 2));
+        commands.push(format!(
+            "netsh interface {family} add dns name=\"{name}\" {server} index={} validate=no",
+            index + 2
+        ));
     }
     commands.join(" && ")
+}
+
+fn safe_dns_command(interface_name: &str, is_strict: bool) -> String {
+    let (v4, v6) = if is_strict { (STRICT_DNS, STRICT_DNS_V6) } else { (LENIENT_DNS, LENIENT_DNS_V6) };
+    format!(
+        "{} && {}",
+        dns_command("ipv4", interface_name, &v4.map(String::from)),
+        dns_command("ipv6", interface_name, &v6.map(String::from))
+    )
+}
+
+fn recorded_servers(before: Option<&Value>, key: &str) -> Vec<String> {
+    before
+        .and_then(|b| b.get(key))
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .filter(|server| server.parse::<IpAddr>().is_ok())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn secure_dns_restore_command(policies: &str) -> String {
@@ -607,21 +649,10 @@ async fn turn_off_dns(app_handle: tauri::AppHandle) -> Result<(), String> {
         Some(name) => name.to_string(),
         None => get_active_interface_name()?,
     };
-    let servers: Vec<String> = before
-        .and_then(|b| b.get("servers"))
-        .and_then(Value::as_array)
-        .map(|list| {
-            list.iter()
-                .filter_map(Value::as_str)
-                .filter(|server| server.parse::<IpAddr>().is_ok())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-
     let command = format!(
-        "{} && {}",
-        restore_dns_command(&interface_name, &servers),
+        "{} && {} && {}",
+        dns_command("ipv4", &interface_name, &recorded_servers(before, "servers")),
+        dns_command("ipv6", &interface_name, &recorded_servers(before, "servers6")),
         secure_dns_restore_command(r"HKLM\SOFTWARE\Policies")
     );
     run_elevated_command(command).await?;
@@ -632,10 +663,10 @@ async fn turn_off_dns(app_handle: tauri::AppHandle) -> Result<(), String> {
     store_preference(DNS_STRICT.to_string(), Value::Bool(false), app_handle)
 }
 
-fn show_dns_servers(interface_name: &str) -> Result<String, String> {
+fn show_dns_servers(family: &str, interface_name: &str) -> Result<String, String> {
     let output = run_hidden_output(
         "netsh",
-        &["interface", "ipv4", "show", "dnsservers", "name=", interface_name],
+        &["interface", family, "show", "dnsservers", "name=", interface_name],
     )
     .map_err(|e| format!("Failed to execute netsh command: {}", e))?;
 
@@ -762,14 +793,11 @@ fn secure_dns_off_command(policies: &str) -> String {
 }
 
 async fn configure_safe_dns(interface_name: &str, is_strict: bool) -> Result<(), String> {
-    let [primary_dns, secondary_dns] = if is_strict { STRICT_DNS } else { LENIENT_DNS };
-
-    let netsh_command = format!(
-        "netsh interface ipv4 set dns name=\"{}\" static {} primary && netsh interface ipv4 add dns name=\"{}\" {} index=2",
-        interface_name, primary_dns, interface_name, secondary_dns
+    let command = format!(
+        "{} && {}",
+        safe_dns_command(interface_name, is_strict),
+        secure_dns_off_command(r"HKLM\SOFTWARE\Policies")
     );
-
-    let command = format!("{} && {}", netsh_command, secure_dns_off_command(r"HKLM\SOFTWARE\Policies"));
     println!("Command: {}", &command);
     run_elevated_command(command).await
 }
@@ -1153,15 +1181,61 @@ fn requires_supported_browser(prefs: &Map<String, Value>) -> bool {
         .any(|key| prefs.get(*key).and_then(Value::as_bool).unwrap_or(false))
 }
 
+fn exe_from_browser_command(command: &str) -> Option<String> {
+    let command = command.trim();
+    let exe_path = match command.strip_prefix('"') {
+        Some(rest) => rest.split('"').next()?,
+        None => &command[..command.to_ascii_lowercase().find(".exe")? + 4],
+    };
+    let file_name = std::path::Path::new(exe_path).file_name()?.to_str()?.to_lowercase();
+    file_name.ends_with(".exe").then_some(file_name)
+}
+
+fn registered_browsers(keys: impl IntoIterator<Item = RegKey>) -> Vec<(String, String)> {
+    let mut browsers = Vec::new();
+    for key in keys {
+        for name in key.enum_keys().filter_map(Result::ok) {
+            let Ok(browser) = key.open_subkey(&name) else { continue };
+            let Ok(command) = browser
+                .open_subkey(r"shell\open\command")
+                .and_then(|open| open.get_value::<String, _>(""))
+            else {
+                continue;
+            };
+            if let Some(exe) = exe_from_browser_command(&command) {
+                let display_name = browser.get_value::<String, _>("").unwrap_or_else(|_| exe.clone());
+                browsers.push((exe, display_name));
+            }
+        }
+    }
+    browsers
+}
+
+fn unsupported_browsers(registered: Vec<(String, String)>) -> HashMap<String, String> {
+    let mut browsers: HashMap<String, String> = registered.into_iter().collect();
+    for name in UNSUPPORTED_BROWSER_PROCS.iter() {
+        browsers.entry(name.clone()).or_insert_with(|| name.clone());
+    }
+    for supported_or_generic in ["chrome.exe", "msedge.exe", "launcher.exe"] {
+        browsers.remove(supported_or_generic);
+    }
+    browsers
+}
+
 fn flag_proxies_and_dns_bypassers(app_clone: tauri::AppHandle, running: HashSet<String>) -> Result<bool, String> {
-    for process_name in UNSUPPORTED_BROWSER_PROCS.iter() {
+    let registry = [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER]
+        .into_iter()
+        .flat_map(|hive| BROWSER_REGISTRY_KEYS.map(|key| RegKey::predef(hive).open_subkey(key)))
+        .filter_map(Result::ok);
+
+    for (process_name, display_name) in unsupported_browsers(registered_browsers(registry)).iter() {
         if running.contains(process_name) && !is_embedded_webview(process_name) {
             println!(
                 "flag path: unsupported_browser (process='{}')",
                 process_name
             );
             let arguments = serde_json::json!({
-                "displayName": process_name,
+                "displayName": display_name,
                 "processName": process_name,
                 "code" : "unsupported_browser"
             });
@@ -3282,11 +3356,51 @@ mod tests {
         assert_eq!(static_dns_servers(fixed), ["1.1.1.1", "8.8.8.8"]);
         assert!(static_dns_servers("DNS servers configured through DHCP:  192.168.1.1").is_empty());
 
-        assert_eq!(restore_dns_command("Wi-Fi", &[]), "netsh interface ipv4 set dns name=\"Wi-Fi\" dhcp");
+        assert_eq!(dns_command("ipv4", "Wi-Fi", &[]), "netsh interface ipv4 set dns name=\"Wi-Fi\" dhcp");
         assert_eq!(
-            restore_dns_command("Wi-Fi", &static_dns_servers(fixed)),
-            "netsh interface ipv4 set dns name=\"Wi-Fi\" static 1.1.1.1 primary && netsh interface ipv4 add dns name=\"Wi-Fi\" 8.8.8.8 index=2"
+            dns_command("ipv4", "Wi-Fi", &static_dns_servers(fixed)),
+            "netsh interface ipv4 set dns name=\"Wi-Fi\" static 1.1.1.1 primary validate=no && netsh interface ipv4 add dns name=\"Wi-Fi\" 8.8.8.8 index=2 validate=no"
         );
+        let fixed_v6 = "Statically Configured DNS Servers:    2606:4700:4700::1111\r\n";
+        assert_eq!(static_dns_servers(fixed_v6), ["2606:4700:4700::1111"]);
+    }
+
+    #[test]
+    fn both_address_families_are_filtered() {
+        for (is_strict, v4, v6) in [(true, STRICT_DNS, STRICT_DNS_V6), (false, LENIENT_DNS, LENIENT_DNS_V6)] {
+            let command = safe_dns_command("Wi-Fi", is_strict);
+            for server in v4.iter().chain(v6.iter()) {
+                assert!(server.parse::<IpAddr>().is_ok());
+                assert!(command.contains(server));
+            }
+            assert!(command.contains("interface ipv6 set dns"));
+        }
+    }
+
+    #[test]
+    fn browsers_registered_with_windows_are_unsupported() {
+        let test_key = format!(r"Software\EagleBlockerBrowserTest{}", std::process::id());
+        let hive = RegKey::predef(HKEY_CURRENT_USER);
+        for (entry, name, command) in [
+            ("LibreWolf", "LibreWolf", r#""C:\Program Files\LibreWolf\librewolf.exe""#),
+            ("Unquoted", "Unquoted", r"C:\Program Files\Some Browser\Some.exe -osint"),
+            ("Chrome", "Google Chrome", r#""C:\Program Files\Google\Chrome\Application\chrome.exe""#),
+            ("Generic", "Generic", r#""C:\Generic\launcher.exe""#),
+        ] {
+            let (browser, _) = hive.create_subkey(format!(r"{test_key}\{entry}")).unwrap();
+            browser.set_value("", &name.to_string()).unwrap();
+            let (open, _) = browser.create_subkey(r"shell\open\command").unwrap();
+            open.set_value("", &command.to_string()).unwrap();
+        }
+
+        let found = unsupported_browsers(registered_browsers([hive.open_subkey(&test_key).unwrap()]));
+        hive.delete_subkey_all(&test_key).unwrap();
+
+        assert_eq!(found.get("librewolf.exe").map(String::as_str), Some("LibreWolf"));
+        assert!(found.contains_key("some.exe"));
+        assert!(found.contains_key("firefox.exe"));
+        assert!(!found.contains_key("chrome.exe"));
+        assert!(!found.contains_key("launcher.exe"));
     }
 
     #[cfg(windows)]
