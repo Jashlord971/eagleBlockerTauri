@@ -815,6 +815,12 @@ fn flag_blocked_apps(app_clone: tauri::AppHandle, running: HashSet<String>) -> R
     Ok(false)
 }
 
+fn requires_supported_browser(prefs: &Map<String, Value>) -> bool {
+    ["enableProtectiveDNS", "enforceSafeSearch"]
+        .iter()
+        .any(|key| prefs.get(*key).and_then(Value::as_bool).unwrap_or(false))
+}
+
 fn flag_proxies_and_dns_bypassers(app_clone: tauri::AppHandle, running: HashSet<String>) -> Result<bool, String> {
     for process_name in UNSUPPORTED_BROWSER_PROCS.iter() {
         if running.contains(process_name) && !is_embedded_webview(process_name) {
@@ -999,8 +1005,8 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
         let mut last_dns_pref_refresh = std::time::Instant::now() - dns_pref_refresh_interval;
         let mut running_snapshot: HashSet<String> = HashSet::new();
         let mut title_flagged_snapshot = false;
-        let mut is_dns_protection_on = false;
-        
+        let mut block_unsupported_browsers = false;
+
         loop {
             let loop_start_time = std::time::Instant::now();
             
@@ -1017,7 +1023,10 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
             }
 
             if last_dns_pref_refresh.elapsed() >= dns_pref_refresh_interval {
-                is_dns_protection_on = read_preferences_for_key(&app_clone, "enableProtectiveDNS").unwrap_or(false);
+                block_unsupported_browsers = get_preferences_path(&app_clone)
+                    .and_then(|path| read_preferences_file(&path))
+                    .map(|prefs| requires_supported_browser(&prefs))
+                    .unwrap_or(false);
                 last_dns_pref_refresh = std::time::Instant::now();
             }
 
@@ -1058,7 +1067,7 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
                     has_flagged = flag_blocked_apps(app_clone.clone(), running_snapshot.clone()).unwrap_or(false);
                 }
                 
-                if !has_flagged && is_dns_protection_on {
+                if !has_flagged && block_unsupported_browsers {
                     has_flagged = flag_proxies_and_dns_bypassers(app_clone.clone(), running_snapshot.clone()).unwrap_or(false);
                 }
                 
@@ -2777,6 +2786,19 @@ mod tests {
         assert_eq!(fs::read_to_string(&target).unwrap(), "new");
         assert!(permissions().contains("(I)"));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn either_dns_or_safe_search_requires_a_supported_browser() {
+        for (dns, safe_search, expected) in
+            [(false, false, false), (true, false, true), (false, true, true), (true, true, true)]
+        {
+            let mut prefs = Map::new();
+            prefs.insert("enableProtectiveDNS".to_string(), json!(dns));
+            prefs.insert("enforceSafeSearch".to_string(), json!(safe_search));
+            assert_eq!(requires_supported_browser(&prefs), expected);
+        }
+        assert!(!requires_supported_browser(&Map::new()));
     }
 
     #[test]
