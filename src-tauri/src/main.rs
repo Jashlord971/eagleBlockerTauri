@@ -2806,6 +2806,7 @@ async fn activate_app_and_settings_protection(app_handle: tauri::AppHandle) -> R
         return Err(e);
     }
 
+    store_preference("blockSettingsSwitch".to_string(), Value::Bool(true), app_handle.clone())?;
     match turn_on_settings_and_app_protection(app_handle) {
         Ok(_) => {
             let _= create_eagle_recurring_task();
