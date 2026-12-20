@@ -195,10 +195,17 @@ fn instance_data_dir(path: PathBuf, instance: Option<String>) -> PathBuf {
     }
 }
 
+fn instance_name() -> Option<String> {
+    if cfg!(feature = "multiple-instances") {
+        env::var("EAGLE_INSTANCE").ok().filter(|name| !name.is_empty())
+    } else {
+        None
+    }
+}
+
 fn data_dir(app_handle: &tauri::AppHandle) -> Result<PathBuf, String> {
     let path = app_data_dir(&app_handle.config()).ok_or("No app data dir")?;
-    let instance = if cfg!(feature = "multiple-instances") { env::var("EAGLE_INSTANCE").ok() } else { None };
-    Ok(instance_data_dir(path, instance))
+    Ok(instance_data_dir(path, instance_name()))
 }
 
 fn get_preferences_path(app_handle: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -1782,13 +1789,29 @@ fn resolve_prod_exe_path() -> Result<String, String> {
     resolve_app_exe_path()
 }
 
+fn startup_entry_needs_writing(instance: Option<&str>, existing: Option<&str>, exe: &str, exists: impl Fn(&str) -> bool) -> bool {
+    if instance.is_some() {
+        return false;
+    }
+    match existing {
+        None => true,
+        Some(value) => {
+            let target = value.trim().trim_matches('"');
+            target.eq_ignore_ascii_case(exe) || !exists(target)
+        }
+    }
+}
+
 fn enable_autostart(app_handle: tauri::AppHandle) -> Result<bool, String> {
     let exe = resolve_app_exe_path()?;
     let quoted = format!(r#""{}""#, exe);
 
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let (key, _) = hkcu.create_subkey(RUN_KEY).map_err(|e| e.to_string())?;
-    key.set_value(RUN_VALUE_NAME, &quoted).map_err(|e| e.to_string())?;
+    let existing = key.get_value::<String, _>(RUN_VALUE_NAME).ok();
+    if startup_entry_needs_writing(instance_name().as_deref(), existing.as_deref(), &exe, |target| Path::new(target).exists()) {
+        key.set_value(RUN_VALUE_NAME, &quoted).map_err(|e| e.to_string())?;
+    }
 
     let _ = store_preference("autoStart".to_string(), serde_json::Value::Bool(true), app_handle);
     Ok(true)
@@ -3647,6 +3670,32 @@ mod tests {
         );
         let fixed_v6 = "Statically Configured DNS Servers:    2606:4700:4700::1111\r\n";
         assert_eq!(static_dns_servers(fixed_v6), ["2606:4700:4700::1111"]);
+    }
+
+    #[test]
+    fn a_working_startup_entry_is_left_alone() {
+        let exe = r"C:\Program Files\EagleBlocker\eagleblocker.exe";
+        let other = r#""C:\Users\someone\build\eagleblocker.exe""#;
+        let everything_exists = |_: &str| true;
+        let nothing_exists = |_: &str| false;
+
+        assert!(startup_entry_needs_writing(None, None, exe, everything_exists));
+        assert!(startup_entry_needs_writing(None, Some(other), exe, nothing_exists));
+        assert!(!startup_entry_needs_writing(None, Some(other), exe, everything_exists));
+        assert!(startup_entry_needs_writing(None, Some(&format!("\"{}\"", exe)), exe, everything_exists));
+        assert!(startup_entry_needs_writing(None, Some(&format!("\"{}\"", exe.to_uppercase())), exe, everything_exists));
+        assert!(startup_entry_needs_writing(None, Some(""), exe, nothing_exists));
+    }
+
+    #[test]
+    fn a_test_copy_never_writes_the_startup_entry() {
+        let exe = r"C:\Users\someone\build\eagleblocker.exe";
+        let everything_exists = |_: &str| true;
+        let nothing_exists = |_: &str| false;
+
+        assert!(!startup_entry_needs_writing(Some("claudetest"), None, exe, everything_exists));
+        assert!(!startup_entry_needs_writing(Some("claudetest"), Some("\"C:\\gone.exe\""), exe, nothing_exists));
+        assert!(!startup_entry_needs_writing(Some("claudetest"), Some(&format!("\"{}\"", exe)), exe, everything_exists));
     }
 
     #[test]
