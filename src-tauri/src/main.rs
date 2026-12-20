@@ -628,6 +628,19 @@ async fn run_elevated_command(cmd: String) -> Result<(), String> {
     .map_err(|e| format!("spawn_blocking join error: {}", e))?
 }
 
+fn secure_dns_off_command(policies: &str) -> String {
+    let mut commands: Vec<String> = [r"Google\Chrome", r"Microsoft\Edge", r"BraveSoftware\Brave"]
+        .iter()
+        .map(|browser| format!(r"reg add {policies}\{browser} /v DnsOverHttpsMode /t REG_SZ /d off /f"))
+        .collect();
+    for (name, value) in [("Enabled", 0), ("Locked", 1)] {
+        commands.push(format!(
+            r"reg add {policies}\Mozilla\Firefox\DNSOverHTTPS /v {name} /t REG_DWORD /d {value} /f"
+        ));
+    }
+    commands.join(" && ")
+}
+
 async fn configure_safe_dns(interface_name: &str, is_strict: bool) -> Result<(), String> {
     let (primary_dns, secondary_dns) = if is_strict {
         ("185.228.168.168", "185.228.169.168")
@@ -640,8 +653,9 @@ async fn configure_safe_dns(interface_name: &str, is_strict: bool) -> Result<(),
         interface_name, primary_dns, interface_name, secondary_dns
     );
 
-    println!("Command: {}", &netsh_command);
-    run_elevated_command(netsh_command).await
+    let command = format!("{} && {}", netsh_command, secure_dns_off_command(r"HKLM\SOFTWARE\Policies"));
+    println!("Command: {}", &command);
+    run_elevated_command(command).await
 }
 
 #[tauri::command]
@@ -3091,6 +3105,28 @@ mod tests {
             let output = run_hidden_output("powershell", &["-NoProfile", "-NonInteractive", "-Command", &script]).unwrap();
             assert_eq!(output.status.code(), Some(code));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn secure_dns_is_turned_off_in_browser_policies() {
+        let test_key = format!(r"Software\EagleBlockerPolicyTest{}", std::process::id());
+        let command = secure_dns_off_command(&format!(r"HKCU\{test_key}"));
+
+        let script = command_script(&command, false);
+        let output = run_hidden_output("powershell", &["-NoProfile", "-NonInteractive", "-Command", &script]).unwrap();
+        assert!(output.status.success());
+
+        let root = RegKey::predef(HKEY_CURRENT_USER).open_subkey(&test_key).unwrap();
+        for browser in [r"Google\Chrome", r"Microsoft\Edge", r"BraveSoftware\Brave"] {
+            let mode: String = root.open_subkey(browser).unwrap().get_value("DnsOverHttpsMode").unwrap();
+            assert_eq!(mode, "off");
+        }
+        let firefox = root.open_subkey(r"Mozilla\Firefox\DNSOverHTTPS").unwrap();
+        assert_eq!(firefox.get_value::<u32, _>("Enabled").unwrap(), 0);
+        assert_eq!(firefox.get_value::<u32, _>("Locked").unwrap(), 1);
+
+        RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(&test_key).unwrap();
     }
 
     #[test]
