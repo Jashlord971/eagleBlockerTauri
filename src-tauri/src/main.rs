@@ -157,8 +157,7 @@ fn read_preferences_file(path: &PathBuf) -> Result<Map<String, Value>, String> {
 }
 
 fn write_preferences_file(path: &PathBuf, preferences: &Map<String, Value>) -> Result<(), String> {
-    let content = serde_json::to_string(preferences).map_err(|e| e.to_string())?;
-    fs::write(path, content).map_err(|e| e.to_string())
+    write_json_map(path, preferences)
 }
 
 #[tauri::command]
@@ -1302,35 +1301,8 @@ fn perform_sync_recovery(app_handle: &tauri::AppHandle) -> Result<(), String> {
                 }
             }
 
-            if let Ok(guard) = BLOCK_DATA_CACHE.lock() {
-                if let Some(cached_map) = guard.as_ref() {
-                    match read_json_map(&block_path) {
-                        Ok(stored_map) => {
-                            if &stored_map != cached_map {
-                                write_json_map(&block_path, cached_map)?;
-                            }
-                        }
-                        Err(_) => {
-                            write_json_map(&block_path, cached_map)?;
-                        }
-                    }
-                }
-            }
-
-            if let Ok(guard) = SAVED_PREFERENCES_CACHE.lock() {
-                if let Some(cached_prefs) = guard.as_ref() {
-                    match read_json_map(&prefs_path) {
-                        Ok(stored_prefs) => {
-                            if &stored_prefs != cached_prefs {
-                                write_json_map(&prefs_path, cached_prefs)?;
-                            }
-                        }
-                        Err(_) => {
-                            write_json_map(&prefs_path, cached_prefs)?;
-                        }
-                    }
-                }
-            }
+            restore_from_cache(&BLOCK_DATA_CACHE, &block_path)?;
+            restore_from_cache(&SAVED_PREFERENCES_CACHE, &prefs_path)?;
 
             Ok(())
         })();
@@ -1340,6 +1312,16 @@ fn perform_sync_recovery(app_handle: &tauri::AppHandle) -> Result<(), String> {
         }
     });
 
+    Ok(())
+}
+
+fn restore_from_cache(cache: &Mutex<Option<Map<String, Value>>>, path: &PathBuf) -> Result<(), String> {
+    let cached = cache.lock().map_err(|e| e.to_string())?.clone();
+    if let Some(cached) = cached {
+        if read_json_map(path).map_or(true, |stored| stored != cached) {
+            write_json_map(path, &cached)?;
+        }
+    }
     Ok(())
 }
 
@@ -2730,5 +2712,28 @@ mod tests {
             dns_cache_set(expected);
             assert_eq!(tauri::async_runtime::block_on(is_dns_made_safe()), Ok(expected));
         }
+    }
+
+    #[test]
+    fn saved_preferences_survive_sync_without_deadlock() {
+        let dir = env::temp_dir().join(format!("eagleblocker_test_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("savedPreferences.json");
+
+        let mut prefs = Map::new();
+        prefs.insert(DELAY_SETTINGS.to_string(), json!(180000));
+        write_preferences_file(&path, &prefs).unwrap();
+        prefs.insert(DELAY_SETTINGS.to_string(), json!(259200));
+        write_preferences_file(&path, &prefs).unwrap();
+        assert_eq!(SAVED_PREFERENCES_CACHE.lock().unwrap().as_ref(), Some(&prefs));
+
+        fs::write(&path, "{}").unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        let target = path.clone();
+        thread::spawn(move || done.send(restore_from_cache(&SAVED_PREFERENCES_CACHE, &target)));
+
+        assert_eq!(finished.recv_timeout(Duration::from_secs(5)), Ok(Ok(())));
+        assert_eq!(read_json_map(&path).unwrap(), prefs);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
