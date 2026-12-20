@@ -335,7 +335,7 @@ async function openConfirmationDialog(key){
 
     if (confirmDialog) {
         try {
-            await Promise.resolve(confirmDialog.close());
+            await invoke('close_dialog', { label: confirmDialog.label });
         } catch (_e) {
             // Ignore close failures for stale handles and continue with a new window.
         }
@@ -357,12 +357,6 @@ async function openConfirmationDialog(key){
         focus: true
     };
     confirmDialog = new WebviewWindow(label, config);
-    confirmDialog.once('tauri://created', () => {
-        if (!confirmDialog) {
-            return;
-        }
-        Promise.resolve(confirmDialog.setFocus()).catch(() => {});
-    });
     confirmDialog.once('tauri://error', (event) => {
         console.error('openConfirmationDialog: failed to create confirm dialog', event?.payload || event);
         confirmDialog = null;

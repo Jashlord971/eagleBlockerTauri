@@ -1809,7 +1809,17 @@ fn close_app(process_name: String) -> Result<bool, String> {
 
 #[tauri::command]
 fn close_invoking_window(window: tauri::Window) -> Result<(), String> {
+    if window.label().starts_with(OVERLAY_LABEL) {
+        return Err("the overlay cannot be closed from the page".to_string());
+    }
     window.close().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn close_dialog(app_handle: tauri::AppHandle, label: String) {
+    if label.starts_with("confirmDialog") {
+        close_window(&app_handle, &label);
+    }
 }
 
 fn close_overlay_window(app_handle: tauri::AppHandle){
@@ -2940,6 +2950,7 @@ fn show_overlay(app_handle: &tauri::AppHandle, arguments: serde_json::Value) -> 
             .decorations(false)
             .always_on_top(true)
             .skip_taskbar(true)
+            .initialization_script("Object.defineProperty(window, 'close', { value: function () {}, writable: false, configurable: false });")
             .focused(index == 0)
             .visible(false)
             .build();
@@ -3141,6 +3152,7 @@ fn main() {
             show_delay_for_priming_deletion,
             close_invoking_window,
             close_confirmation_dialog,
+            close_dialog,
             get_block_data_for_block_websites,
             activate_app_and_settings_protection
         ])

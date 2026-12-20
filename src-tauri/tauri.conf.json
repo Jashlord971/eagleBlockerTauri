@@ -12,7 +12,7 @@
   "tauri": {
     "allowlist": {
       "all": false,
-      "window": { "all": true },
+      "window": { "all": false, "create": true },
       "shell": { "all": false, "open": true },
       "dialog": { "all": true }
     },
