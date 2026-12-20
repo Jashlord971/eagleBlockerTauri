@@ -1750,13 +1750,18 @@ fn handle_delay_changes(setting_id: String, value: Option<serde_json::Value>,app
     Ok(())
 }
 
-#[tauri::command]
-fn start_countdown_timer(setting_id: String, remaining_time: Option<u64>, target_timeout: Option<u64>, app_handle: tauri::AppHandle) -> Result<(), String> {
-    if let Some((stop_flag, handle, _end_ts)) = ACTIVE_TIMERS.lock().map_err(|e| e.to_string())?.remove(&setting_id){
-        println!("start_countdown_timer: stopping existing timer for '{}'", &setting_id);
+fn stop_timer(setting_id: &str) -> Result<(), String> {
+    let existing = ACTIVE_TIMERS.lock().map_err(|e| e.to_string())?.remove(setting_id);
+    if let Some((stop_flag, handle, _end_ts)) = existing {
         stop_flag.store(true, Ordering::SeqCst);
         let _ = handle.join();
     }
+    Ok(())
+}
+
+#[tauri::command]
+fn start_countdown_timer(setting_id: String, remaining_time: Option<u64>, target_timeout: Option<u64>, app_handle: tauri::AppHandle) -> Result<(), String> {
+    stop_timer(&setting_id)?;
 
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1905,12 +1910,7 @@ fn start_countdown_timer(setting_id: String, remaining_time: Option<u64>, target
 #[tauri::command]
 fn cancel_countdown_timer(setting_id: String, app_handle: tauri::AppHandle) -> Result<bool, String> {
     println!("ending countdown timer for {}", setting_id);
-    if let Some((stop_flag, handle, _end_ts)) =
-        ACTIVE_TIMERS.lock().map_err(|e| e.to_string())?.remove(&setting_id)
-    {
-        stop_flag.store(true, Ordering::SeqCst);
-        let _ = handle.join();
-    }
+    stop_timer(&setting_id)?;
 
     let path = get_app_file_path(&app_handle, "savedPreferences.json")?;
     if let Ok(mut prefs) = read_json_map(&path) {
@@ -2735,5 +2735,23 @@ mod tests {
         assert_eq!(finished.recv_timeout(Duration::from_secs(5)), Ok(Ok(())));
         assert_eq!(read_json_map(&path).unwrap(), prefs);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stopping_timer_does_not_deadlock_with_expiring_timer() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen = stop.clone();
+        let handle = thread::spawn(move || {
+            while !seen.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            ACTIVE_TIMERS.lock().unwrap().remove("test-timer");
+        });
+        ACTIVE_TIMERS.lock().unwrap().insert("test-timer".to_string(), (stop, handle, 0));
+
+        let (done, finished) = std::sync::mpsc::channel();
+        thread::spawn(move || done.send(stop_timer("test-timer")));
+
+        assert_eq!(finished.recv_timeout(Duration::from_secs(5)), Ok(Ok(())));
     }
 }
