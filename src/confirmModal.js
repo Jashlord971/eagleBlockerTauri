@@ -46,6 +46,12 @@ function configureConfirmCopy(rawSettingId, preferredName = '') {
         return;
     }
 
+    if (rawSettingId === 'dnsLenient') {
+        titleEl.textContent = 'Request less strict DNS';
+        bodyEl.textContent = 'Once the delay has passed you will be able to switch to the less strict level. Your DNS stays strict until then.';
+        return;
+    }
+
     titleEl.textContent = 'Confirm Action';
     bodyEl.textContent = 'Are you sure you would like to disable this configuration? Clicking yes will set a timer and the setting will only be disabled once the delay timeout at the time of prompting has passed.';
 }
@@ -120,7 +126,9 @@ function showProgressBar(timeRemaining, delayTimeOutAtTimeOfChange){
     confirmDialog.style.display = 'none';
     progressContainer.style.display = 'block';
     if (progressTitleEl) {
-        progressTitleEl.textContent = buildDeleteProgressTitle(settingId, preferredDisplayName);
+        progressTitleEl.textContent = isDeletionSettingId(settingId)
+            ? buildDeleteProgressTitle(settingId, preferredDisplayName)
+            : 'Delay change in progress';
     }
 
     const total = Number(delayTimeOutAtTimeOfChange) || Number(timeRemaining) || 1;

@@ -192,7 +192,25 @@ async function initializeEnableProtectiveDns(){
     const isProtectiveDnsActive = await isProtectiveDnsOn(key);
     protectiveDnsSwitch.checked = isProtectiveDnsActive;
 
+    const turnOffDns = () => invoke('turn_off_dns')
+        .then(() => window.location.reload())
+        .catch(error => console.log(error));
+
+    if(await getPreference('dnsUnlocked')){
+        protectiveDnsSwitch.checked = true;
+        showRowButton('dnsButton', 'Remove lock', turnOffDns);
+    }
+    else if(isProtectiveDnsActive){
+        void initializeDnsLevelButton();
+    }
+
     protectiveDnsSwitch.addEventListener('change', async () => {
+        if(await getPreference('dnsUnlocked')){
+            protectiveDnsSwitch.checked = true;
+            void turnOffDns();
+            return;
+        }
+
         const isProtectiveDnsActiveNow = await isProtectiveDnsOn(key);
         if(isProtectiveDnsActiveNow){
             protectiveDnsSwitch.checked = true;
@@ -203,6 +221,34 @@ async function initializeEnableProtectiveDns(){
             openDnsStrictnessLevelDialog();
         }
     });
+}
+
+function showRowButton(id, label, onClick){
+    const button = document.getElementById(id);
+    button.textContent = label;
+    button.onclick = onClick;
+    showElement(id);
+}
+
+async function initializeDnsLevelButton(){
+    const isStrict = await invoke('is_dns_strict');
+    const isUnlocked = await getPreference('dnsLenientUnlocked');
+    const status = await invoke('get_change_status', {settingId: 'dnsLenient'});
+
+    const switchLevel = strict => invoke('turn_on_dns', {isStrict: strict})
+        .then(() => window.location.reload())
+        .catch(error => console.log(error));
+
+    if(!isStrict){
+        showRowButton('dnsButton', 'Switch to strict', () => switchLevel(true));
+    }
+    else if(isUnlocked){
+        showRowButton('dnsButton', 'Switch to less strict', () => switchLevel(false));
+    }
+    else{
+        showRowButton('dnsButton', status.isChanging ? 'Less strict pending' : 'Request less strict',
+            () => openConfirmationDialog('dnsLenient'));
+    }
 }
 
 async function initializeSettingsAndAppProtection(){
@@ -245,19 +291,18 @@ async function initializeSafeSearchProtection(){
     const isChecked = await getPreference(key) && isSafeSearchEnabled();
     safeSearchSwitch.checked = isChecked;
 
+    const turnOffSafeSearch = () => invoke('turn_off_safe_search')
+        .then(() => window.location.reload())
+        .catch(error => console.log(error));
+
     if(await getPreference('safeSearchUnlocked')){
-        const icon = document.getElementById('timer-' + key);
-        icon.textContent = '🔓';
-        icon.setAttribute('data-description', 'Unlocked. Tap the switch to turn safe search off.');
-        showElement(icon.id);
+        showRowButton('safeSearchButton', 'Remove lock', turnOffSafeSearch);
     }
 
     safeSearchSwitch.addEventListener('change', async () => {
         if(await getPreference('safeSearchUnlocked')){
             safeSearchSwitch.checked = true;
-            invoke('turn_off_safe_search')
-                .then(() => window.location.reload())
-                .catch(error => console.log(error));
+            void turnOffSafeSearch();
             return;
         }
 

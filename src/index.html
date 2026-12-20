@@ -87,6 +87,17 @@
             visibility: hidden;
         }
 
+        .row-button {
+            padding: 4px 10px;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+        }
+
+        .row-button.is-hidden {
+            display: none;
+        }
+
         .switch {
             position: relative;
             display: inline-block;
@@ -151,7 +162,10 @@
     <h1>Main Configurations</h1>
 
     <div class="pref-row">
-        <div class="label-text">Enable Protective DNS</div>
+        <div class="label-text" style="display: flex; align-items: center; justify-content: space-between; gap: 12px;">
+            <span>Enable Protective DNS</span>
+            <button type="button" id="dnsButton" class="row-button is-hidden"></button>
+        </div>
         <div class="timer-icon is-hidden" id="timer-enableProtectiveDNS" data-description="Is undergoing a delay change. Tap switch to see details.">⏱️</div>
         <div class="info-icon" data-description="Protects your searches by filtering adult or harmful content and enforces that only our supported browsers will be allowed for browsing. In the case a proxy extension is found active in a supported browser, that supported browser will be blacklisted.">💡</div>
         <label class="switch">
@@ -171,7 +185,10 @@
     </div>
 
     <div class="pref-row">
-        <div class="label-text">Enforce Safe Search</div>
+        <div class="label-text" style="display: flex; align-items: center; justify-content: space-between; gap: 12px;">
+            <span>Enforce Safe Search</span>
+            <button type="button" id="safeSearchButton" class="row-button is-hidden"></button>
+        </div>
         <div class="timer-icon is-hidden" id="timer-enforceSafeSearch" data-description="Is undergoing a delay change. Tap switch to see details.">⏱️</div>
         <div class="info-icon" data-description="Enforces safe search on Google, Bing, DuckDuckGo and Brave Search, and blocks other well-known search engines. While Settings and App Protection is on, it also blocks unsupported browsers. Only Chrome and Edge are supported.">💡</div>
         <label class="switch">

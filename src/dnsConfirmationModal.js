@@ -19,7 +19,12 @@ const turnOnDNS = (isStrict) => invoke('turn_on_dns', {isStrict});
 confirmBtn.addEventListener('click', async () => {
     const selectedOption = document.querySelector('input[name="approvalOption"]:checked').value;
     const isStrict = (selectedOption === "strict");
-    await turnOnDNS(isStrict);
+    try {
+        await turnOnDNS(isStrict);
+    } catch (error) {
+        alert(String(error));
+        return;
+    }
     modal.style.display = 'none';
     closeModal();
 });

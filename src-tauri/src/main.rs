@@ -146,6 +146,13 @@ const BLOCKED_SEARCH: [&str; 13] = [
 
 const RETIRED_SEARCH_ENTRY: &str = "yandex.com/images";
 const SAFE_SEARCH_UNLOCKED: &str = "safeSearchUnlocked";
+const DNS_UNLOCKED: &str = "dnsUnlocked";
+const DNS_LENIENT_UNLOCKED: &str = "dnsLenientUnlocked";
+const DNS_LENIENT_REQUEST: &str = "dnsLenient";
+const DNS_STRICT: &str = "dnsStrict";
+const DNS_BEFORE: &str = "dnsBefore";
+const STRICT_DNS: [&str; 2] = ["185.228.168.168", "185.228.169.168"];
+const LENIENT_DNS: [&str; 2] = ["208.67.222.123", "208.67.220.123"];
 
 const PROTECTED_SYSTEM_APPS : [(&str, &[&str]); 3] = [
     ("Task Manager", &["taskmgr.exe"]),
@@ -180,6 +187,10 @@ fn write_preferences_file(path: &PathBuf, preferences: &Map<String, Value>) -> R
 fn apply_preference(preferences: &mut Map<String, Value>, key: &str, value: Value) {
     if key == "enforceSafeSearch" && value == Value::Bool(true) {
         preferences.insert(SAFE_SEARCH_UNLOCKED.to_string(), Value::Bool(false));
+    }
+    if key == "enableProtectiveDNS" && value == Value::Bool(true) {
+        preferences.insert(DNS_UNLOCKED.to_string(), Value::Bool(false));
+        preferences.insert(DNS_LENIENT_UNLOCKED.to_string(), Value::Bool(false));
     }
     preferences.insert(key.to_string(), value);
 }
@@ -454,6 +465,17 @@ fn is_dns_made_safe_cached() -> Result<bool, String> {
 #[tauri::command]
 async fn turn_on_dns(is_strict: bool, app_handle: tauri::AppHandle) -> Result<(), String> {
     let interface_name = get_active_interface_name()?;
+    let preferences = read_json_map(&get_preferences_path(&app_handle)?)?;
+    let shown = show_dns_servers(&interface_name)?;
+
+    if !is_strict && lenient_needs_delay(&preferences, &shown) {
+        return Err("switching to the less strict level needs the delay first".into());
+    }
+
+    if !uses_safe_dns(&shown) {
+        let before = json!({ "interface": interface_name, "servers": static_dns_servers(&shown) });
+        store_preference(DNS_BEFORE.to_string(), before, app_handle.clone())?;
+    }
 
     configure_safe_dns(&interface_name, is_strict).await.map_err(|e| {
         eprintln!("turn_on_dns: configure_safe_dns failed: {}", e);
@@ -467,6 +489,7 @@ async fn turn_on_dns(is_strict: bool, app_handle: tauri::AppHandle) -> Result<()
 
     dns_cache_set(true);
 
+    store_preference(DNS_STRICT.to_string(), Value::Bool(is_strict), app_handle.clone())?;
     store_preference(
         "enableProtectiveDNS".to_string(),
         serde_json::Value::Bool(true),
@@ -510,6 +533,106 @@ fn get_active_interface_name() -> Result<String, String> {
 }
 
 fn is_safe_dns(interface_name: &str) -> Result<bool, String> {
+    Ok(uses_safe_dns(&show_dns_servers(interface_name)?))
+}
+
+fn uses_safe_dns(shown: &str) -> bool {
+    [STRICT_DNS, LENIENT_DNS]
+        .iter()
+        .any(|pair| pair.iter().all(|server| shown.contains(server)))
+}
+
+fn static_dns_servers(shown: &str) -> Vec<String> {
+    if !shown.contains("Statically Configured") {
+        return Vec::new();
+    }
+    let address = Regex::new(r"\b\d{1,3}(\.\d{1,3}){3}\b").expect("valid pattern");
+    address.find_iter(shown).map(|found| found.as_str().to_string()).collect()
+}
+
+fn strict_in_use(preferences: &Map<String, Value>, shown: &str) -> bool {
+    preferences
+        .get(DNS_STRICT)
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| STRICT_DNS.iter().all(|server| shown.contains(server)))
+}
+
+fn lenient_needs_delay(preferences: &Map<String, Value>, shown: &str) -> bool {
+    let is_set = |key: &str| preferences.get(key).and_then(Value::as_bool).unwrap_or(false);
+    is_set("enableProtectiveDNS")
+        && strict_in_use(preferences, shown)
+        && !is_set(DNS_LENIENT_UNLOCKED)
+        && !is_set(DNS_UNLOCKED)
+}
+
+#[tauri::command]
+async fn is_dns_strict(app_handle: tauri::AppHandle) -> Result<bool, String> {
+    let preferences = read_json_map(&get_preferences_path(&app_handle)?)?;
+    let shown = show_dns_servers(&get_active_interface_name()?)?;
+    Ok(strict_in_use(&preferences, &shown))
+}
+
+fn restore_dns_command(interface_name: &str, servers: &[String]) -> String {
+    let name = interface_name.replace('"', "");
+    let Some((primary, others)) = servers.split_first() else {
+        return format!("netsh interface ipv4 set dns name=\"{name}\" dhcp");
+    };
+    let mut commands = vec![format!("netsh interface ipv4 set dns name=\"{name}\" static {primary} primary")];
+    for (index, server) in others.iter().enumerate() {
+        commands.push(format!("netsh interface ipv4 add dns name=\"{name}\" {server} index={}", index + 2));
+    }
+    commands.join(" && ")
+}
+
+fn secure_dns_restore_command(policies: &str) -> String {
+    let mut commands: Vec<String> = [r"Google\Chrome", r"Microsoft\Edge", r"BraveSoftware\Brave"]
+        .iter()
+        .map(|browser| format!(r"reg delete {policies}\{browser} /v DnsOverHttpsMode /f"))
+        .collect();
+    for name in ["Enabled", "Locked"] {
+        commands.push(format!(r"reg delete {policies}\Mozilla\Firefox\DNSOverHTTPS /v {name} /f"));
+    }
+    format!("({} & ver >nul)", commands.join(" & "))
+}
+
+#[tauri::command]
+async fn turn_off_dns(app_handle: tauri::AppHandle) -> Result<(), String> {
+    if !read_preference(DNS_UNLOCKED.to_string(), app_handle.clone())? {
+        return Err("protective DNS is locked".into());
+    }
+
+    let preferences = read_json_map(&get_preferences_path(&app_handle)?)?;
+    let before = preferences.get(DNS_BEFORE);
+    let interface_name = match before.and_then(|b| b.get("interface")).and_then(Value::as_str) {
+        Some(name) => name.to_string(),
+        None => get_active_interface_name()?,
+    };
+    let servers: Vec<String> = before
+        .and_then(|b| b.get("servers"))
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .filter(|server| server.parse::<IpAddr>().is_ok())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let command = format!(
+        "{} && {}",
+        restore_dns_command(&interface_name, &servers),
+        secure_dns_restore_command(r"HKLM\SOFTWARE\Policies")
+    );
+    run_elevated_command(command).await?;
+
+    dns_cache_set(false);
+    store_preference("enableProtectiveDNS".to_string(), Value::Bool(false), app_handle.clone())?;
+    store_preference(DNS_UNLOCKED.to_string(), Value::Bool(false), app_handle.clone())?;
+    store_preference(DNS_STRICT.to_string(), Value::Bool(false), app_handle)
+}
+
+fn show_dns_servers(interface_name: &str) -> Result<String, String> {
     let output = run_hidden_output(
         "netsh",
         &["interface", "ipv4", "show", "dnsservers", "name=", interface_name],
@@ -520,12 +643,9 @@ fn is_safe_dns(interface_name: &str) -> Result<bool, String> {
         return Err("Failed to retrieve DNS settings".to_string());
     }
 
-    let stdout = str::from_utf8(&output.stdout).map_err(|e| format!("Invalid UTF-8 output: {}", e))?;
-
-    let has_strict_dns = stdout.contains("185.228.168.168") && stdout.contains("185.228.169.168");
-    let has_lenient_dns = stdout.contains("208.67.222.123") && stdout.contains("208.67.220.123");
-
-    Ok(has_strict_dns || has_lenient_dns)
+    str::from_utf8(&output.stdout)
+        .map(str::to_string)
+        .map_err(|e| format!("Invalid UTF-8 output: {}", e))
 }
 
 fn replace_file_command(source: &str, target: &str) -> String {
@@ -642,11 +762,7 @@ fn secure_dns_off_command(policies: &str) -> String {
 }
 
 async fn configure_safe_dns(interface_name: &str, is_strict: bool) -> Result<(), String> {
-    let (primary_dns, secondary_dns) = if is_strict {
-        ("185.228.168.168", "185.228.169.168")
-    } else {
-        ("208.67.222.123", "208.67.220.123")
-    };
+    let [primary_dns, secondary_dns] = if is_strict { STRICT_DNS } else { LENIENT_DNS };
 
     let netsh_command = format!(
         "netsh interface ipv4 set dns name=\"{}\" static {} primary && netsh interface ipv4 add dns name=\"{}\" {} index=2",
@@ -1901,8 +2017,8 @@ fn handle_delay_changes(setting_id: String, value: Option<serde_json::Value>,app
     }
     else {
         println!("handle_delay_changes: setting '{}' -> saving false", setting_id);
-        if setting_id == "enforceSafeSearch" {
-            store_preference(SAFE_SEARCH_UNLOCKED.to_string(), Value::Bool(true), app_handle.clone())?;
+        if let Some(flag) = unlock_flag(&setting_id) {
+            store_preference(flag.to_string(), Value::Bool(true), app_handle.clone())?;
             let _ = app_handle.emit_all("preferences-updated", json!({}));
         } else {
             store_preference(setting_id.clone(), serde_json::Value::Bool(false), app_handle.clone())?;
@@ -1916,6 +2032,15 @@ fn handle_delay_changes(setting_id: String, value: Option<serde_json::Value>,app
     );
 
     Ok(())
+}
+
+fn unlock_flag(setting_id: &str) -> Option<&'static str> {
+    match setting_id {
+        "enforceSafeSearch" => Some(SAFE_SEARCH_UNLOCKED),
+        "enableProtectiveDNS" => Some(DNS_UNLOCKED),
+        DNS_LENIENT_REQUEST => Some(DNS_LENIENT_UNLOCKED),
+        _ => None,
+    }
 }
 
 fn stop_timer(setting_id: &str) -> Result<(), String> {
@@ -2817,6 +2942,8 @@ fn main() {
             read_preference, 
             is_dns_made_safe,
             turn_on_dns,
+            turn_off_dns,
+            is_dns_strict,
             is_safe_search_enabled,
             enable_safe_search,
             turn_off_safe_search,
@@ -3125,6 +3252,61 @@ mod tests {
         let firefox = root.open_subkey(r"Mozilla\Firefox\DNSOverHTTPS").unwrap();
         assert_eq!(firefox.get_value::<u32, _>("Enabled").unwrap(), 0);
         assert_eq!(firefox.get_value::<u32, _>("Locked").unwrap(), 1);
+
+        RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(&test_key).unwrap();
+    }
+
+    #[test]
+    fn going_from_strict_to_lenient_needs_the_delay() {
+        let mut prefs = Map::new();
+        assert!(!lenient_needs_delay(&prefs, ""));
+        apply_preference(&mut prefs, "enableProtectiveDNS", json!(true));
+        assert!(lenient_needs_delay(&prefs, "185.228.168.168 185.228.169.168"));
+        apply_preference(&mut prefs, DNS_STRICT, json!(true));
+        assert!(lenient_needs_delay(&prefs, ""));
+        apply_preference(&mut prefs, DNS_LENIENT_UNLOCKED, json!(true));
+        assert!(!lenient_needs_delay(&prefs, ""));
+        apply_preference(&mut prefs, "enableProtectiveDNS", json!(true));
+        assert!(lenient_needs_delay(&prefs, ""));
+        for key in [DNS_STRICT, DNS_UNLOCKED, DNS_LENIENT_UNLOCKED, DNS_BEFORE] {
+            assert!(!ui_may_save(1000, key, &json!(true)));
+        }
+        assert_eq!(unlock_flag("enableProtectiveDNS"), Some(DNS_UNLOCKED));
+        assert_eq!(unlock_flag(DNS_LENIENT_REQUEST), Some(DNS_LENIENT_UNLOCKED));
+        assert_eq!(unlock_flag("blockSettingsSwitch"), None);
+    }
+
+    #[test]
+    fn previous_dns_is_remembered_and_restored() {
+        let fixed = "Statically Configured DNS Servers:    1.1.1.1\r\n                                      8.8.8.8\r\n";
+        assert_eq!(static_dns_servers(fixed), ["1.1.1.1", "8.8.8.8"]);
+        assert!(static_dns_servers("DNS servers configured through DHCP:  192.168.1.1").is_empty());
+
+        assert_eq!(restore_dns_command("Wi-Fi", &[]), "netsh interface ipv4 set dns name=\"Wi-Fi\" dhcp");
+        assert_eq!(
+            restore_dns_command("Wi-Fi", &static_dns_servers(fixed)),
+            "netsh interface ipv4 set dns name=\"Wi-Fi\" static 1.1.1.1 primary && netsh interface ipv4 add dns name=\"Wi-Fi\" 8.8.8.8 index=2"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn browser_policies_are_removed_when_dns_is_turned_off() {
+        let test_key = format!(r"Software\EagleBlockerRestoreTest{}", std::process::id());
+        let root = format!(r"HKCU\{test_key}");
+        let run = |command: String| {
+            let script = command_script(&command, false);
+            run_hidden_output("powershell", &["-NoProfile", "-NonInteractive", "-Command", &script])
+                .unwrap()
+                .status
+                .success()
+        };
+
+        assert!(run(secure_dns_off_command(&root)));
+        assert!(run(secure_dns_restore_command(&root)));
+        let chrome = RegKey::predef(HKEY_CURRENT_USER).open_subkey(format!(r"{test_key}\Google\Chrome")).unwrap();
+        assert!(chrome.get_value::<String, _>("DnsOverHttpsMode").is_err());
+        assert!(run(secure_dns_restore_command(&root)));
 
         RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(&test_key).unwrap();
     }
