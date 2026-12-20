@@ -176,8 +176,25 @@ const RUN_VALUE_NAME: &str = "EagleBlocker";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_KEY_ALL_USERS: &str = r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run";
 
+fn instance_data_dir(path: PathBuf, instance: Option<String>) -> PathBuf {
+    match instance {
+        Some(name) if !name.is_empty() => {
+            let mut folder = path.into_os_string();
+            folder.push(format!(".{name}"));
+            PathBuf::from(folder)
+        }
+        _ => path,
+    }
+}
+
+fn data_dir(app_handle: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let path = app_data_dir(&app_handle.config()).ok_or("No app data dir")?;
+    let instance = if cfg!(feature = "multiple-instances") { env::var("EAGLE_INSTANCE").ok() } else { None };
+    Ok(instance_data_dir(path, instance))
+}
+
 fn get_preferences_path(app_handle: &tauri::AppHandle) -> Result<PathBuf, String> {
-    let mut path = app_data_dir(&app_handle.config()).ok_or("No app data dir")?;
+    let mut path = data_dir(app_handle)?;
     path.push("savedPreferences.json");
     return Ok(path);
 }
@@ -248,7 +265,7 @@ fn store_preference(key: String, value: serde_json::Value, app_handle: tauri::Ap
 }
 
 fn get_app_file_path(app_handle: &tauri::AppHandle, filename: &str) -> Result<PathBuf, String> {
-    let mut path = app_data_dir(&app_handle.config()).ok_or("No app data dir")?;
+    let mut path = data_dir(app_handle)?;
     if !path.exists() {
         std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
     }
@@ -650,7 +667,8 @@ async fn turn_off_dns(app_handle: tauri::AppHandle) -> Result<(), String> {
         None => get_active_interface_name()?,
     };
     let command = format!(
-        "{} && {} && {}",
+        "{} && {} && {} && {}",
+        nrpt_command(&[]),
         dns_command("ipv4", &interface_name, &recorded_servers(before, "servers")),
         dns_command("ipv6", &interface_name, &recorded_servers(before, "servers6")),
         secure_dns_restore_command(r"HKLM\SOFTWARE\Policies")
@@ -792,10 +810,25 @@ fn secure_dns_off_command(policies: &str) -> String {
     commands.join(" && ")
 }
 
+fn nrpt_command(servers: &[&str]) -> String {
+    let mut script = String::from(
+        "$ErrorActionPreference = 'Stop'; Get-DnsClientNrptRule | Where-Object Comment -eq 'EagleBlocker' | Remove-DnsClientNrptRule -Force",
+    );
+    if !servers.is_empty() {
+        let list = servers.iter().map(|server| format!("'{server}'")).collect::<Vec<_>>().join(",");
+        script.push_str(&format!(
+            "; Add-DnsClientNrptRule -Namespace '.' -NameServers {list} -Comment 'EagleBlocker'"
+        ));
+    }
+    format!("powershell -NoProfile -NonInteractive -Command \"{script}\" && ipconfig /flushdns >nul")
+}
+
 async fn configure_safe_dns(interface_name: &str, is_strict: bool) -> Result<(), String> {
+    let (v4, v6) = if is_strict { (STRICT_DNS, STRICT_DNS_V6) } else { (LENIENT_DNS, LENIENT_DNS_V6) };
     let command = format!(
-        "{} && {}",
+        "{} && {} && {}",
         safe_dns_command(interface_name, is_strict),
+        nrpt_command(&[v4, v6].concat()),
         secure_dns_off_command(r"HKLM\SOFTWARE\Policies")
     );
     println!("Command: {}", &command);
@@ -2951,7 +2984,8 @@ fn main() {
     println!("Using lock address: {}", lock_addr);
     
     let _lock = match TcpListener::bind(&lock_addr) {
-        Ok(l) => l,
+        Ok(l) => Some(l),
+        Err(_) if cfg!(feature = "multiple-instances") => None,
         Err(_) => {
             println!("Another instance is already running for this user; exiting.");
             return;
@@ -3363,6 +3397,25 @@ mod tests {
         );
         let fixed_v6 = "Statically Configured DNS Servers:    2606:4700:4700::1111\r\n";
         assert_eq!(static_dns_servers(fixed_v6), ["2606:4700:4700::1111"]);
+    }
+
+    #[test]
+    fn a_named_instance_gets_its_own_data_folder() {
+        let base = PathBuf::from(r"C:\data\app");
+        assert_eq!(instance_data_dir(base.clone(), None), base);
+        assert_eq!(instance_data_dir(base.clone(), Some(String::new())), base);
+        assert_eq!(instance_data_dir(base, Some("test".into())), PathBuf::from(r"C:\data\app.test"));
+    }
+
+    #[test]
+    fn the_windows_wide_rule_is_replaced_and_removed() {
+        let add = nrpt_command(&["208.67.222.123", "2620:119:35::123"]);
+        assert!(add.find("Remove-DnsClientNrptRule").unwrap() < add.find("Add-DnsClientNrptRule").unwrap());
+        assert!(add.contains("-Namespace '.' -NameServers '208.67.222.123','2620:119:35::123'"));
+
+        let remove = nrpt_command(&[]);
+        assert!(remove.contains("Remove-DnsClientNrptRule"));
+        assert!(!remove.contains("Add-DnsClientNrptRule"));
     }
 
     #[test]
