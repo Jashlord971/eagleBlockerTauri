@@ -41,6 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowText
 
 static OVERLAY_OPEN: Lazy<std::sync::atomic::AtomicBool> = Lazy::new(|| std::sync::atomic::AtomicBool::new(false));
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+const OVERLAY_LABEL: &str = "overlay_window";
 const DELAY_TIMEOUT_KEY: &str = "delayTimeOutAtTimeOfChange";
 
 static DNS_SAFE_CACHE: Lazy<Mutex<Option<(bool, std::time::Instant)>>> =Lazy::new(|| Mutex::new(None));
@@ -1792,7 +1793,9 @@ fn close_invoking_window(window: tauri::Window) -> Result<(), String> {
 }
 
 fn close_overlay_window(app_handle: tauri::AppHandle){
-    close_window(&app_handle, "overlay_window");
+    for overlay in overlay_windows(&app_handle) {
+        let _ = overlay.close();
+    }
     OVERLAY_OPEN.store(false, Ordering::SeqCst);
 }
 
@@ -2880,15 +2883,7 @@ fn percent_encode(s: &str) -> String {
 #[tauri::command]
 fn show_overlay(app_handle: &tauri::AppHandle, arguments: serde_json::Value) -> Result<(), String> {
     if DISABLE_OVERLAY_FOR_TESTING {
-        close_window(app_handle, "overlay_window");
-        OVERLAY_OPEN.store(false, Ordering::SeqCst);
-        return Ok(());
-    }
-
-    if let Some(win) = app_handle.get_window("overlay_window") {
-        let _ = win.show();
-        let _ = win.set_focus();
-        println!("Overlay window already exists");
+        close_overlay_window(app_handle.clone());
         return Ok(());
     }
 
@@ -2919,20 +2914,87 @@ fn show_overlay(app_handle: &tauri::AppHandle, arguments: serde_json::Value) -> 
         percent_encode(&process)
     );
 
-    if let Err(e) = tauri::WindowBuilder::new(app_handle, "overlay_window", tauri::WindowUrl::App(url.into()))
-        .title("Overlay")
-        .fullscreen(true)
-        .decorations(false)
-        .always_on_top(false)
-        .focused(true)
-        .visible(true)
-        .build()
-    {
-        eprintln!("show_overlay: failed to create overlay window: {}", e);
+    let monitors = app_handle
+        .get_window("main")
+        .and_then(|main| main.available_monitors().ok())
+        .unwrap_or_default();
+
+    for index in 0..monitors.len().max(1) {
+        let label = overlay_label(index);
+        if let Some(win) = app_handle.get_window(&label) {
+            let _ = win.unminimize();
+            let _ = win.show();
+            let _ = win.set_always_on_top(true);
+            if let Some(monitor) = monitors.get(index) {
+                fit_overlay(&win, monitor);
+            }
+            if index == 0 {
+                let _ = win.set_focus();
+            }
+            continue;
+        }
+
+        let built = tauri::WindowBuilder::new(app_handle, label, tauri::WindowUrl::App(url.clone().into()))
+            .title("Overlay")
+            .decorations(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .focused(index == 0)
+            .visible(false)
+            .build();
+
+        match built {
+            Ok(win) => {
+                match monitors.get(index) {
+                    Some(monitor) => fit_overlay(&win, monitor),
+                    None => {
+                        let _ = win.set_fullscreen(true);
+                    }
+                }
+                let _ = win.show();
+            }
+            Err(e) => eprintln!("show_overlay: failed to create overlay window: {}", e),
+        }
+    }
+
+    for index in monitors.len().max(1).. {
+        match app_handle.get_window(&overlay_label(index)) {
+            Some(extra) => {
+                let _ = extra.close();
+            }
+            None => break,
+        }
     }
 
     OVERLAY_OPEN.store(true, Ordering::SeqCst);
     Ok(())
+}
+
+fn overlay_label(index: usize) -> String {
+    if index == 0 {
+        OVERLAY_LABEL.to_string()
+    } else {
+        format!("{OVERLAY_LABEL}_{index}")
+    }
+}
+
+fn fit_overlay(window: &tauri::Window, monitor: &tauri::Monitor) {
+    let fits = window.outer_position().ok().as_ref() == Some(monitor.position())
+        && window.outer_size().ok().as_ref() == Some(monitor.size());
+    if !fits {
+        let _ = window.set_fullscreen(false);
+        let _ = window.set_position(*monitor.position());
+        let _ = window.set_size(*monitor.size());
+        let _ = window.set_fullscreen(true);
+    }
+}
+
+fn overlay_windows(app_handle: &tauri::AppHandle) -> Vec<tauri::Window> {
+    app_handle
+        .windows()
+        .into_values()
+        .filter(|win| win.label().starts_with(OVERLAY_LABEL))
+        .collect()
 }
 
 #[tauri::command]
@@ -2941,11 +3003,11 @@ fn get_block_data_for_block_websites(app_handle: tauri::AppHandle) -> Result<Map
 }
 
 fn ensure_overlay_below_main(app_handle: &tauri::AppHandle) {
-    if let (Some(main), Some(overlay)) = (
-        app_handle.get_window("main"),
-        app_handle.get_window("overlay_window"),
-    ) {
-        let _ = overlay.set_always_on_top(true);
+    let overlays = overlay_windows(app_handle);
+    if let (Some(main), false) = (app_handle.get_window("main"), overlays.is_empty()) {
+        for overlay in overlays {
+            let _ = overlay.set_always_on_top(true);
+        }
         let _ = main.set_always_on_top(true);
         let _ = main.set_focus();
     }
@@ -3014,7 +3076,7 @@ fn main() {
         .on_window_event(|event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event.event() {
                 let label  = event.window().label();
-                if label == "main1" || label == "overlay_window" {
+                if label == "main1" || label.starts_with(OVERLAY_LABEL) {
                     let should_block = read_preferences_for_key(&event.window().app_handle(), "blockSettingsSwitch").unwrap_or(false);
                     if should_block {
                         api.prevent_close();
