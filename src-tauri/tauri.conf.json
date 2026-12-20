@@ -30,6 +30,15 @@
       "targets": ["msi", "nsis"],
       "identifier": "com.eagleblocker.app",
       "publisher": "Your Company or Name",
+      "windows": {
+        "wix": {
+          "fragmentPaths": ["installer/forget_settings.wxs"],
+          "componentRefs": ["EagleForgetSettings"]
+        },
+        "nsis": {
+          "template": "installer/installer.nsi"
+        }
+      },
       "icon": [
         "icons/icon.ico",
         "icons/32x32.png",

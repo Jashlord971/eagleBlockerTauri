@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="EagleForgetSettings" Guid="8f1c3b52-6a0e-4d57-9b7e-2f4a9c1d5e83">
+        <RegistryValue Root="HKLM" Key="Software\EagleBlockerInstaller" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+    <CustomAction Id="ForgetEagleSettings" Directory="TARGETDIR" ExeCommand="&quot;[SystemFolder]cmd.exe&quot; /c reg delete HKCU\Software\EagleBlocker /f &amp; rmdir /s /q &quot;%APPDATA%\com.eagleblocker.app&quot;" Execute="deferred" Impersonate="yes" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="ForgetEagleSettings" After="RemoveFiles">(REMOVE="ALL") AND NOT UPGRADINGPRODUCTCODE</Custom>
+    </InstallExecuteSequence>
+  </Fragment>
+</Wix>
