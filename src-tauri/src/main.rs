@@ -1,6 +1,8 @@
 // Prevents additional console window on Windows in release, DO NOT REMOVE!!
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod service;
+
 use tauri::WindowEvent;
 use std::net::{IpAddr, TcpListener, ToSocketAddrs};
 use std::fs;
@@ -298,7 +300,44 @@ fn settings_for_damaged_file(path: &PathBuf) -> Map<String, Value> {
     map
 }
 
+static SERVICE_LOAD_FAILED: AtomicBool = AtomicBool::new(false);
+
+fn get_from_service_with_retries(name: &str) -> Result<Option<String>, service::ServiceError> {
+    let mut attempt = 0;
+    loop {
+        match service::get(name) {
+            Err(service::ServiceError::Unreachable(_)) if attempt < 8 => {
+                attempt += 1;
+                thread::sleep(Duration::from_millis(500));
+            }
+            other => return other,
+        }
+    }
+}
+
+fn service_file_name(path: &PathBuf) -> Option<&str> {
+    let name = path.file_name().and_then(|n| n.to_str())?;
+    (service::tracks(name) && service::installed()).then_some(name)
+}
+
 fn load_from_disk(path: &PathBuf) -> Result<Map<String, Value>, String> {
+    if let Some(name) = service_file_name(path) {
+        match get_from_service_with_retries(name) {
+            Ok(Some(text)) => {
+                if let Ok(map) = serde_json::from_str(&text) {
+                    return Ok(map);
+                }
+                SERVICE_LOAD_FAILED.store(true, Ordering::SeqCst);
+                return Ok(settings_for_damaged_file(path));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("load_from_disk: service did not give {}: {}", name, e);
+                SERVICE_LOAD_FAILED.store(true, Ordering::SeqCst);
+                return Ok(settings_for_damaged_file(path));
+            }
+        }
+    }
     if let Some(backup) = read_backup(path) {
         return Ok(backup);
     }
@@ -326,6 +365,15 @@ fn write_json_map(path: &PathBuf, map: &Map<String, Value>) -> Result<(), String
     let _guard = FILE_IO_LOCK.lock().map_err(|e| e.to_string())?;
 
     let content = serde_json::to_string_pretty(map).map_err(|e| format!("write_json_map serialize error: {}", e))?;
+    let service_name = service_file_name(path).filter(|_| !SERVICE_LOAD_FAILED.load(Ordering::SeqCst));
+    if let Some(name) = service_name {
+        match service::put(name, &content) {
+            Ok(()) => {}
+            Err(service::ServiceError::Rejected(reason)) => return Err(reason),
+            Err(e) => eprintln!("write_json_map: service did not take {}: {}", name, e),
+        }
+    }
+
     println!("write_json_map: writing to path: {}", path.display());
     println!("write_json_map: content:\n{}", content);
 
@@ -3071,7 +3119,27 @@ fn get_user_specific_lock_port() -> Result<String, String> {
     Ok(format!("127.0.0.1:{}", port))
 }
 
+fn run_service_command(argument: &str) -> Option<i32> {
+    let outcome = match argument {
+        "--service" => service::run_as_service(),
+        "--install-service" => env::current_exe().map_err(|e| e.to_string()).and_then(|exe| service::install_service(&exe)),
+        "--remove-service" => service::remove_service().map(|_| service::remove_trusted_data()),
+        _ => return None,
+    };
+    Some(match outcome {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{argument} failed: {e}");
+            1
+        }
+    })
+}
+
 fn main() {
+    if let Some(code) = env::args().nth(1).and_then(|argument| run_service_command(&argument)) {
+        std::process::exit(code);
+    }
+
     let lock_addr = match get_user_specific_lock_port() {
         Ok(addr) => addr,
         Err(e) => {
