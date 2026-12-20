@@ -152,6 +152,7 @@ const SETTINGS_UNLOCKED: &str = "settingsUnlocked";
 const DNS_LENIENT_REQUEST: &str = "dnsLenient";
 const DNS_STRICT: &str = "dnsStrict";
 const DNS_BEFORE: &str = "dnsBefore";
+const CLOCK_JUMP_TOLERANCE_MS: u64 = 120_000;
 const STRICT_DNS: [&str; 2] = ["185.228.168.168", "185.228.169.168"];
 const LENIENT_DNS: [&str; 2] = ["208.67.222.123", "208.67.220.123"];
 const STRICT_DNS_V6: [&str; 2] = ["2a0d:2a00:1::", "2a0d:2a00:2::"];
@@ -2093,6 +2094,37 @@ fn unlock_flag(setting_id: &str) -> Option<&'static str> {
     }
 }
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetTickCount64() -> u64;
+}
+
+fn milliseconds_since_boot() -> u64 {
+    unsafe { GetTickCount64() }
+}
+
+fn clock_jump(clock_elapsed: u64, real_elapsed: u64) -> u64 {
+    let jump = clock_elapsed.saturating_sub(real_elapsed);
+    if jump > CLOCK_JUMP_TOLERANCE_MS { jump } else { 0 }
+}
+
+fn clock_moved_back(clock_now: u64, expected: u64) -> bool {
+    clock_now.saturating_add(CLOCK_JUMP_TOLERANCE_MS) < expected
+}
+
+fn time_left(start: u64, delay: u64, now: u64) -> u64 {
+    start.saturating_add(delay).saturating_sub(now)
+}
+
+fn shift_timer_start(prefs: &mut Map<String, Value>, setting_id: &str, by: u64) {
+    let Some(entry) = prefs.get_mut("timerInfo").and_then(|timers| timers.get_mut(setting_id)) else {
+        return;
+    };
+    if let Some(start) = entry.get("startTimeStamp").and_then(Value::as_u64) {
+        entry["startTimeStamp"] = Value::from(start.saturating_add(by));
+    }
+}
+
 fn stop_timer(setting_id: &str) -> Result<(), String> {
     let existing = ACTIVE_TIMERS.lock().map_err(|e| e.to_string())?.remove(setting_id);
     if let Some((stop_flag, handle, _end_ts)) = existing {
@@ -2196,12 +2228,41 @@ fn start_timer(setting_id: String, remaining_time: Option<u64>, target_timeout: 
     let tt_clone = target_timeout;
 
     let handle = std::thread::spawn(move || {
+        let mut end_ts = end_ts;
+        let mut anchor_clock = now_ms;
+        let mut anchor_ticks = milliseconds_since_boot();
+
         loop {
             if stop_flag_clone.load(Ordering::SeqCst) {
                 println!("timer thread: '{}' received stop signal", sid);
                 break;
             }
             let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+            let ticks = milliseconds_since_boot();
+            let real_elapsed = ticks.saturating_sub(anchor_ticks);
+            if clock_moved_back(now, anchor_clock.saturating_add(real_elapsed)) {
+                anchor_clock = now;
+                anchor_ticks = ticks;
+            }
+            let jump = clock_jump(now.saturating_sub(anchor_clock), ticks.saturating_sub(anchor_ticks));
+            if jump > 0 {
+                println!("timer thread: '{}' clock moved forward by {}s, extending", sid, jump / 1000);
+                end_ts = end_ts.saturating_add(jump);
+                anchor_clock = now;
+                anchor_ticks = ticks;
+
+                if let Ok(mut timers) = ACTIVE_TIMERS.lock() {
+                    if let Some(timer) = timers.get_mut(&sid) {
+                        timer.2 = end_ts;
+                    }
+                }
+                if let Ok(p) = get_app_file_path(&app_clone, "savedPreferences.json") {
+                    if let Ok(mut saved) = read_json_map(&p) {
+                        shift_timer_start(&mut saved, &sid, jump);
+                        let _ = write_json_map(&p, &saved);
+                    }
+                }
+            }
             if now >= end_ts {
                 println!("timer thread: '{}' expired", sid);
 
@@ -2623,9 +2684,8 @@ fn reactivate_timers(app_handle: &tauri::AppHandle) -> Result<(), String> {
                     continue;
                 }
 
-                let elapsed = now_ms.saturating_sub(start_ts);
-                if delay_ms > elapsed {
-                    let remaining = delay_ms - elapsed;
+                let remaining = time_left(start_ts, delay_ms, now_ms);
+                if remaining > 0 {
                     println!("reactivate_timers: restarting timer '{}' with {} ms remaining", setting_id, remaining);
 
                     let target_opt_u64: Option<u64> = entry.get("targetTimeout")
@@ -3366,6 +3426,25 @@ mod tests {
 
         assert!(!flagged(json!(["webRequest", "storage"])));
         assert!(flagged(json!(["proxy", "storage"])));
+    }
+
+    #[test]
+    fn moving_the_clock_forward_extends_the_timer() {
+        let day = 86_400_000;
+        assert_eq!(clock_jump(1_000, 1_000), 0);
+        assert_eq!(clock_jump(CLOCK_JUMP_TOLERANCE_MS, 0), 0);
+        assert_eq!(clock_jump(4 * day + 1_000, 1_000), 4 * day);
+        assert_eq!(clock_jump(0, 5_000), 0);
+        assert!(clock_moved_back(day, 5 * day));
+        assert!(!clock_moved_back(day, day + 1_000));
+        assert_eq!(time_left(9 * day, 3 * day, day), 11 * day);
+        assert_eq!(time_left(day, 3 * day, 5 * day), 0);
+
+        let mut prefs = Map::new();
+        prefs.insert("timerInfo".to_string(), json!({ "blockSettingsSwitch": { "startTimeStamp": 1_000 } }));
+        shift_timer_start(&mut prefs, "blockSettingsSwitch", 4 * day);
+        shift_timer_start(&mut prefs, "missing", day);
+        assert_eq!(prefs["timerInfo"], json!({ "blockSettingsSwitch": { "startTimeStamp": 1_000 + 4 * day } }));
     }
 
     #[test]
