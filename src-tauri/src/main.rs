@@ -339,8 +339,10 @@ fn save_block_data(data: Map<String, Value>, app_handle: tauri::AppHandle) -> Re
 }
 
 #[tauri::command]
-fn is_dns_made_safe() -> Result<bool, String> {
-    is_dns_made_safe_cached()
+async fn is_dns_made_safe() -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(is_dns_made_safe_cached)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 fn dns_cache_set(value: bool) {
@@ -930,9 +932,7 @@ fn stop_vpn_detector_worker() {
     }
     
     if let Ok(mut gh) = VPN_WORKER_HANDLE.lock() {
-        if let Some(h) = gh.take() {
-            let _ = h.join();
-        }
+        gh.take();
     }
 }
 
@@ -1419,11 +1419,15 @@ fn stop_settings_protection_worker() {
 }
 
 #[tauri::command]
-fn stop_settings_and_app_protection() -> Result<bool, String> {
-    let _ = delete_all_eagle_tasks();
-    stop_vpn_detector_worker();
-    stop_settings_protection_worker();
-    Ok(true)
+async fn stop_settings_and_app_protection() -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let _ = delete_all_eagle_tasks();
+        stop_vpn_detector_worker();
+        stop_settings_protection_worker();
+        true
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 fn read_preferences_for_key(app_handle: &tauri::AppHandle, key: &str) -> Result<bool, String> {
@@ -2697,4 +2701,34 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn stopping_vpn_worker_does_not_wait_for_it() {
+        let stop = Arc::new(AtomicBool::new(false));
+        *VPN_WORKER_STOP.lock().unwrap() = Some(stop.clone());
+        *VPN_WORKER_HANDLE.lock().unwrap() =
+            Some(thread::spawn(|| thread::sleep(Duration::from_secs(10))));
+
+        let started = Instant::now();
+        stop_vpn_detector_worker();
+
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(stop.load(Ordering::SeqCst));
+        assert!(VPN_WORKER_HANDLE.lock().unwrap().is_none());
+        assert!(VPN_WORKER_STOP.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn dns_check_returns_cached_value_asynchronously() {
+        for expected in [true, false] {
+            dns_cache_set(expected);
+            assert_eq!(tauri::async_runtime::block_on(is_dns_made_safe()), Ok(expected));
+        }
+    }
 }
