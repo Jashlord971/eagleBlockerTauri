@@ -13,6 +13,22 @@ function normalizeWebsite(value) {
     return String(value || '').trim().toLowerCase();
 }
 
+function wholeSiteWarning(value) {
+    const address = String(value || '').trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, '');
+    const [host, ...rest] = address.split(/(?=[/?#])/);
+    if (!host.includes('.') || !rest.join('').replace(/^\/+/, '')) {
+        return '';
+    }
+    const site = host.toLowerCase().replace(/^www\./, '');
+    return `This blocks all of ${site}, not just that page.`;
+}
+
+function showWholeSiteWarning(value) {
+    const warning = document.getElementById('whole-site-warning');
+    warning.textContent = wholeSiteWarning(value);
+    warning.style.display = warning.textContent ? 'block' : 'none';
+}
+
 function dedupeBlockedWebsites(blockedWebsites = []) {
     const byKey = new Map();
     for (const raw of blockedWebsites) {
@@ -45,9 +61,12 @@ function init(){
 
         addBtn.addEventListener('click', () => {
             input.value = '';
+            showWholeSiteWarning('');
             modal.style.display = 'flex';
             input.focus();
         });
+
+        input.addEventListener('input', () => showWholeSiteWarning(input.value));
 
         cancelBtn.addEventListener('click', () => closeModal(modal));
 
