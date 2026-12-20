@@ -128,11 +128,8 @@ const PROTECTED_SYSTEM_APPS : [(&str, &[&str]); 3] = [
 const TASK_NAME: &str = "Eagle Task Schedule";
 const HOSTS_PATH: &str = r"C:\Windows\System32\drivers\etc\hosts";
 const DELAY_SETTINGS: &str = "delayTimeOut";
-const ONE_SHOT_TEST_DELAY_MS: u64 = 30_000;
-const ENABLE_ONE_SHOT_TEST_DELAY: bool = true;
 const UNINSTALL_OVERLAY_DISPLAY: &str = "Uninstaller";
 const DISABLE_OVERLAY_FOR_TESTING: bool = false;
-static ONE_SHOT_TEST_DELAY_USED: Lazy<AtomicBool> = Lazy::new(|| AtomicBool::new(false));
 
 const RUN_VALUE_NAME: &str = "EagleBlocker";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -1380,7 +1377,6 @@ fn read_preferences_for_key(app_handle: &tauri::AppHandle, key: &str) -> Result<
 }
 
 fn resolve_effective_delay_for_timer(
-    setting_id: &str,
     remaining_time: Option<u64>,
     app_handle: &tauri::AppHandle,
 ) -> Result<u64, String> {
@@ -1388,23 +1384,7 @@ fn resolve_effective_delay_for_timer(
         return Ok(rem);
     }
 
-    let configured = get_delay_time_out(app_handle.clone())?;
-
-    if ENABLE_ONE_SHOT_TEST_DELAY
-        && setting_id.contains("-->")
-        && ONE_SHOT_TEST_DELAY_USED
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-    {
-        println!(
-            "resolve_effective_delay_for_timer: applying one-shot test delay of {} ms for '{}'",
-            ONE_SHOT_TEST_DELAY_MS,
-            setting_id
-        );
-        return Ok(ONE_SHOT_TEST_DELAY_MS);
-    }
-
-    Ok(configured)
+    get_delay_time_out(app_handle.clone())
 }
 
 #[tauri::command]
@@ -1729,7 +1709,7 @@ fn start_countdown_timer(setting_id: String, remaining_time: Option<u64>, target
         .map(|d| d.as_millis() as u64)
         .map_err(|e| e.to_string())?;
 
-    let effective_delay = resolve_effective_delay_for_timer(&setting_id, remaining_time, &app_handle)?;
+    let effective_delay = resolve_effective_delay_for_timer(remaining_time, &app_handle)?;
 
     let path = get_app_file_path(&app_handle, "savedPreferences.json")?;
     let mut prefs = read_json_map(&path)?;
