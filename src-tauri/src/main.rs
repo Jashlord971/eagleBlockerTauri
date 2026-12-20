@@ -529,6 +529,7 @@ async fn turn_on_dns(is_strict: bool, app_handle: tauri::AppHandle) -> Result<()
         serde_json::Value::Bool(true),
         app_handle.clone(),
     )?;
+    let _ = turn_on_settings_and_app_protection(app_handle.clone());
 
     let _ = tauri::Manager::emit_all(
         &app_handle,
@@ -1028,10 +1029,11 @@ async fn enable_safe_search(app_handle: tauri::AppHandle) -> Result<bool, String
     if let Err(e) = store_preference(
         "enforceSafeSearch".to_string(),
         serde_json::Value::Bool(true),
-        app_handle,
+        app_handle.clone(),
     ) {
         eprintln!("add_safe_search_hosts: failed to save preference: {}", e);
     }
+    let _ = turn_on_settings_and_app_protection(app_handle);
 
     Ok(true)
 }
@@ -1437,24 +1439,26 @@ fn flag_vpn_proxy(app_clone: tauri::AppHandle, running: HashSet<String>) -> Resu
 #[tauri::command]
 fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<bool, String> {
     println!("turn_on_settings_and_app_protection: invoked");
+    let prefs = get_preferences_path(&app_handle).and_then(|path| read_preferences_file(&path)).unwrap_or_default();
+    let is_settings_protection_on = protection_is_on(&prefs);
+    println!("turn_on_settings_and_app_protection: blockSettingsSwitch={}", is_settings_protection_on);
+    if is_settings_protection_on {
+        start_vpn_detector_worker();
+    }
+
     let mut guard = PROTECTION_HANDLE.lock().map_err(|e| e.to_string())?;
     if guard.is_some() {
         println!("turn_on_settings_and_app_protection: protection thread already running");
         return Ok(true);
     }
 
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    *PROTECTION_STOP.lock().map_err(|e| e.to_string())? = Some(stop_flag.clone());
-
-    let is_settings_protection_on = read_preferences_for_key(&app_handle.clone(), "blockSettingsSwitch").unwrap_or(false);
-    println!("turn_on_settings_and_app_protection: blockSettingsSwitch={}", is_settings_protection_on);
-
-    if !is_settings_protection_on {
-        println!("turn_on_settings_and_app_protection: exiting because blockSettingsSwitch is false");
+    if !is_settings_protection_on && !requires_supported_browser(&prefs) {
+        println!("turn_on_settings_and_app_protection: exiting because nothing needs checking");
         return Ok(false);
     }
 
-    start_vpn_detector_worker();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    *PROTECTION_STOP.lock().map_err(|e| e.to_string())? = Some(stop_flag.clone());
 
     let app_clone = app_handle.clone();
     let handle = std::thread::spawn(move || {
@@ -1471,16 +1475,17 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
         let mut running_snapshot: HashSet<String> = HashSet::new();
         let mut title_flagged_snapshot = false;
         let mut block_unsupported_browsers = false;
+        let mut protection_on = is_settings_protection_on;
 
         loop {
             let loop_start_time = std::time::Instant::now();
-            
+
             if stop_flag.load(Ordering::SeqCst) {
                 println!("turn_on_settings_and_app_protection: stop flag received");
                 break;
             }
 
-            if last_sync.elapsed() >= sync_interval {
+            if protection_on && last_sync.elapsed() >= sync_interval {
                 if let Err(e) = perform_sync_recovery(&app_clone) {
                     eprintln!("protection thread: sync/recovery failed: {}", e);
                 }
@@ -1488,14 +1493,20 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
             }
 
             if last_dns_pref_refresh.elapsed() >= dns_pref_refresh_interval {
-                block_unsupported_browsers = get_preferences_path(&app_clone)
+                let prefs = get_preferences_path(&app_clone)
                     .and_then(|path| read_preferences_file(&path))
-                    .map(|prefs| requires_supported_browser(&prefs))
-                    .unwrap_or(false);
+                    .unwrap_or_default();
+                block_unsupported_browsers = requires_supported_browser(&prefs);
+                protection_on = protection_is_on(&prefs);
                 last_dns_pref_refresh = std::time::Instant::now();
             }
 
-            if last_title_refresh.elapsed() >= title_refresh_interval {
+            if !protection_on && !block_unsupported_browsers {
+                std::thread::sleep(interval);
+                continue;
+            }
+
+            if protection_on && last_title_refresh.elapsed() >= title_refresh_interval {
                 title_flagged_snapshot = check_active_window_for_flags().unwrap_or(false);
                 last_title_refresh = std::time::Instant::now();
             }
@@ -1526,17 +1537,19 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
             }
 
             if !has_flagged {
-                has_flagged = flag_protected_apps(app_clone.clone(), running_snapshot.clone()).unwrap_or(false);
+                if protection_on {
+                    has_flagged = flag_protected_apps(app_clone.clone(), running_snapshot.clone()).unwrap_or(false);
+                }
 
-                if !has_flagged {
+                if !has_flagged && protection_on {
                     has_flagged = flag_blocked_apps(app_clone.clone(), running_snapshot.clone()).unwrap_or(false);
                 }
-                
+
                 if !has_flagged && block_unsupported_browsers {
                     has_flagged = flag_proxies_and_dns_bypassers(app_clone.clone(), running_snapshot.clone()).unwrap_or(false);
                 }
-                
-                if !has_flagged && is_supported_browser_running(running_snapshot.clone()).unwrap_or(false) {
+
+                if !has_flagged && protection_on && is_supported_browser_running(running_snapshot.clone()).unwrap_or(false) {
                     has_flagged = flag_vpn_proxy(app_clone.clone(), running_snapshot.clone()).unwrap_or(false);
                 }
             }
@@ -1555,9 +1568,15 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
     });
 
     *guard = Some(handle);
-    let _ = create_eagle_recurring_task();
-    
+    if is_settings_protection_on {
+        let _ = create_eagle_recurring_task();
+    }
+
     Ok(true)
+}
+
+fn protection_is_on(prefs: &Map<String, Value>) -> bool {
+    prefs.get("blockSettingsSwitch").and_then(Value::as_bool).unwrap_or(false)
 }
 
 fn extract_vpn_extension(manifest: &serde_json::Value, manifest_text: &str, manifest_path: &PathBuf, browser_name: &str) -> Option<serde_json::Value> {
@@ -1746,15 +1765,17 @@ async fn stop_settings_and_app_protection(app_handle: tauri::AppHandle) -> Resul
         run_elevated_command(command).await?;
     }
     store_preference("blockSettingsSwitch".to_string(), Value::Bool(false), app_handle.clone())?;
-    store_preference(SETTINGS_UNLOCKED.to_string(), Value::Bool(false), app_handle)?;
-    tauri::async_runtime::spawn_blocking(|| {
+    store_preference(SETTINGS_UNLOCKED.to_string(), Value::Bool(false), app_handle.clone())?;
+    let stopped = tauri::async_runtime::spawn_blocking(|| {
         stop_vpn_detector_worker();
         stop_settings_protection_worker();
         let _ = delete_all_eagle_tasks();
         true
     })
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    let _ = turn_on_settings_and_app_protection(app_handle);
+    Ok(stopped)
 }
 
 fn has_all_users_startup_entry() -> bool {
@@ -3355,6 +3376,18 @@ mod tests {
             assert_eq!(requires_supported_browser(&prefs), expected);
         }
         assert!(!requires_supported_browser(&Map::new()));
+    }
+
+    #[test]
+    fn protection_and_browser_checks_are_decided_separately() {
+        let only_dns = json!({ "enableProtectiveDNS": true, "blockSettingsSwitch": false }).as_object().unwrap().clone();
+        assert!(requires_supported_browser(&only_dns));
+        assert!(!protection_is_on(&only_dns));
+
+        let only_protection = json!({ "blockSettingsSwitch": true }).as_object().unwrap().clone();
+        assert!(protection_is_on(&only_protection));
+        assert!(!requires_supported_browser(&only_protection));
+        assert!(!protection_is_on(&Map::new()));
     }
 
     #[test]

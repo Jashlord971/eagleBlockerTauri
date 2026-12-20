@@ -260,9 +260,7 @@ async function initializeSettingsAndAppProtection(){
     }
 
     const isChecked = await getPreference(key);
-    if(isChecked){
-        invoke('turn_on_settings_and_app_protection');
-    }
+    invoke('turn_on_settings_and_app_protection');
 
     settingsAndAppProtectionSwitch.checked = isChecked;
 
