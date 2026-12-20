@@ -262,13 +262,25 @@ async function initializeSettingsAndAppProtection(){
     const isChecked = await getPreference(key);
     if(isChecked){
         invoke('turn_on_settings_and_app_protection');
-    } else{
-        invoke('stop_settings_and_app_protection');
     }
 
     settingsAndAppProtectionSwitch.checked = isChecked;
 
+    const turnOffSettingsProtection = () => invoke('stop_settings_and_app_protection')
+        .then(() => window.location.reload())
+        .catch(error => console.log(error));
+
+    if(await getPreference('settingsUnlocked')){
+        showRowButton('settingsButton', 'Remove lock', turnOffSettingsProtection);
+    }
+
     settingsAndAppProtectionSwitch.addEventListener('change', async () => {
+        if(await getPreference('settingsUnlocked')){
+            settingsAndAppProtectionSwitch.checked = true;
+            void turnOffSettingsProtection();
+            return;
+        }
+
         const isSettingsProtectionActive = await getPreference(key);
         if(isSettingsProtectionActive){
             settingsAndAppProtectionSwitch.checked = true;

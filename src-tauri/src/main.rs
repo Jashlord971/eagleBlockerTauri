@@ -148,6 +148,7 @@ const RETIRED_SEARCH_ENTRY: &str = "yandex.com/images";
 const SAFE_SEARCH_UNLOCKED: &str = "safeSearchUnlocked";
 const DNS_UNLOCKED: &str = "dnsUnlocked";
 const DNS_LENIENT_UNLOCKED: &str = "dnsLenientUnlocked";
+const SETTINGS_UNLOCKED: &str = "settingsUnlocked";
 const DNS_LENIENT_REQUEST: &str = "dnsLenient";
 const DNS_STRICT: &str = "dnsStrict";
 const DNS_BEFORE: &str = "dnsBefore";
@@ -214,6 +215,9 @@ fn apply_preference(preferences: &mut Map<String, Value>, key: &str, value: Valu
     if key == "enableProtectiveDNS" && value == Value::Bool(true) {
         preferences.insert(DNS_UNLOCKED.to_string(), Value::Bool(false));
         preferences.insert(DNS_LENIENT_UNLOCKED.to_string(), Value::Bool(false));
+    }
+    if key == "blockSettingsSwitch" && value == Value::Bool(true) {
+        preferences.insert(SETTINGS_UNLOCKED.to_string(), Value::Bool(false));
     }
     preferences.insert(key.to_string(), value);
 }
@@ -1802,17 +1806,45 @@ fn stop_settings_protection_worker() {
 
 #[tauri::command]
 async fn stop_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<bool, String> {
-    if read_preferences_for_key(&app_handle, "blockSettingsSwitch")? {
-        return Err("protection is still switched on".into());
+    if !read_preference(SETTINGS_UNLOCKED.to_string(), app_handle.clone())? {
+        return Err("settings and app protection is locked".into());
     }
+    if let Some(command) = startup_cleanup_command(has_all_users_startup_entry(), has_logon_task()) {
+        run_elevated_command(command).await?;
+    }
+    store_preference("blockSettingsSwitch".to_string(), Value::Bool(false), app_handle.clone())?;
+    store_preference(SETTINGS_UNLOCKED.to_string(), Value::Bool(false), app_handle)?;
     tauri::async_runtime::spawn_blocking(|| {
-        let _ = delete_all_eagle_tasks();
         stop_vpn_detector_worker();
         stop_settings_protection_worker();
+        let _ = delete_all_eagle_tasks();
         true
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+fn has_all_users_startup_entry() -> bool {
+    RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(RUN_KEY)
+        .and_then(|key| key.get_value::<String, _>(RUN_VALUE_NAME))
+        .is_ok()
+}
+
+fn has_logon_task() -> bool {
+    run_hidden_output("schtasks", &["/Query", "/TN", TASK_NAME])
+        .is_ok_and(|output| output.status.success())
+}
+
+fn startup_cleanup_command(has_entry: bool, has_task: bool) -> Option<String> {
+    let mut commands = Vec::new();
+    if has_entry {
+        commands.push(format!(r#"reg delete "{RUN_KEY_ALL_USERS}" /v "{RUN_VALUE_NAME}" /f"#));
+    }
+    if has_task {
+        commands.push(format!(r#"schtasks /Delete /TN "{TASK_NAME}" /F"#));
+    }
+    (!commands.is_empty()).then(|| commands.join(" && "))
 }
 
 fn read_preferences_for_key(app_handle: &tauri::AppHandle, key: &str) -> Result<bool, String> {
@@ -2146,6 +2178,7 @@ fn unlock_flag(setting_id: &str) -> Option<&'static str> {
         "enforceSafeSearch" => Some(SAFE_SEARCH_UNLOCKED),
         "enableProtectiveDNS" => Some(DNS_UNLOCKED),
         DNS_LENIENT_REQUEST => Some(DNS_LENIENT_UNLOCKED),
+        "blockSettingsSwitch" => Some(SETTINGS_UNLOCKED),
         _ => None,
     }
 }
@@ -3381,7 +3414,7 @@ mod tests {
         }
         assert_eq!(unlock_flag("enableProtectiveDNS"), Some(DNS_UNLOCKED));
         assert_eq!(unlock_flag(DNS_LENIENT_REQUEST), Some(DNS_LENIENT_UNLOCKED));
-        assert_eq!(unlock_flag("blockSettingsSwitch"), None);
+        assert_eq!(unlock_flag("blockSettingsSwitch"), Some(SETTINGS_UNLOCKED));
     }
 
     #[test]

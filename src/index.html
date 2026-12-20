@@ -175,7 +175,10 @@
     </div>
 
     <div class="pref-row">
-        <div class="label-text">Settings and App Protection</div>
+        <div class="label-text" style="display: flex; align-items: center; justify-content: space-between; gap: 12px;">
+            <span>Settings and App Protection</span>
+            <button type="button" id="settingsButton" class="row-button is-hidden"></button>
+        </div>
         <div class="timer-icon is-hidden" id="timer-blockSettingsSwitch" data-description="Is undergoing a delay change. Tap switch to see details.">⏱️</div>
         <div class="info-icon" data-description="Allows the app to block sensitive system settings when enabled. This includes protections against having the app uninstalled">💡</div>
         <label class="switch">
