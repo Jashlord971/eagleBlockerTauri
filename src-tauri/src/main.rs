@@ -14,7 +14,7 @@ use std::str;
 use regex::Regex;
 use std::io::Write;
 use std::env;
-use std::sync::{Mutex, Arc, atomic::{AtomicBool, Ordering}};
+use std::sync::{Mutex, Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
 use std::thread;
 use std::time::Duration;
 use std::collections::HashSet;
@@ -44,6 +44,9 @@ use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowText
 static OVERLAY_OPEN: Lazy<std::sync::atomic::AtomicBool> = Lazy::new(|| std::sync::atomic::AtomicBool::new(false));
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const OVERLAY_LABEL: &str = "overlay_window";
+const CONFIRM_DIALOG_LABEL: &str = "confirmDialog";
+const DNS_DIALOG_LABEL: &str = "dnsDialog";
+static DIALOG_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 const DELAY_TIMEOUT_KEY: &str = "delayTimeOutAtTimeOfChange";
 
 static DNS_SAFE_CACHE: Lazy<Mutex<Option<(bool, std::time::Instant)>>> =Lazy::new(|| Mutex::new(None));
@@ -1884,11 +1887,58 @@ fn close_invoking_window(window: tauri::Window) -> Result<(), String> {
     window.close().map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-fn close_dialog(app_handle: tauri::AppHandle, label: String) {
-    if label.starts_with("confirmDialog") {
-        close_window(&app_handle, &label);
+fn is_dialog_label(label: &str) -> bool {
+    label.starts_with(CONFIRM_DIALOG_LABEL) || label.starts_with(DNS_DIALOG_LABEL)
+}
+
+fn dialog_page(kind: &str, key: Option<&str>, display_name: Option<&str>) -> Result<(String, &'static str), String> {
+    match kind {
+        "confirm" => {
+            let key = key.map(str::trim).filter(|k| !k.is_empty()).ok_or("a confirm dialog needs a setting key")?;
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            query.append_pair("key", key);
+            query.append_pair("displayName", display_name.unwrap_or("").trim());
+            Ok((format!("confirmDialog.html?{}", query.finish()), CONFIRM_DIALOG_LABEL))
+        }
+        "dns" => Ok(("dnsConfirmationModal.html".to_string(), DNS_DIALOG_LABEL)),
+        other => Err(format!("unknown dialog: {}", other)),
     }
+}
+
+fn close_dialogs(app_handle: &tauri::AppHandle) {
+    for (label, win) in app_handle.windows() {
+        if is_dialog_label(&label) {
+            let _ = win.close();
+        }
+    }
+}
+
+#[tauri::command]
+async fn open_dialog(
+    window: tauri::Window,
+    app_handle: tauri::AppHandle,
+    kind: String,
+    key: Option<String>,
+    display_name: Option<String>,
+    title: String,
+) -> Result<(), String> {
+    if window.label().starts_with(OVERLAY_LABEL) || is_dialog_label(window.label()) {
+        return Err("dialogs cannot be opened from here".to_string());
+    }
+
+    let (url, prefix) = dialog_page(&kind, key.as_deref(), display_name.as_deref())?;
+    close_dialogs(&app_handle);
+
+    let label = format!("{}-{}", prefix, DIALOG_SEQUENCE.fetch_add(1, Ordering::SeqCst));
+    let mut builder = tauri::WindowBuilder::new(&app_handle, label, tauri::WindowUrl::App(url.into()))
+        .title(title.chars().take(120).collect::<String>())
+        .inner_size(450.0, 250.0)
+        .always_on_top(true)
+        .focused(true);
+    if prefix == CONFIRM_DIALOG_LABEL {
+        builder = builder.resizable(false).maximizable(false).minimizable(false);
+    }
+    builder.build().map(|_| ()).map_err(|e| e.to_string())
 }
 
 fn close_overlay_window(app_handle: tauri::AppHandle){
@@ -1900,12 +1950,8 @@ fn close_overlay_window(app_handle: tauri::AppHandle){
 
 #[tauri::command]
 fn close_confirmation_dialog(app_handle: tauri::AppHandle){
-    close_window(&app_handle, "confirmDialog");
-}
-
-fn close_window(app_handle: &tauri::AppHandle, given_label: &str){
     for (label, win) in app_handle.windows() {
-        if label == given_label {
+        if label.starts_with(CONFIRM_DIALOG_LABEL) {
             let _ = win.close();
         }
     }
@@ -3241,7 +3287,7 @@ fn main() {
             show_delay_for_priming_deletion,
             close_invoking_window,
             close_confirmation_dialog,
-            close_dialog,
+            open_dialog,
             get_block_data_for_block_websites,
             activate_app_and_settings_protection
         ])
@@ -3576,6 +3622,31 @@ mod tests {
         );
         let fixed_v6 = "Statically Configured DNS Servers:    2606:4700:4700::1111\r\n";
         assert_eq!(static_dns_servers(fixed_v6), ["2606:4700:4700::1111"]);
+    }
+
+    #[test]
+    fn dialogs_are_built_from_a_fixed_list_of_pages() {
+        let (url, label) = dialog_page("confirm", Some("allowedForUnblockWebsites-->a b&c.com"), Some("A&B")).unwrap();
+        assert_eq!(label, CONFIRM_DIALOG_LABEL);
+        assert_eq!(url, "confirmDialog.html?key=allowedForUnblockWebsites--%3Ea+b%26c.com&displayName=A%26B");
+
+        let (url, label) = dialog_page("dns", None, None).unwrap();
+        assert_eq!((url.as_str(), label), ("dnsConfirmationModal.html", DNS_DIALOG_LABEL));
+
+        assert!(dialog_page("confirm", None, None).is_err());
+        assert!(dialog_page("confirm", Some("  "), None).is_err());
+        assert!(dialog_page("overlay_window", Some("x"), None).is_err());
+        assert!(dialog_page("https://example.com", Some("x"), None).is_err());
+    }
+
+    #[test]
+    fn only_dialog_windows_count_as_dialogs() {
+        assert!(is_dialog_label("confirmDialog"));
+        assert!(is_dialog_label("confirmDialog-7"));
+        assert!(is_dialog_label("dnsDialog-2"));
+        assert!(!is_dialog_label("main"));
+        assert!(!is_dialog_label(OVERLAY_LABEL));
+        assert!(!is_dialog_label(&overlay_label(1)));
     }
 
     #[test]

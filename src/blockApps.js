@@ -1,10 +1,7 @@
 const { invoke } = window.__TAURI__.tauri;
 const { listen } = window.__TAURI__.event;
-const { WebviewWindow } = window.__TAURI__.window;
 
 const filename = 'blockData.json';
-let confirmDialog;
-let confirmDialogSequence = 0;
 
 function normalizeProcessName(value) {
     return String(value || '').trim().toLowerCase();
@@ -269,36 +266,9 @@ async function openConfirmationDialog(key, preferredTargetName = ''){
     if (!key) return;
     const title = buildDelayDialogTitle(key, preferredTargetName);
 
-    if (confirmDialog) {
-        try {
-            await invoke('close_dialog', { label: confirmDialog.label });
-        } catch (_e) {
-            // Ignore close failures for stale handles and continue with a new window.
-        }
-        confirmDialog = null;
-    }
-
     const preferred = String(preferredTargetName || '').trim();
-    const url = `confirmDialog.html?key=${encodeURIComponent(key)}&displayName=${encodeURIComponent(preferred)}`;
-    const label = `confirmDialog-app-${Date.now()}-${confirmDialogSequence++}`;
-    const config = {
-        url,
-        title,
-        width: 450,
-        height: 250,
-        resizable: false,
-        maximizable: false,
-        minimizable: false,
-        decorations: true,
-        alwaysOnTop: true,
-        focus: true
-    };
-    confirmDialog = new WebviewWindow(label, config);
-    confirmDialog.once('tauri://error', (event) => {
-        console.error('openConfirmationDialog: failed to create confirm dialog', event?.payload || event);
-        confirmDialog = null;
-    });
-    confirmDialog.once('tauri://destroyed', () => { confirmDialog = null; });
+    invoke('open_dialog', { kind: 'confirm', key, displayName: preferred, title })
+        .catch(error => console.error('openConfirmationDialog failed', error));
 }
 
 

@@ -1,10 +1,7 @@
 const { invoke } = window.__TAURI__.tauri;
 const { listen } = window.__TAURI__.event;
-const { WebviewWindow } = window.__TAURI__.window;
 const HOSTS_FILE = 'C:\\Windows\\System32\\drivers\\etc\\hosts';
 
-let confirmDialog;
-let confirmDialogSequence = 0;
 let renderSequence = 0;
 
 let list;
@@ -333,33 +330,6 @@ async function openConfirmationDialog(key){
     if (!key) return;
     const title = buildDelayDialogTitle(key);
 
-    if (confirmDialog) {
-        try {
-            await invoke('close_dialog', { label: confirmDialog.label });
-        } catch (_e) {
-            // Ignore close failures for stale handles and continue with a new window.
-        }
-        confirmDialog = null;
-    }
-
-    const url = `confirmDialog.html?key=${encodeURIComponent(key)}`;
-    const label = `confirmDialog-web-${Date.now()}-${confirmDialogSequence++}`;
-    const config = {
-        url,
-        title,
-        width: 450,
-        height: 250,
-        resizable: false,
-        maximizable: false,
-        minimizable: false,
-        decorations: true,
-        alwaysOnTop: true,
-        focus: true
-    };
-    confirmDialog = new WebviewWindow(label, config);
-    confirmDialog.once('tauri://error', (event) => {
-        console.error('openConfirmationDialog: failed to create confirm dialog', event?.payload || event);
-        confirmDialog = null;
-    });
-    confirmDialog.once('tauri://destroyed', () => { confirmDialog = null; });
+    invoke('open_dialog', { kind: 'confirm', key, displayName: '', title })
+        .catch(error => console.error('openConfirmationDialog failed', error));
 }

@@ -1,10 +1,7 @@
 const { invoke } = window.__TAURI__.tauri;
 const { listen, emit } = window.__TAURI__.event;
-const { WebviewWindow } = window.__TAURI__.window;
 
 let overlayWindow = null;
-let confirmDialog = null;    
-let dnsDialog = null;
 
 let tooltipsInitialized = false;
 
@@ -101,49 +98,13 @@ function saveSharedPreference(key, value = true){
 function openConfirmationDialog(key){
     if (!key) return;
 
-    if (confirmDialog) {
-        try {
-            confirmDialog.show();
-            confirmDialog.setFocus();
-            confirmDialog.emit('update-confirm-key', { key });
-        } catch (e) {
-            console.warn('openConfirmationDialog: existing dialog focus/emit failed, recreating', e);
-            confirmDialog = null;
-        }
-    }
-
-    if (!confirmDialog) {
-        const url = `confirmDialog.html?key=${encodeURIComponent(key)}`;
-        const config = {
-            url,
-            title: 'Delay Status',
-            width: 450,
-            height: 250,
-            alwaysOnTop: true,
-            focus: true
-        };
-        confirmDialog = new WebviewWindow('confirmDialog', config);
-        confirmDialog.once('tauri://destroyed', () => { confirmDialog = null; });
-    }
+    invoke('open_dialog', { kind: 'confirm', key, displayName: '', title: 'Delay Status' })
+        .catch(error => console.error('openConfirmationDialog failed', error));
 }
 
 function openDnsStrictnessLevelDialog(){
-    if(dnsDialog){
-        return;
-    }
-
-    const url = "dnsConfirmationModal.html";
-    const config = {
-        url,
-        title: 'DNS strictness level',
-        width: 450,
-        height: 250,
-        alwaysOnTop: true,
-        focus: true
-    };
-
-    dnsDialog = new WebviewWindow('dnsDialog', config);
-    dnsDialog.once('tauri://destroyed', () => { dnsDialog = null; });
+    invoke('open_dialog', { kind: 'dns', title: 'DNS strictness level' })
+        .catch(error => console.error('openDnsStrictnessLevelDialog failed', error));
 }
 
 async function initializeOverlaySwitch() {
