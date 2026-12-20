@@ -753,6 +753,14 @@ fn remove_host_entries(current: &str, site: &str) -> Result<String, String> {
     Ok(re.replace_all(current, "").into_owned())
 }
 
+fn hosts_without_website(current: &str, site: &str, search_entries: Option<&[(String, String)]>) -> Result<String, String> {
+    let removed = remove_host_entries(current, site)?;
+    Ok(match search_entries {
+        Some(entries) => apply_search_hosts(&removed, entries),
+        None => removed,
+    })
+}
+
 fn command_script(cmd: &str, elevate: bool) -> String {
     let verb = if elevate { " -Verb RunAs" } else { "" };
     format!(
@@ -2583,9 +2591,10 @@ async fn remove_block_website(site: String, app_handle: tauri::AppHandle) -> Res
 
     let current = std::fs::read_to_string(HOSTS_PATH).map_err(|e| format!("failed to read hosts file: {}", e))?;
 
-    let new_content = remove_host_entries(&current, site)?;
+    let entries = if search_hosts_enforced(&current) { Some(search_hosts(safe_address)?) } else { None };
+    let new_content = hosts_without_website(&current, site, entries.as_deref())?;
 
-    if new_content == current {
+    if new_content.lines().eq(current.lines()) {
         println!("remove_block_website: hosts had no entry for '{}', skipping hosts edit", site);
     } 
     else {
@@ -2602,8 +2611,8 @@ async fn remove_block_website(site: String, app_handle: tauri::AppHandle) -> Res
         result.map_err(|e| format!("elevated copy failed: {}", e))?;
 
         let after = std::fs::read_to_string(HOSTS_PATH).map_err(|e| format!("failed to read hosts after elevation: {}", e))?;
-        if remove_host_entries(&after, site)? != after {
-            return Err("hosts file still contains entry after elevated update".into());
+        if !after.lines().eq(new_content.lines()) {
+            return Err("hosts file was not updated after elevated update".into());
         }
 
         println!("remove_block_website: hosts updated successfully for '{}'", site);
@@ -3587,6 +3596,56 @@ mod tests {
         assert!(run(secure_dns_restore_command(&root)));
 
         RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(&test_key).unwrap();
+    }
+
+    #[test]
+    fn removing_a_website_keeps_safe_search_lines() {
+        let entries = search_hosts(|_| Some("10.0.0.1".parse().unwrap())).unwrap();
+        let own = "127.0.0.1 google.com\r\n127.0.0.1 www.google.com\r\n127.0.0.1 example.com\r\n";
+        let on = apply_search_hosts(own, &entries);
+
+        for site in ["google.com", "yandex.com", "example.com"] {
+            let after = hosts_without_website(&on, site, Some(&entries)).unwrap();
+            assert!(search_hosts_enforced(&after), "{site}");
+        }
+        let google = hosts_without_website(&on, "google.com", Some(&entries)).unwrap();
+        assert!(google.lines().any(|line| line == "10.0.0.1 google.com"));
+        assert!(!google.lines().any(|line| line == "127.0.0.1 google.com"));
+        let example = hosts_without_website(&on, "example.com", Some(&entries)).unwrap();
+        assert!(!example.contains("example.com"));
+        assert_eq!(hosts_without_website(own, "google.com", None).unwrap(), "127.0.0.1 example.com\r\n");
+    }
+
+    #[test]
+    fn rehearse_removal_on_a_copy_of_the_real_hosts_file() {
+        let entries = search_hosts(|_| Some("10.0.0.1".parse().unwrap())).unwrap();
+        let real = fs::read_to_string(HOSTS_PATH).unwrap();
+        let dir = env::temp_dir().join(format!("eagleblocker_rehearsal_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("source");
+        let target = dir.join("hosts");
+
+        for site in ["google.com", "yandex.com", "rehearsal-site.test"] {
+            let own = format!("{real}\r\n127.0.0.1 {site}\r\n127.0.0.1 www.{site}\r\n");
+            let current = apply_search_hosts(&own, &entries);
+            let expected = hosts_without_website(&current, site, Some(&entries)).unwrap();
+            fs::write(&target, &current).unwrap();
+            fs::write(&source, expected.as_bytes()).unwrap();
+
+            let status = Command::new("cmd")
+                .raw_arg("/C")
+                .raw_arg(replace_file_command(&source.to_string_lossy(), &target.to_string_lossy()))
+                .status()
+                .unwrap();
+
+            let after = fs::read_to_string(&target).unwrap();
+            assert!(status.success(), "{site}");
+            assert!(after.lines().eq(expected.lines()), "{site}");
+            assert!(search_hosts_enforced(&after), "{site}");
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(fs::read_to_string(HOSTS_PATH).unwrap(), real);
     }
 
     #[test]
