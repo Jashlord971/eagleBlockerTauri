@@ -437,6 +437,56 @@ fn is_safe_dns(interface_name: &str) -> Result<bool, String> {
     Ok(has_strict_dns || has_lenient_dns)
 }
 
+fn replace_file_command(source: &str, target: &str) -> String {
+    let source = source.replace('"', "");
+    format!("copy /Y \"{source}\" \"{target}\" && icacls \"{target}\" /reset")
+}
+
+fn normalize_host(input: &str) -> Option<String> {
+    let input = input.trim();
+    if input.contains(['\r', '\n']) {
+        return None;
+    }
+    let lower = input.to_ascii_lowercase();
+    let address = if lower.starts_with("http://") || lower.starts_with("https://") {
+        input.to_string()
+    } else {
+        format!("http://{input}")
+    };
+    let url = url::Url::parse(&address).ok()?;
+    let host = url.domain()?.trim_end_matches('.');
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    is_valid_hostname(host).then(|| host.to_string())
+}
+
+fn is_valid_hostname(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    let is_label = |label: &&str| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    let is_top_level = |label: &&str| {
+        label.len() >= 2 && (label.bytes().all(|b| b.is_ascii_alphabetic()) || label.starts_with("xn--"))
+    };
+    host.len() <= 253 && labels.len() >= 2 && labels.iter().all(is_label) && labels.last().is_some_and(is_top_level)
+}
+
+fn missing_host_entries(current: &str, site: &str) -> Vec<String> {
+    [format!("127.0.0.1 {}", site), format!("127.0.0.1 www.{}", site)]
+        .into_iter()
+        .filter(|entry| !current.lines().any(|line| line.trim() == entry))
+        .collect()
+}
+
+fn remove_host_entries(current: &str, site: &str) -> Result<String, String> {
+    let pattern = format!(r"(?m)^[ \t]*127\.0\.0\.1[ \t]+(www\.)?{}[ \t]*\r?(\n|$)", regex::escape(site));
+    let re = Regex::new(&pattern).map_err(|e| e.to_string())?;
+    Ok(re.replace_all(current, "").into_owned())
+}
+
 async fn run_elevated_command(cmd: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let ps = format!(
@@ -550,10 +600,12 @@ async fn enable_safe_search(app_handle: tauri::AppHandle) -> Result<bool, String
         file.write_all(b"\r\n").map_err(|e| format!("failed to append newline to temp file: {}", e))?;
     }
 
-    let cmd = format!("move /Y \"{}\" \"{}\"", temp_path_str.replace('"', ""), HOSTS_PATH);
+    let cmd = replace_file_command(&temp_path_str, HOSTS_PATH);
 
-    run_elevated_command(cmd).await.map_err(|e| format!("elevated move failed: {}", e))?;
-    
+    let result = run_elevated_command(cmd).await;
+    let _ = std::fs::remove_file(&temp_path);
+    result.map_err(|e| format!("elevated copy failed: {}", e))?;
+
     if let Err(e) = save_preference(
         "enforceSafeSearch".to_string(),
         serde_json::Value::Bool(true),
@@ -2012,16 +2064,14 @@ fn menu_id_to_page(id: &str) -> Option<&'static str> {
 
 #[tauri::command]
 async fn add_block_website(site: String, app_handle: tauri::AppHandle) -> Result<bool, String> {
-    let site = site.trim();
-    if site.is_empty() {
-        return Err("empty site".into());
-    }
+    let site = normalize_host(&site).ok_or("invalid website")?;
+    let site = site.as_str();
 
-    let entry = format!("127.0.0.1 {}", site);
     let current = std::fs::read_to_string(HOSTS_PATH).unwrap_or_default();
+    let missing = missing_host_entries(&current, site);
     let mut has_added = false;
 
-    if !current.contains(&entry) {
+    if !missing.is_empty() {
         let mut tmp_path = env::temp_dir();
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2037,15 +2087,15 @@ async fn add_block_website(site: String, app_handle: tauri::AppHandle) -> Result
         if !current.ends_with('\n') {
             f.write_all(b"\n").map_err(|e| format!("failed to write newline to temp file: {}", e))?;
         }
-        f.write_all(entry.as_bytes()).map_err(|e| format!("failed to append entry to temp file: {}", e))?;
+        f.write_all(missing.join("\r\n").as_bytes()).map_err(|e| format!("failed to append entry to temp file: {}", e))?;
         f.write_all(b"\r\n").map_err(|e| format!("failed to append newline to temp file: {}", e))?;
 
-        let cmd = format!("move /Y \"{}\" \"{}\"", tmp_path_str.replace('"', ""), HOSTS_PATH);
+        let cmd = replace_file_command(&tmp_path_str, HOSTS_PATH);
         println!("add_block_website: requesting elevation to run: {}", cmd);
 
-        let _ = run_elevated_command(cmd).await.map_err(|e| {
-            format!("elevated hosts update failed: {}", e)
-        })?;
+        let result = run_elevated_command(cmd).await;
+        let _ = std::fs::remove_file(&tmp_path);
+        result.map_err(|e| format!("elevated hosts update failed: {}", e))?;
 
         println!("add_block_website: hosts updated successfully");
         has_added = true;
@@ -2110,9 +2160,7 @@ async fn remove_block_website(site: String, app_handle: tauri::AppHandle) -> Res
 
     let current = std::fs::read_to_string(HOSTS_PATH).map_err(|e| format!("failed to read hosts file: {}", e))?;
 
-    let pattern = format!(r"(?m)^\s*127\.0\.0\.1\s+{}\b.*\r?\n?", regex::escape(site));
-    let re = Regex::new(&pattern).map_err(|e| e.to_string())?;
-    let new_content = re.replace_all(&current, "").to_string();
+    let new_content = remove_host_entries(&current, site)?;
 
     if new_content == current {
         println!("remove_block_website: hosts had no entry for '{}', skipping hosts edit", site);
@@ -2124,15 +2172,14 @@ async fn remove_block_website(site: String, app_handle: tauri::AppHandle) -> Res
         let tmp_path_str = tmp_path.to_string_lossy().into_owned();
 
         std::fs::write(&tmp_path, new_content.as_bytes()).map_err(|e| format!("failed to write temp hosts file: {}", e))?;
-        let cmd = format!("move /Y \"{}\" \"{}\"", tmp_path_str.replace('"', ""), HOSTS_PATH);
+        let cmd = replace_file_command(&tmp_path_str, HOSTS_PATH);
 
-        if let Err(e) = run_elevated_command(cmd).await {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(format!("elevated move failed: {}", e));
-        }
+        let result = run_elevated_command(cmd).await;
+        let _ = std::fs::remove_file(&tmp_path);
+        result.map_err(|e| format!("elevated copy failed: {}", e))?;
 
         let after = std::fs::read_to_string(HOSTS_PATH).map_err(|e| format!("failed to read hosts after elevation: {}", e))?;
-        if re.is_match(&after) {
+        if remove_host_entries(&after, site)? != after {
             return Err("hosts file still contains entry after elevated update".into());
         }
 
@@ -2327,7 +2374,12 @@ async fn activate_app_and_settings_protection(app_handle: tauri::AppHandle) -> R
         tr = exe_quoted
     );
 
-    let combined = format!(r#"{schtasks} && {reg}"#, schtasks = schtasks_cmd, reg = reg_cmd);
+    let combined = format!(
+        r#"{schtasks} && {reg} && icacls "{hosts}" /reset"#,
+        schtasks = schtasks_cmd,
+        reg = reg_cmd,
+        hosts = HOSTS_PATH
+    );
 
     if let Err(e) = run_elevated_command(combined).await {
         if e.to_lowercase().contains("elevation canceled") || e.to_lowercase().contains("canceled by the user") {
@@ -2694,6 +2746,93 @@ mod tests {
         thread::spawn(move || done.send(stop_timer("test-timer")));
 
         assert_eq!(finished.recv_timeout(Duration::from_secs(5)), Ok(Ok(())));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replacing_a_file_repairs_its_permissions() {
+        let dir = env::temp_dir().join(format!("eagleblocker_acl_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("source").to_string_lossy().into_owned();
+        let target = dir.join("target").to_string_lossy().into_owned();
+        fs::write(&source, "new").unwrap();
+        fs::write(&target, "old").unwrap();
+
+        let user = env::var("USERNAME").unwrap();
+        let grant = format!("{user}:F");
+        run_hidden_output("icacls", &[&target, "/inheritance:r", "/grant", &grant]).unwrap();
+        let permissions = || {
+            let output = run_hidden_output("icacls", &[&target]).unwrap();
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        assert!(!permissions().contains("(I)"));
+
+        let status = Command::new("cmd")
+            .raw_arg("/C")
+            .raw_arg(replace_file_command(&source, &target))
+            .status()
+            .unwrap();
+
+        assert!(status.success());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+        assert!(permissions().contains("(I)"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn website_input_is_reduced_to_its_domain() {
+        for input in [
+            "pornhub.com",
+            "PornHub.COM",
+            "  pornhub.com  ",
+            "www.pornhub.com",
+            "pornhub.com/blah",
+            "https://www.pornhub.com/view?x=1",
+            "pornhub.com:443",
+            "pornhub.com.",
+            "www.pornhub.com.",
+        ] {
+            assert_eq!(normalize_host(input).as_deref(), Some("pornhub.com"), "{input}");
+        }
+        assert_eq!(normalize_host("m.pornhub.com").as_deref(), Some("m.pornhub.com"));
+    }
+
+    #[test]
+    fn website_input_that_is_not_a_domain_is_rejected() {
+        for input in [
+            "",
+            "pornhub",
+            "porn hub.com",
+            "pornhub,com",
+            "http//pornhub.com",
+            "*.pornhub.com",
+            "93.184.216.34",
+            "pornhub.com\r\n127.0.0.1 other.com",
+        ] {
+            assert_eq!(normalize_host(input), None, "{input}");
+        }
+    }
+
+    #[test]
+    fn blocking_a_site_covers_the_bare_and_www_names() {
+        assert_eq!(
+            missing_host_entries("", "example.com"),
+            ["127.0.0.1 example.com", "127.0.0.1 www.example.com"]
+        );
+        assert_eq!(
+            missing_host_entries("127.0.0.1 example.com\r\n", "example.com"),
+            ["127.0.0.1 www.example.com"]
+        );
+        assert_eq!(missing_host_entries("127.0.0.1 example.com.au", "example.com").len(), 2);
+    }
+
+    #[test]
+    fn unblocking_a_site_removes_only_that_site() {
+        let hosts = "127.0.0.1 example.com\r\n127.0.0.1 www.example.com\r\n127.0.0.1 example.com.au\r\n127.0.0.1 myexample.com";
+        assert_eq!(
+            remove_host_entries(hosts, "example.com").unwrap(),
+            "127.0.0.1 example.com.au\r\n127.0.0.1 myexample.com"
+        );
     }
 
     #[test]

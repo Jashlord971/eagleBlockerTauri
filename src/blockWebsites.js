@@ -292,46 +292,8 @@ function closeModal(modal){
     modal.style.display = 'none';
 }
 
-function isValidHostname(host) {
-    if (!host || typeof host !== 'string') return false;
-    if (host.length > 253) return false;
-    if (/[^\x20-\x7E]/.test(host)) return false;              
-    if (/[ \t\r\n]/.test(host)) return false;
-    if (host.endsWith('.')) host = host.slice(0, -1);
-    const ipLike = /^\d{1,3}(\.\d{1,3}){3}$/;
-    if (ipLike.test(host)) return false;
-    const label = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)$/i;
-    const parts = host.split('.');
-    if (parts.length < 2) return false;
-    return parts.every(p => label.test(p)) &&
-            (/^[a-z]{2,63}$/i.test(parts[parts.length - 1]) ||
-            /^xn--[a-z0-9-]{2,59}$/i.test(parts[parts.length - 1]));
-}
-
-function normalizeHost(input) {
-    let s = String(input || '').trim();
-    if (!s) return null;
-    if (/[\r\n]/.test(s)) return null;
-    if (!/^https?:\/\//i.test(s)) s = 'http://' + s;
-    try {
-        const url = new URL(s);
-        let h = url.hostname.toLowerCase();
-        h = h.replace(/^www\./, '');
-        if (!isValidHostname(h)) return null;
-        return h;
-    } catch {
-        return null;
-    }
-}
-
 async function addToBlockListsForWebsites(modal, domain) {
-    const host = normalizeHost(domain);
-    if (!host) {
-        alert("Please enter a valid website domain (e.g., example.com).");
-        return false;
-    }
-
-    return invoke('add_block_website', { site: host })
+    return invoke('add_block_website', { site: domain })
         .then(() => {
             if (modal) {
                 closeModal(modal);
@@ -341,7 +303,9 @@ async function addToBlockListsForWebsites(modal, domain) {
         })
         .catch((error) => {
             console.error(error);
-            alert("Unable to block the given website.");
+            alert(error === "invalid website"
+                ? "Please enter a valid website domain (e.g., example.com)."
+                : "Unable to block the given website.");
             return false;
         });
 }
