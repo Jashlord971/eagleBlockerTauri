@@ -995,7 +995,7 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
     let handle = std::thread::spawn(move || {
         println!("turn_on_settings_and_app_protection: protection thread started");
         let interval = Duration::from_secs(4);
-        let process_refresh_interval = Duration::from_secs(10);
+        let process_refresh_interval = Duration::from_secs(4);
         let title_refresh_interval = Duration::from_secs(20);
         let dns_pref_refresh_interval = Duration::from_secs(10);
         let sync_interval = Duration::from_secs(90);

@@ -32,7 +32,11 @@ function formatAppName(displayName, processName) {
         'chrome.exe': 'Google Chrome',
         'msedge.exe': 'Microsoft Edge',
         'firefox.exe': 'Firefox',
-        'opera.exe': 'Opera'
+        'opera.exe': 'Opera',
+        'opera_gx.exe': 'Opera GX',
+        'duckduckgo.exe': 'DuckDuckGo',
+        'iexplore.exe': 'Internet Explorer',
+        'ucbrowser.exe': 'UC Browser'
     };
     if (known[exe]) {
         return known[exe];
@@ -90,7 +94,7 @@ function setUpAppInfo(){
     }
     else if(code == "unsupported_browser"){
         paragraph.textContent =
-            "We detected an unsupported browser. Detected app: " + (friendlyAppName || exactProcessName) + ". Detected process: " + exactProcessName + ". " +
+            "We detected an unsupported browser: " + (friendlyAppName || exactProcessName) + ". " +
             "Please close this browser to allow this overlay to close automatically.";
     }
     else if(code === "browser-with-vpn"){
