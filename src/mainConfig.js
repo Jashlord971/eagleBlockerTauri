@@ -245,7 +245,22 @@ async function initializeSafeSearchProtection(){
     const isChecked = await getPreference(key) && isSafeSearchEnabled();
     safeSearchSwitch.checked = isChecked;
 
+    if(await getPreference('safeSearchUnlocked')){
+        const icon = document.getElementById('timer-' + key);
+        icon.textContent = '🔓';
+        icon.setAttribute('data-description', 'Unlocked. Tap the switch to turn safe search off.');
+        showElement(icon.id);
+    }
+
     safeSearchSwitch.addEventListener('change', async () => {
+        if(await getPreference('safeSearchUnlocked')){
+            safeSearchSwitch.checked = true;
+            invoke('turn_off_safe_search')
+                .then(() => window.location.reload())
+                .catch(error => console.log(error));
+            return;
+        }
+
         const isSafeSearchEnabledLocally = await isSafeSearchEnabled();
         const isSafeSearchEnabledValue = await getPreference(key) && isSafeSearchEnabledLocally;
         if(isSafeSearchEnabledValue){
