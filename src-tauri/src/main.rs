@@ -33,10 +33,6 @@ use std::hash::{Hash, Hasher};
 use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-#[cfg(windows)]
-use windows::Win32::System::SystemInformation::GetTickCount;
-#[cfg(windows)]
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
 #[cfg(windows)]
 use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
@@ -725,34 +721,6 @@ fn is_embedded_webview(process_name: &str) -> bool {
     p.contains("msedgewebview2") || p.contains("webview2") || p.contains("bravecrashhandler")
 }
 
-#[cfg(windows)]
-fn get_idle_millis() -> Result<u64, String> {
-    unsafe {
-        let mut lii = LASTINPUTINFO {
-            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
-            dwTime: 0,
-        };
-        if !GetLastInputInfo(&mut lii).as_bool() {
-            return Err("GetLastInputInfo failed".into());
-        }
-        let now = GetTickCount();
-        let idle_ms = now.wrapping_sub(lii.dwTime) as u64;
-        Ok(idle_ms)
-    }
-}
-
-fn is_pc_idle(threshold_ms: u64) -> Result<bool, String> {
-    #[cfg(windows)]
-    {
-        let idle = get_idle_millis()?;
-        return Ok(idle >= threshold_ms);
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(false)
-    }
-}
-
 fn flag_protected_apps(app_handle: tauri::AppHandle, running: HashSet<String>) -> Result<bool, String> {
     for (display, procs) in PROTECTED_SYSTEM_APPS.iter() {
         if procs.iter().any(|p| running.contains(*p)) {
@@ -990,12 +958,6 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
             if stop_flag.load(Ordering::SeqCst) {
                 println!("turn_on_settings_and_app_protection: stop flag received");
                 break;
-            }
-
-            if is_pc_idle(2 * 60 * 1000).unwrap_or(false) {
-                println!("turn_on_settings_and_app_protection: skipping checks because PC is idle");
-                std::thread::sleep(interval);
-                continue;
             }
 
             if last_sync.elapsed() >= sync_interval {
