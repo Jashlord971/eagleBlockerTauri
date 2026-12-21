@@ -399,6 +399,17 @@ pub fn action_for(exe: &Path, state: &Condition, roots: &[String]) -> Option<(St
     }
 }
 
+const SERVICE_SECURITY: &str =
+    "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;LCRPLORC;;;IU)";
+
+pub fn security_command() -> (String, Vec<String>) {
+    ("sc.exe".to_string(), vec!["sdset".to_string(), SERVICE_NAME.to_string(), SERVICE_SECURITY.to_string()])
+}
+
+pub fn start_command() -> (String, Vec<String>) {
+    ("sc.exe".to_string(), vec!["start".to_string(), SERVICE_NAME.to_string()])
+}
+
 const RESTART_ATTEMPTS: usize = 10;
 const RESTART_DELAY: Duration = Duration::from_secs(15);
 
@@ -438,6 +449,11 @@ pub fn install_service(exe: &Path) -> Result<(), String> {
         })
         .map_err(|e| format!("could not set the restart actions: {e}"))?;
     service.set_failure_actions_on_non_crash_failures(true).map_err(|e| format!("could not set failure handling: {e}"))?;
+    let (program, args) = security_command();
+    let output = Command::new(program).args(args).output().map_err(|e| format!("could not set who may start the service: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("could not set who may start the service: {}", String::from_utf8_lossy(&output.stdout)));
+    }
     service.start::<&str>(&[]).map_err(|e| format!("could not start the service: {e}"))
 }
 
@@ -777,6 +793,19 @@ mod tests {
         let nobody = FakeMachine::new(None, false);
         assert_eq!(relaunch_step(&nobody, exe, &mut None, now), None);
         assert!(nobody.launches.borrow().is_empty());
+    }
+
+    #[test]
+    fn normal_users_may_start_the_service_but_only_admins_may_change_or_delete_it() {
+        let (program, args) = security_command();
+        assert_eq!(program, "sc.exe");
+        assert_eq!(&args[..2], ["sdset", SERVICE_NAME]);
+        let sddl = &args[2];
+        assert!(sddl.contains("(A;;LCRPLORC;;;IU)"));
+        assert!(sddl.contains(";;;BA)"));
+        assert!(!sddl.contains("WD)"));
+        assert!(!sddl.contains(";;;AU)"));
+        assert_eq!(start_command(), ("sc.exe".to_string(), vec!["start".to_string(), SERVICE_NAME.to_string()]));
     }
 
     #[test]

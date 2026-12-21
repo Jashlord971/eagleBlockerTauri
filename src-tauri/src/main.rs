@@ -326,6 +326,31 @@ fn settings_for_damaged_file(path: &PathBuf) -> Map<String, Value> {
 
 static SERVICE_LOAD_FAILED: AtomicBool = AtomicBool::new(false);
 
+fn settings_while_service_is_down(path: &PathBuf, mut local: Map<String, Value>) -> Map<String, Value> {
+    if path.file_name().and_then(|n| n.to_str()) == Some("savedPreferences.json") {
+        local.insert("blockSettingsSwitch".to_string(), Value::Bool(true));
+        local.insert(WATCHDOG_KEY.to_string(), Value::Bool(true));
+        for key in ["enforceSafeSearch", "enableProtectiveDNS", DNS_LENIENT_REQUEST, "blockSettingsSwitch", WATCHDOG_KEY] {
+            if let Some(flag) = unlock_flag(key) {
+                local.insert(flag.to_string(), Value::Bool(false));
+            }
+        }
+    }
+    local
+}
+
+fn forget_service_state(store: &mut HashMap<PathBuf, Map<String, Value>>) {
+    store.retain(|path, _| !path.file_name().and_then(|n| n.to_str()).map(service::tracks).unwrap_or(false));
+}
+
+fn reload_from_service() {
+    let Ok(_guard) = FILE_IO_LOCK.lock() else { return };
+    if let Ok(mut store) = STORE.lock() {
+        forget_service_state(&mut store);
+    }
+    SERVICE_LOAD_FAILED.store(false, Ordering::SeqCst);
+}
+
 fn get_from_service_with_retries(name: &str) -> Result<Option<String>, service::ServiceError> {
     let mut attempt = 0;
     loop {
@@ -399,6 +424,13 @@ impl Machine for RealMachine {
     }
 }
 
+fn local_copy(machine: &dyn Machine, path: &PathBuf) -> Map<String, Value> {
+    machine
+        .read_backup(path)
+        .or_else(|| machine.read_file(path).ok().and_then(|content| serde_json::from_str(&content).ok()))
+        .unwrap_or_default()
+}
+
 fn load_from_disk(machine: &dyn Machine, path: &PathBuf) -> Result<Map<String, Value>, String> {
     if let Some(name) = machine.service_file(path) {
         match machine.service_get(name) {
@@ -413,7 +445,7 @@ fn load_from_disk(machine: &dyn Machine, path: &PathBuf) -> Result<Map<String, V
             Err(e) => {
                 eprintln!("load_from_disk: service did not give {}: {}", name, e);
                 SERVICE_LOAD_FAILED.store(true, Ordering::SeqCst);
-                return Ok(settings_for_damaged_file(path));
+                return Ok(settings_while_service_is_down(path, local_copy(machine, path)));
             }
         }
     }
@@ -3363,16 +3395,37 @@ fn program_files_roots() -> Vec<String> {
 
 fn ensure_service_running(app_handle: tauri::AppHandle) {
     thread::spawn(move || {
+        let Ok(exe) = env::current_exe() else { return };
+        if service::state() == service::Condition::Stopped {
+            if let Err(e) = bring_service_up(&exe) {
+                eprintln!("ensure_service_running: {}", e);
+            }
+            return;
+        }
         let prefs = get_preferences_path(&app_handle).and_then(|path| read_preferences_file(&path)).unwrap_or_default();
         if !watchdog_is_on(&prefs) {
             return;
         }
-        let Ok(exe) = env::current_exe() else { return };
-        let Some((file, argument)) = service::action_for(&exe, &service::state(), &program_files_roots()) else { return };
-        if let Err(e) = run_elevated_exe(&file, &argument) {
+        if let Err(e) = bring_service_up(&exe) {
             eprintln!("ensure_service_running: {}", e);
         }
     });
+}
+
+fn bring_service_up(exe: &Path) -> Result<(), String> {
+    let state = service::state();
+    let Some((file, argument)) = service::action_for(exe, &state, &program_files_roots()) else { return Ok(()) };
+    if state == service::Condition::Stopped {
+        let (program, args) = service::start_command();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        if run_hidden_output(&program, &args).map(|output| output.status.success()).unwrap_or(false) {
+            reload_from_service();
+            return Ok(());
+        }
+    }
+    run_elevated_exe(&file, &argument)?;
+    reload_from_service();
+    Ok(())
 }
 
 #[tauri::command]
@@ -3381,11 +3434,9 @@ async fn start_watchdog(app_handle: tauri::AppHandle) -> Result<bool, String> {
     if !service::protected_install_path(&exe) {
         return Err("the Service watchdog can only be turned on from an installed copy of the app".into());
     }
-    if let Some((file, argument)) = service::action_for(&exe, &service::state(), &program_files_roots()) {
-        tauri::async_runtime::spawn_blocking(move || run_elevated_exe(&file, &argument))
-            .await
-            .map_err(|e| e.to_string())??;
-    }
+    tauri::async_runtime::spawn_blocking(move || bring_service_up(&exe))
+        .await
+        .map_err(|e| e.to_string())??;
     store_preference(WATCHDOG_KEY.to_string(), Value::Bool(true), app_handle)?;
     Ok(true)
 }
@@ -3591,6 +3642,7 @@ mod tests {
     struct FakeMachine {
         files: Mutex<HashMap<PathBuf, String>>,
         backups: Mutex<HashMap<PathBuf, String>>,
+        service_down: bool,
     }
 
     impl FakeMachine {
@@ -3608,11 +3660,14 @@ mod tests {
     }
 
     impl Machine for FakeMachine {
-        fn service_file<'a>(&self, _path: &'a PathBuf) -> Option<&'a str> {
-            None
+        fn service_file<'a>(&self, path: &'a PathBuf) -> Option<&'a str> {
+            self.service_down.then(|| path.file_name().and_then(|n| n.to_str())).flatten()
         }
 
         fn service_get(&self, _name: &str) -> Result<Option<String>, service::ServiceError> {
+            if self.service_down {
+                return Err(service::ServiceError::Unreachable("the service is stopped".to_string()));
+            }
             Ok(None)
         }
 
@@ -3707,6 +3762,44 @@ mod tests {
         assert_eq!(read_json_map_on(&machine, &path).unwrap().get("blockSettingsSwitch"), Some(&json!(true)));
 
         forget(&path);
+    }
+
+    #[test]
+    fn a_stopped_service_keeps_the_local_settings_with_protection_on_and_unlocks_cleared() {
+        let machine = FakeMachine { service_down: true, ..FakeMachine::default() };
+        let path = test_file("service-down");
+        machine.put_file(
+            &path,
+            r#"{"blockSettingsSwitch":false,"settingsUnlocked":true,"watchdogService":false,"watchdogUnlocked":true,"enforceSafeSearch":true,"autoStart":false}"#,
+        );
+        let loaded = read_json_map_on(&machine, &path).unwrap();
+        assert_eq!(loaded.get("autoStart"), Some(&json!(false)));
+        assert_eq!(loaded.get("enforceSafeSearch"), Some(&json!(true)));
+        assert_eq!(loaded.get("blockSettingsSwitch"), Some(&json!(true)));
+        assert_eq!(loaded.get(WATCHDOG_KEY), Some(&json!(true)));
+        assert_eq!(loaded.get("settingsUnlocked"), Some(&json!(false)));
+        assert_eq!(loaded.get(WATCHDOG_UNLOCKED), Some(&json!(false)));
+
+        let other = test_file("service-down-blocks").with_file_name("blockData.json");
+        machine.put_file(&other, r#"{"blockedApps":["a.exe"]}"#);
+        assert_eq!(read_json_map_on(&machine, &other).unwrap().get("blockedApps"), Some(&json!(["a.exe"])));
+
+        forget(&path);
+        forget(&other);
+        SERVICE_LOAD_FAILED.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn reloading_from_the_service_forgets_only_the_files_the_service_holds() {
+        let mut store = HashMap::new();
+        let prefs = test_file("reload");
+        let tracked_other = prefs.with_file_name("blockData.json");
+        let untracked = prefs.with_file_name("other.json");
+        for path in [&prefs, &tracked_other, &untracked] {
+            store.insert(path.clone(), Map::new());
+        }
+        forget_service_state(&mut store);
+        assert_eq!(store.keys().collect::<Vec<_>>(), vec![&untracked]);
     }
 
     #[test]
