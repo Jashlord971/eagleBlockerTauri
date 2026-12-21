@@ -30,6 +30,7 @@ Resolver code: `src-tauri/src/dns_sinkhole.rs`.
 | # | Check | How | Expect |
 |---|---|---|---|
 | 1 | Re-run the live check after the rebase onto main | `cargo test live_check -- --ignored --nocapture` with `EAGLE_DNS_LIVE_BIND=127.0.0.1:53` | Passes |
+| 2a | Resolver follows the block list file (done on its own: live edits, broken file keeps blocks) | Re-check once wired in |
 | 2 | Heavy load | Script sends a few thousand lookups, blocked and normal mixed | Every blocked name answers the sinkhole address, normal names resolve, no crash, sensible speed |
 
 ### Medium (changes the Windows DNS setting; use the safety steps above)

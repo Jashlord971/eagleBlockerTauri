@@ -4,6 +4,8 @@
 #[allow(dead_code)]
 mod block_page;
 #[allow(dead_code)]
+mod dns_rules;
+#[allow(dead_code)]
 mod dns_sinkhole;
 mod service;
 
