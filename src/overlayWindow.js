@@ -109,6 +109,13 @@ function setUpAppInfo(){
         const proxyButton = document.getElementById('closeBtn');
         if(proxyButton) proxyButton.textContent = "Remove Proxy and Close Overlay";
     }
+    else if(code === "vpn-adapter"){
+        paragraph.textContent =
+                "We detected an active VPN connection: " + (friendlyAppName || exactDisplayName) + ". " +
+                "Press the button to disconnect it and allow this overlay to close automatically.";
+        const vpnButton = document.getElementById('closeBtn');
+        if(vpnButton) vpnButton.textContent = "Disconnect VPN and Close Overlay";
+    }
     else if(code === "browser-with-vpn"){
         paragraph.textContent =
                 "We noticed a supported browser with a vpn extension running. " +
@@ -140,9 +147,11 @@ function initializeCloseButton(){
     }
 
     closeButton.addEventListener('click', () => {
-        const removingProxy = appInfo.code === 'system-proxy';
-        if(removingProxy){
-            invoke('remove_system_proxy');
+        const commandByCode = { 'system-proxy': 'remove_system_proxy', 'vpn-adapter': 'disconnect_vpn' };
+        const waitingByCode = { 'system-proxy': 'Removing...', 'vpn-adapter': 'Disconnecting...' };
+        const command = commandByCode[appInfo.code];
+        if(command){
+            invoke(command);
         }
         else{
             invoke('close_app', { processName: appInfo.processName });
@@ -154,7 +163,7 @@ function initializeCloseButton(){
         }
 
         closeButton.disabled = true;
-        closeButton.textContent = removingProxy ? "Removing..." : "Closing...";
+        closeButton.textContent = waitingByCode[appInfo.code] || "Closing...";
 
         setTimeout(() => {
             showElement('hidden');

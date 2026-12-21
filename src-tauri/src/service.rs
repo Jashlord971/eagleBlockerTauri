@@ -10,6 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
+use crate::vpn_adapters::{self, Adapter};
 use windows::core::{HSTRING, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE};
 use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
@@ -147,11 +148,54 @@ impl TrustedStore for DiskStore {
     }
 }
 
+const ADAPTER_VARIABLE: &str = "EAGLE_ADAPTER";
+const NO_WINDOW: u32 = 0x0800_0000;
+
+pub trait AdapterControl: Send + Sync {
+    fn active(&self) -> Vec<Adapter>;
+    fn disable(&self, name: &str) -> Result<(), String>;
+}
+
+struct RealAdapterControl;
+
+impl AdapterControl for RealAdapterControl {
+    fn active(&self) -> Vec<Adapter> {
+        vpn_adapters::active_vpn_adapters(&vpn_adapters::RealAdapterSource)
+    }
+
+    fn disable(&self, name: &str) -> Result<(), String> {
+        use std::os::windows::process::CommandExt;
+        let (program, args) = disable_adapter_command();
+        let status = Command::new(program)
+            .args(args)
+            .env(ADAPTER_VARIABLE, name)
+            .creation_flags(NO_WINDOW)
+            .status()
+            .map_err(|e| format!("could not run the adapter command: {e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("the adapter could not be turned off (exit code {:?})", status.code()))
+        }
+    }
+}
+
+pub fn disable_adapter_command() -> (String, Vec<String>) {
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; $found = Get-NetAdapter -IncludeHidden | Where-Object {{ $_.Name -ceq $env:{ADAPTER_VARIABLE} }}; if (-not $found) {{ exit 2 }}; $found | Disable-NetAdapter -Confirm:$false"
+    );
+    (
+        "powershell".to_string(),
+        vec!["-NoProfile".to_string(), "-NonInteractive".to_string(), "-Command".to_string(), script],
+    )
+}
+
 pub struct Server {
     pipe: String,
     store: Box<dyn TrustedStore>,
     allowed_dir: Option<PathBuf>,
     write_lock: Mutex<()>,
+    adapters: Box<dyn AdapterControl>,
 }
 
 impl Server {
@@ -160,7 +204,29 @@ impl Server {
     }
 
     pub fn with_store(pipe: &str, store: Box<dyn TrustedStore>, allowed_dir: Option<PathBuf>) -> Server {
-        Server { pipe: pipe.to_string(), store, allowed_dir, write_lock: Mutex::new(()) }
+        Server { pipe: pipe.to_string(), store, allowed_dir, write_lock: Mutex::new(()), adapters: Box::new(RealAdapterControl) }
+    }
+
+    #[cfg(test)]
+    pub fn with_adapter_control(mut self, adapters: Box<dyn AdapterControl>) -> Server {
+        self.adapters = adapters;
+        self
+    }
+
+    fn disable_vpn_adapters(&self) -> Value {
+        let mut disabled = 0usize;
+        let mut failures = Vec::new();
+        for adapter in self.adapters.active() {
+            match self.adapters.disable(&adapter.name) {
+                Ok(()) => disabled += 1,
+                Err(reason) => failures.push(reason),
+            }
+        }
+        if failures.is_empty() {
+            json!({ "ok": true, "disabled": disabled })
+        } else {
+            json!({ "ok": false, "disabled": disabled, "error": failures.join("; ") })
+        }
     }
 
     fn read_trusted(&self, name: &str) -> Option<String> {
@@ -176,6 +242,9 @@ impl Server {
             if !permitted {
                 return json!({ "ok": false, "error": "caller is not the Eagle Blocker app" });
             }
+        }
+        if request.get("op").and_then(Value::as_str) == Some("disable_vpn_adapters") {
+            return self.disable_vpn_adapters();
         }
         let file = request.get("file").and_then(Value::as_str).unwrap_or("");
         if !tracks(file) {
@@ -391,6 +460,18 @@ fn put_via(send: &dyn Fn(&Value) -> Result<Value, ServiceError>, file: &str, con
         return Ok(());
     }
     Err(ServiceError::Rejected(reply.get("error").and_then(Value::as_str).unwrap_or("refused").to_string()))
+}
+
+fn disable_via(send: &dyn Fn(&Value) -> Result<Value, ServiceError>) -> Result<usize, ServiceError> {
+    let reply = send(&json!({ "op": "disable_vpn_adapters" }))?;
+    if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+        return Ok(reply.get("disabled").and_then(Value::as_u64).unwrap_or(0) as usize);
+    }
+    Err(ServiceError::Rejected(reply.get("error").and_then(Value::as_str).unwrap_or("refused").to_string()))
+}
+
+pub fn disable_vpn_adapters() -> Result<usize, ServiceError> {
+    disable_via(&|request| request_at(PIPE_NAME, request))
 }
 
 pub fn tracks(file: &str) -> bool {
@@ -935,6 +1016,99 @@ mod tests {
     fn memory_server(allowed_dir: Option<PathBuf>) -> (Server, MemoryStore) {
         let store = MemoryStore::default();
         (Server::with_store(r"\\.\pipe\unused", Box::new(store.clone()), allowed_dir), store)
+    }
+
+    struct FakeAdapters {
+        active: Vec<Adapter>,
+        failing: Vec<String>,
+        disabled: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl AdapterControl for FakeAdapters {
+        fn active(&self) -> Vec<Adapter> {
+            self.active.clone()
+        }
+
+        fn disable(&self, name: &str) -> Result<(), String> {
+            if self.failing.iter().any(|failing| failing == name) {
+                return Err("no".to_string());
+            }
+            self.disabled.lock().unwrap().push(name.to_string());
+            Ok(())
+        }
+    }
+
+    fn adapter_server(names: &[&str], failing: &[&str], allowed_dir: Option<PathBuf>) -> (Server, Arc<Mutex<Vec<String>>>) {
+        let disabled = Arc::new(Mutex::new(Vec::new()));
+        let control = FakeAdapters {
+            active: names.iter().map(|name| Adapter { name: name.to_string(), description: "VPN".to_string(), up: true }).collect(),
+            failing: failing.iter().map(|name| name.to_string()).collect(),
+            disabled: disabled.clone(),
+        };
+        let (server, _) = memory_server(allowed_dir);
+        (server.with_adapter_control(Box::new(control)), disabled)
+    }
+
+    #[test]
+    fn the_service_turns_off_the_active_vpn_adapters_it_found_itself() {
+        let (server, disabled) = adapter_server(&["NordLynx", "Work VPN"], &[], None);
+        let reply = server.handle(&json!({ "op": "disable_vpn_adapters" }), None);
+        assert_eq!(reply, json!({ "ok": true, "disabled": 2 }));
+        assert_eq!(*disabled.lock().unwrap(), vec!["NordLynx".to_string(), "Work VPN".to_string()]);
+    }
+
+    #[test]
+    fn names_in_the_request_are_ignored() {
+        let (server, disabled) = adapter_server(&["NordLynx"], &[], None);
+        let reply = server.handle(&json!({ "op": "disable_vpn_adapters", "name": "Wi-Fi", "file": "x" }), None);
+        assert_eq!(reply, json!({ "ok": true, "disabled": 1 }));
+        assert_eq!(*disabled.lock().unwrap(), vec!["NordLynx".to_string()]);
+    }
+
+    #[test]
+    fn with_no_active_vpn_adapter_nothing_is_turned_off() {
+        let (server, disabled) = adapter_server(&[], &[], None);
+        assert_eq!(server.handle(&json!({ "op": "disable_vpn_adapters" }), None), json!({ "ok": true, "disabled": 0 }));
+        assert!(disabled.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failure_is_reported_and_the_others_are_still_turned_off() {
+        let (server, disabled) = adapter_server(&["One", "Two"], &["One"], None);
+        let reply = server.handle(&json!({ "op": "disable_vpn_adapters" }), None);
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["disabled"], 1);
+        assert_eq!(*disabled.lock().unwrap(), vec!["Two".to_string()]);
+    }
+
+    #[test]
+    fn only_the_app_may_ask_for_adapters_to_be_turned_off() {
+        let allowed = PathBuf::from(r"C:\Program Files\EagleBlocker");
+        let (server, disabled) = adapter_server(&["NordLynx"], &[], Some(allowed));
+        let stranger = server.handle(&json!({ "op": "disable_vpn_adapters" }), Some(Path::new(r"C:\Temp\x.exe")));
+        assert_eq!(stranger["ok"], false);
+        let unknown = server.handle(&json!({ "op": "disable_vpn_adapters" }), None);
+        assert_eq!(unknown["ok"], false);
+        assert!(disabled.lock().unwrap().is_empty());
+        let app = server.handle(&json!({ "op": "disable_vpn_adapters" }), Some(Path::new(r"C:\Program Files\EagleBlocker\eagleblocker.exe")));
+        assert_eq!(app["ok"], true);
+    }
+
+    #[test]
+    fn the_adapter_name_travels_in_the_environment_and_never_in_the_command() {
+        let (program, args) = disable_adapter_command();
+        assert_eq!(program, "powershell");
+        let script = args.join(" ");
+        assert!(script.contains(&format!("$env:{ADAPTER_VARIABLE}")));
+        assert!(script.contains("-ceq"));
+        assert!(!script.contains("*"));
+    }
+
+    #[test]
+    fn the_app_reads_the_count_from_the_reply() {
+        assert_eq!(disable_via(&|_| Ok(json!({ "ok": true, "disabled": 3 }))).unwrap(), 3);
+        assert!(matches!(disable_via(&|_| Ok(json!({ "ok": false, "error": "refused" }))), Err(ServiceError::Rejected(_))));
+        assert!(matches!(disable_via(&|_| Err(ServiceError::Unreachable("down".to_string()))), Err(ServiceError::Unreachable(_))));
     }
 
     fn switches(pairs: &[(&str, bool)]) -> Map<String, Value> {

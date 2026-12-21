@@ -5,7 +5,6 @@
 mod block_page;
 mod bypass_tools;
 mod system_proxy;
-#[allow(dead_code)]
 mod vpn_adapters;
 #[allow(dead_code)]
 mod dns_rules;
@@ -1430,13 +1429,39 @@ fn flag_system_proxy(app_clone: tauri::AppHandle) -> Result<bool, String> {
     Ok(false)
 }
 
-fn proxy_removal_allowed(window_label: &str) -> bool {
+fn flag_vpn_adapters(app_clone: tauri::AppHandle) -> Result<bool, String> {
+    let active = vpn_adapters::active_vpn_adapters(&vpn_adapters::RealAdapterSource);
+    let Some(adapter) = active.first() else {
+        return Ok(false);
+    };
+    if !service::installed() {
+        return Ok(false);
+    }
+    println!("flag path: vpn-adapter (name='{}', description='{}')", adapter.name, adapter.description);
+    let arguments = serde_json::json!({
+        "displayName": adapter.name,
+        "processName": "",
+        "code" : "vpn-adapter"
+    });
+    let _ = show_overlay(&app_clone, arguments);
+    Ok(true)
+}
+
+#[tauri::command]
+fn disconnect_vpn(window: tauri::Window) -> Result<usize, String> {
+    if !is_overlay_label(window.label()) {
+        return Err("only the overlay can disconnect a VPN".to_string());
+    }
+    service::disable_vpn_adapters().map_err(|e| e.to_string())
+}
+
+fn is_overlay_label(window_label: &str) -> bool {
     window_label.starts_with(OVERLAY_LABEL)
 }
 
 #[tauri::command]
 fn remove_system_proxy(window: tauri::Window) -> Result<bool, String> {
-    if !proxy_removal_allowed(window.label()) {
+    if !is_overlay_label(window.label()) {
         return Err("only the overlay can remove the proxy".to_string());
     }
     system_proxy::remove_proxy(&system_proxy::RealProxyRegistry)
@@ -1765,6 +1790,10 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
 
                 if !has_flagged && protection_on {
                     has_flagged = flag_system_proxy(app_clone.clone()).unwrap_or(false);
+                }
+
+                if !has_flagged && protection_on {
+                    has_flagged = flag_vpn_adapters(app_clone.clone()).unwrap_or(false);
                 }
 
                 if !has_flagged && block_unsupported_browsers {
@@ -3630,6 +3659,7 @@ fn main() {
             turn_on_settings_and_app_protection,
             close_app,
             remove_system_proxy,
+            disconnect_vpn,
             get_block_data,
             add_blocked_apps,
             remove_blocked_app,
@@ -4153,12 +4183,12 @@ mod tests {
     }
 
     #[test]
-    fn only_the_overlay_may_remove_the_proxy() {
-        assert!(proxy_removal_allowed(&overlay_label(0)));
-        assert!(proxy_removal_allowed(&overlay_label(2)));
-        assert!(!proxy_removal_allowed("main"));
-        assert!(!proxy_removal_allowed(&format!("{CONFIRM_DIALOG_LABEL}-1")));
-        assert!(!proxy_removal_allowed(&format!("{DNS_DIALOG_LABEL}-1")));
+    fn only_overlay_windows_have_an_overlay_label() {
+        assert!(is_overlay_label(&overlay_label(0)));
+        assert!(is_overlay_label(&overlay_label(2)));
+        assert!(!is_overlay_label("main"));
+        assert!(!is_overlay_label(&format!("{CONFIRM_DIALOG_LABEL}-1")));
+        assert!(!is_overlay_label(&format!("{DNS_DIALOG_LABEL}-1")));
     }
 
     #[test]
