@@ -15,7 +15,8 @@ Resolver code: `src-tauri/src/dns_sinkhole.rs`.
 
 | Check | Result |
 |---|---|
-| Unit tests (12 for the resolver; 59 in the whole suite after the rebase) | Pass |
+| Unit tests (all in memory, with a fake upstream and a fake TCP stream; 65 in the whole suite) | Pass |
+| The four ignored live checks (real loopback sockets, real family filter) run by hand | Pass |
 | `wikipedia.org` through `127.0.0.1:53` | Resolved normally |
 | `deep.sub.example.com` (A) | `127.0.0.1` |
 | `x.example.com` (AAAA) | `::1` |

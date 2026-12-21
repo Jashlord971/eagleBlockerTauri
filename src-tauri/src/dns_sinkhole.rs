@@ -260,9 +260,26 @@ fn forward_tcp(upstream: &SocketAddr, packet: &[u8], timeout: Duration) -> Optio
     Some(body)
 }
 
+pub trait Upstream: Send + Sync {
+    fn exchange(&self, server: &SocketAddr, packet: &[u8], over_tcp: bool, timeout: Duration) -> Option<Vec<u8>>;
+}
+
+pub struct NetUpstream;
+
+impl Upstream for NetUpstream {
+    fn exchange(&self, server: &SocketAddr, packet: &[u8], over_tcp: bool, timeout: Duration) -> Option<Vec<u8>> {
+        if over_tcp {
+            forward_tcp(server, packet, timeout)
+        } else {
+            forward_udp(server, packet, timeout)
+        }
+    }
+}
+
 pub struct Resolver {
     rules: RwLock<Rules>,
     upstream: Vec<SocketAddr>,
+    transport: Box<dyn Upstream>,
     sinkhole_v4: Ipv4Addr,
     sinkhole_v6: Ipv6Addr,
     timeout: Duration,
@@ -270,7 +287,17 @@ pub struct Resolver {
 
 impl Resolver {
     pub fn new(upstream: Vec<SocketAddr>, sinkhole_v4: Ipv4Addr, sinkhole_v6: Ipv6Addr, timeout: Duration) -> Resolver {
-        Resolver { rules: RwLock::new(Rules::default()), upstream, sinkhole_v4, sinkhole_v6, timeout }
+        Resolver::with_transport(upstream, Box::new(NetUpstream), sinkhole_v4, sinkhole_v6, timeout)
+    }
+
+    pub fn with_transport(
+        upstream: Vec<SocketAddr>,
+        transport: Box<dyn Upstream>,
+        sinkhole_v4: Ipv4Addr,
+        sinkhole_v6: Ipv6Addr,
+        timeout: Duration,
+    ) -> Resolver {
+        Resolver { rules: RwLock::new(Rules::default()), upstream, transport, sinkhole_v4, sinkhole_v6, timeout }
     }
 
     pub fn set_rules(&self, rules: Rules) {
@@ -299,13 +326,9 @@ impl Resolver {
     }
 
     fn forward(&self, packet: &[u8], over_tcp: bool) -> Option<Vec<u8>> {
-        self.upstream.iter().find_map(|upstream| {
-            if over_tcp {
-                forward_tcp(upstream, packet, self.timeout)
-            } else {
-                forward_udp(upstream, packet, self.timeout)
-            }
-        })
+        self.upstream
+            .iter()
+            .find_map(|upstream| self.transport.exchange(upstream, packet, over_tcp, self.timeout))
     }
 
     fn safe_search_answer(&self, packet: &[u8], question: &Question, target: &str) -> Vec<u8> {
@@ -397,6 +420,9 @@ fn serve_tcp(listener: TcpListener, resolver: Arc<Resolver>, stop: Arc<AtomicBoo
         match listener.accept() {
             Ok((stream, _)) => {
                 let Some(slot) = InFlight::enter(&in_flight) else { continue };
+                if stream.set_nonblocking(false).is_err() || stream.set_read_timeout(Some(Duration::from_secs(5))).is_err() {
+                    continue;
+                }
                 let resolver = Arc::clone(&resolver);
                 thread::spawn(move || {
                     let _slot = slot;
@@ -408,11 +434,7 @@ fn serve_tcp(listener: TcpListener, resolver: Arc<Resolver>, stop: Arc<AtomicBoo
     }
 }
 
-fn serve_tcp_connection(mut stream: TcpStream, resolver: &Resolver) {
-    if stream.set_nonblocking(false).is_err() {
-        return;
-    }
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+fn serve_tcp_connection<S: Read + Write>(mut stream: S, resolver: &Resolver) {
     loop {
         let mut length = [0u8; 2];
         if stream.read_exact(&mut length).is_err() {
@@ -626,7 +648,8 @@ mod tests {
     }
 
     #[test]
-    fn the_udp_server_blocks_forwards_and_rewrites() {
+    #[ignore]
+    fn live_loopback_udp_server_blocks_forwards_and_rewrites() {
         let (upstream, stop_upstream) = fake_upstream(known());
         let server = running(upstream);
 
@@ -650,7 +673,8 @@ mod tests {
     }
 
     #[test]
-    fn the_tcp_server_blocks_and_forwards() {
+    #[ignore]
+    fn live_loopback_tcp_server_blocks_and_forwards() {
         let (upstream, stop_upstream) = fake_upstream(known());
         let server = running(upstream);
         assert_eq!(parse_answers(&tcp_ask(server.tcp_addr, "x.example.com", TYPE_A)), vec![IpAddr::V4(LOOPBACK)]);
@@ -659,15 +683,184 @@ mod tests {
         stop_upstream.store(true, Ordering::SeqCst);
     }
 
-    #[test]
-    fn an_unreachable_upstream_gives_no_answer_and_safe_search_fails_closed() {
-        let dead = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-        let resolver = Resolver::new(vec![dead], LOOPBACK, Ipv6Addr::LOCALHOST, Duration::from_millis(200));
+    struct FakeUpstream {
+        known: HashMap<String, IpAddr>,
+        down: HashSet<SocketAddr>,
+        calls: std::sync::Mutex<Vec<(SocketAddr, bool)>>,
+    }
+
+    impl FakeUpstream {
+        fn new(known: HashMap<String, IpAddr>, down: &[SocketAddr]) -> Arc<FakeUpstream> {
+            Arc::new(FakeUpstream { known, down: down.iter().copied().collect(), calls: Default::default() })
+        }
+
+        fn calls(&self) -> Vec<(SocketAddr, bool)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl Upstream for Arc<FakeUpstream> {
+        fn exchange(&self, server: &SocketAddr, packet: &[u8], over_tcp: bool, _timeout: Duration) -> Option<Vec<u8>> {
+            self.calls.lock().unwrap().push((*server, over_tcp));
+            if self.down.contains(server) {
+                return None;
+            }
+            let question = parse_question(packet)?;
+            let found: Vec<IpAddr> = self.known.get(&question.name).copied().into_iter().collect();
+            Some(address_response(packet, &question, &found))
+        }
+    }
+
+    struct MemoryStream {
+        input: std::io::Cursor<Vec<u8>>,
+        output: Vec<u8>,
+    }
+
+    impl Read for MemoryStream {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(buffer)
+        }
+    }
+
+    impl Write for MemoryStream {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.output.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn addr(text: &str) -> SocketAddr {
+        text.parse().unwrap()
+    }
+
+    fn fake_resolver(servers: &[&str], down: &[&str]) -> (Resolver, Arc<FakeUpstream>) {
+        let down: Vec<SocketAddr> = down.iter().map(|text| addr(text)).collect();
+        let fake = FakeUpstream::new(known(), &down);
+        let resolver = Resolver::with_transport(
+            servers.iter().map(|text| addr(text)).collect(),
+            Box::new(Arc::clone(&fake)),
+            LOOPBACK,
+            Ipv6Addr::LOCALHOST,
+            SHORT,
+        );
         resolver.set_rules(rules());
+        (resolver, fake)
+    }
+
+    fn frame(packet: &[u8]) -> Vec<u8> {
+        let mut out = (packet.len() as u16).to_be_bytes().to_vec();
+        out.extend_from_slice(packet);
+        out
+    }
+
+    fn unframe(mut bytes: &[u8]) -> Vec<Vec<u8>> {
+        let mut packets = Vec::new();
+        while bytes.len() >= 2 {
+            let length = u16::from_be_bytes([bytes[0], bytes[1]]) as usize;
+            packets.push(bytes[2..2 + length].to_vec());
+            bytes = &bytes[2 + length..];
+        }
+        packets
+    }
+
+    #[test]
+    fn the_resolver_blocks_forwards_and_rewrites_without_any_sockets() {
+        let (resolver, fake) = fake_resolver(&["192.0.2.1:53"], &[]);
+        let ask = |name: &str, qtype: u16| parse_answers(&resolver.handle(&build_query(0x4242, name, qtype), false).unwrap());
+
+        assert_eq!(ask("deep.sub.example.com", TYPE_A), vec![IpAddr::V4(LOOPBACK)]);
+        assert_eq!(ask("deep.sub.example.com", TYPE_AAAA), vec![IpAddr::V6(Ipv6Addr::LOCALHOST)]);
+        assert!(fake.calls().is_empty());
+
+        assert_eq!(ask("allowed.org", TYPE_A), vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))]);
+        assert_eq!(ask("docs.example.com", TYPE_A), vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 8))]);
+        assert_eq!(fake.calls().len(), 2);
+
+        let safe = resolver.handle(&build_query(0x4242, "www.google.com", TYPE_A), false).unwrap();
+        assert_eq!(parse_answers(&safe), vec![IpAddr::V4(Ipv4Addr::new(216, 239, 38, 120))]);
+        assert_eq!(read_name(&safe, HEADER_LEN).unwrap().0, "www.google.com");
+        assert_eq!(read_u16(&safe, 0), Some(0x4242));
+
+        assert!(resolver.handle(&[1, 2, 3], false).is_none());
+        assert_eq!(ask("allowed.org", TYPE_A).len(), 1);
+    }
+
+    #[test]
+    fn the_transport_used_follows_how_the_question_arrived() {
+        let (resolver, fake) = fake_resolver(&["192.0.2.1:53"], &[]);
+        resolver.handle(&build_query(1, "allowed.org", TYPE_A), false).unwrap();
+        resolver.handle(&build_query(2, "allowed.org", TYPE_A), true).unwrap();
+        assert_eq!(fake.calls(), vec![(addr("192.0.2.1:53"), false), (addr("192.0.2.1:53"), true)]);
+    }
+
+    #[test]
+    fn the_second_upstream_answers_when_the_first_is_down() {
+        let (resolver, fake) = fake_resolver(&["192.0.2.1:53", "192.0.2.2:53"], &["192.0.2.1:53"]);
+        let reply = resolver.handle(&build_query(3, "allowed.org", TYPE_A), false).unwrap();
+        assert_eq!(parse_answers(&reply), vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))]);
+        assert_eq!(fake.calls(), vec![(addr("192.0.2.1:53"), false), (addr("192.0.2.2:53"), false)]);
+    }
+
+    #[test]
+    fn with_every_upstream_down_lookups_get_no_answer_and_safe_search_fails_closed() {
+        let (resolver, _) = fake_resolver(&["192.0.2.1:53", "192.0.2.2:53"], &["192.0.2.1:53", "192.0.2.2:53"]);
         assert!(resolver.handle(&build_query(5, "allowed.org", TYPE_A), false).is_none());
         let reply = resolver.handle(&build_query(5, "www.google.com", TYPE_A), false).unwrap();
         assert_eq!(reply[3] & 0x0F, RCODE_SERVER_FAILURE);
-        assert!(parse_answers(&resolver.handle(&build_query(5, "x.example.com", TYPE_A), false).unwrap()).contains(&IpAddr::V4(LOOPBACK)));
+        let blocked = resolver.handle(&build_query(5, "x.example.com", TYPE_A), false).unwrap();
+        assert!(parse_answers(&blocked).contains(&IpAddr::V4(LOOPBACK)));
+    }
+
+    #[test]
+    fn new_rules_apply_to_the_next_lookup() {
+        let (resolver, _) = fake_resolver(&["192.0.2.1:53"], &[]);
+        let before = resolver.handle(&build_query(6, "allowed.org", TYPE_A), false).unwrap();
+        assert_eq!(parse_answers(&before), vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))]);
+        let mut updated = Rules::default();
+        updated.block("allowed.org");
+        resolver.set_rules(updated);
+        let after = resolver.handle(&build_query(6, "www.allowed.org", TYPE_A), false).unwrap();
+        assert_eq!(parse_answers(&after), vec![IpAddr::V4(LOOPBACK)]);
+    }
+
+    #[test]
+    fn a_tcp_connection_serves_several_framed_questions_in_order_from_memory() {
+        let (resolver, fake) = fake_resolver(&["192.0.2.1:53"], &[]);
+        let mut input = frame(&build_query(10, "x.example.com", TYPE_A));
+        input.extend(frame(&build_query(11, "allowed.org", TYPE_A)));
+        let mut stream = MemoryStream { input: std::io::Cursor::new(input), output: Vec::new() };
+        serve_tcp_connection(&mut stream, &resolver);
+
+        let replies = unframe(&stream.output);
+        assert_eq!(replies.len(), 2);
+        assert_eq!((read_u16(&replies[0], 0), parse_answers(&replies[0])), (Some(10), vec![IpAddr::V4(LOOPBACK)]));
+        assert_eq!(
+            (read_u16(&replies[1], 0), parse_answers(&replies[1])),
+            (Some(11), vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))])
+        );
+        assert_eq!(fake.calls(), vec![(addr("192.0.2.1:53"), true)]);
+    }
+
+    #[test]
+    fn a_tcp_connection_ends_quietly_on_a_cut_off_question() {
+        let (resolver, _) = fake_resolver(&["192.0.2.1:53"], &[]);
+        let mut input = frame(&build_query(10, "x.example.com", TYPE_A));
+        input.extend_from_slice(&[0, 40, 1, 2, 3]);
+        let mut stream = MemoryStream { input: std::io::Cursor::new(input), output: Vec::new() };
+        serve_tcp_connection(&mut stream, &resolver);
+        assert_eq!(unframe(&stream.output).len(), 1);
+    }
+
+    #[test]
+    fn a_tcp_connection_closes_when_no_upstream_answers() {
+        let (resolver, _) = fake_resolver(&["192.0.2.1:53"], &["192.0.2.1:53"]);
+        let mut stream = MemoryStream { input: std::io::Cursor::new(frame(&build_query(12, "allowed.org", TYPE_A))), output: Vec::new() };
+        serve_tcp_connection(&mut stream, &resolver);
+        assert!(stream.output.is_empty());
     }
 
     #[test]
@@ -696,7 +889,8 @@ mod tests {
     }
 
     #[test]
-    fn a_server_can_be_stopped_and_the_port_reused() {
+    #[ignore]
+    fn live_a_server_can_be_stopped_and_the_port_reused() {
         let (upstream, stop_upstream) = fake_upstream(known());
         let first = running(upstream);
         let (udp, tcp) = (first.udp_addr, first.tcp_addr);
