@@ -3567,6 +3567,7 @@ fn run_service_command(argument: &str) -> Option<i32> {
     let outcome = match argument {
         "--service" => service::run_as_service(),
         "--install-service" => env::current_exe().map_err(|e| e.to_string()).and_then(|exe| service::install_service(&exe)),
+        "--update-service" => env::current_exe().map_err(|e| e.to_string()).and_then(|exe| service::update_service(&exe)),
         "--remove-service" => service::remove_service().map(|_| service::remove_trusted_data()),
         _ => return None,
     };

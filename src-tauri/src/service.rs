@@ -581,9 +581,15 @@ pub fn install_service(exe: &Path) -> Result<(), String> {
         account_name: None,
         account_password: None,
     };
-    let service = manager
-        .create_service(&info, ServiceAccess::START | ServiceAccess::CHANGE_CONFIG)
-        .map_err(|e| format!("could not create the service: {e}"))?;
+    let service = match manager.open_service(SERVICE_NAME, ServiceAccess::START | ServiceAccess::CHANGE_CONFIG) {
+        Ok(existing) => {
+            existing.change_config(&info).map_err(|e| format!("could not update the service: {e}"))?;
+            existing
+        }
+        Err(_) => manager
+            .create_service(&info, ServiceAccess::START | ServiceAccess::CHANGE_CONFIG)
+            .map_err(|e| format!("could not create the service: {e}"))?,
+    };
     service
         .update_failure_actions(ServiceFailureActions {
             reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(86400)),
@@ -598,7 +604,22 @@ pub fn install_service(exe: &Path) -> Result<(), String> {
     if !output.status.success() {
         return Err(format!("could not set who may start the service: {}", String::from_utf8_lossy(&output.stdout)));
     }
-    service.start::<&str>(&[]).map_err(|e| format!("could not start the service: {e}"))
+    match service.start::<&str>(&[]) {
+        Ok(()) => Ok(()),
+        Err(windows_service::Error::Winapi(e)) if already_running(e.raw_os_error()) => Ok(()),
+        Err(e) => Err(format!("could not start the service: {e}")),
+    }
+}
+
+pub fn update_service(exe: &Path) -> Result<(), String> {
+    if !installed() {
+        return Ok(());
+    }
+    install_service(exe)
+}
+
+fn already_running(code: Option<i32>) -> bool {
+    code == Some(1056)
 }
 
 pub fn remove_service() -> Result<(), String> {
@@ -1141,6 +1162,13 @@ mod tests {
         assert_eq!(delay_of(Some(&prefs)), 5000);
         prefs.insert(DELAY_KEY.to_string(), json!("soon"));
         assert_eq!(delay_of(Some(&prefs)), 180_000);
+    }
+
+    #[test]
+    fn starting_a_service_that_is_already_running_is_not_an_error() {
+        assert!(already_running(Some(1056)));
+        assert!(!already_running(Some(1060)));
+        assert!(!already_running(None));
     }
 
     #[test]
