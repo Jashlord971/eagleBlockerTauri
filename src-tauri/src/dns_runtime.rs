@@ -1,6 +1,6 @@
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -109,17 +109,26 @@ pub fn refresh(resolver: &Resolver, source: &dyn Source, last: &mut Option<Snaps
 
 pub trait Stop: Send {
     fn stop(self: Box<Self>);
+    fn alive(&self) -> bool;
 }
 
 impl Stop for Server {
     fn stop(self: Box<Self>) {
         Server::stop(*self);
     }
+
+    fn alive(&self) -> bool {
+        Server::alive(self)
+    }
 }
 
 impl Stop for BlockPageServer {
     fn stop(self: Box<Self>) {
         BlockPageServer::stop(*self);
+    }
+
+    fn alive(&self) -> bool {
+        BlockPageServer::alive(self)
     }
 }
 
@@ -151,19 +160,40 @@ pub struct Runtime {
     listeners: Box<dyn Listeners>,
     running: Option<Running>,
     interval: Duration,
+    wanted: Option<(bool, Arc<dyn Source>)>,
+    off: bool,
 }
 
 impl Runtime {
     pub fn new(listeners: Box<dyn Listeners>, interval: Duration) -> Runtime {
-        Runtime { listeners, running: None, interval }
+        Runtime { listeners, running: None, interval, wanted: None, off: false }
     }
 
     pub fn local(&self) -> Option<Local> {
         self.running.as_ref().map(|running| running.local)
     }
 
+    pub fn is_off(&self) -> bool {
+        self.off
+    }
+
     pub fn start(&mut self, is_strict: bool, source: Arc<dyn Source>) -> Local {
-        self.stop();
+        self.wanted = Some((is_strict, Arc::clone(&source)));
+        self.launch(is_strict, source)
+    }
+
+    pub fn tick(&mut self) {
+        let Some((is_strict, source)) = self.wanted.clone() else { return };
+        let healthy = self.running.as_ref().map_or(false, |running| running.servers.iter().all(|server| server.alive()));
+        if healthy {
+            self.off = false;
+            return;
+        }
+        self.launch(is_strict, source);
+    }
+
+    fn launch(&mut self, is_strict: bool, source: Arc<dyn Source>) -> Local {
+        self.halt();
         let resolver = Arc::new(Resolver::new(upstream(is_strict), LOCAL_V4, LOCAL_V6, UPSTREAM_TIMEOUT));
         let mut last = None;
         if let Err(error) = refresh(&resolver, source.as_ref(), &mut last) {
@@ -179,6 +209,7 @@ impl Runtime {
             }
             Err(error) => {
                 eprintln!("dns_runtime: no local resolver on IPv4: {error}");
+                self.off = true;
                 return Local::default();
             }
         }
@@ -213,10 +244,17 @@ impl Runtime {
             })
         };
         self.running = Some(Running { servers, stop, reloader: Some(reloader), local });
+        self.off = false;
         local
     }
 
     pub fn stop(&mut self) {
+        self.wanted = None;
+        self.off = false;
+        self.halt();
+    }
+
+    fn halt(&mut self) {
         let Some(mut running) = self.running.take() else { return };
         running.stop.store(true, Ordering::SeqCst);
         if let Some(handle) = running.reloader.take() {
@@ -230,8 +268,26 @@ impl Runtime {
 
 static RUNTIME: Lazy<Mutex<Runtime>> = Lazy::new(|| Mutex::new(Runtime::new(Box::new(RealListeners), POLL_INTERVAL)));
 
+static SUPERVISOR: Once = Once::new();
+
+fn supervise() {
+    SUPERVISOR.call_once(|| {
+        thread::spawn(|| loop {
+            thread::sleep(POLL_INTERVAL);
+            if let Ok(mut runtime) = RUNTIME.lock() {
+                runtime.tick();
+            }
+        });
+    });
+}
+
 pub fn start(is_strict: bool, source: Arc<dyn Source>) -> Local {
+    supervise();
     RUNTIME.lock().map(|mut runtime| runtime.start(is_strict, source)).unwrap_or_default()
+}
+
+pub fn is_off() -> bool {
+    RUNTIME.lock().map(|runtime| runtime.is_off()).unwrap_or(false)
 }
 
 pub fn stop() {
@@ -285,6 +341,8 @@ mod tests {
     struct Log {
         started: Mutex<Vec<String>>,
         stopped: Mutex<Vec<String>>,
+        dead: Mutex<Vec<String>>,
+        v4_busy: AtomicBool,
     }
 
     struct FakeListeners {
@@ -303,11 +361,15 @@ mod tests {
         fn stop(self: Box<Self>) {
             self.log.stopped.lock().unwrap().push(self.name.clone());
         }
+
+        fn alive(&self) -> bool {
+            !self.log.dead.lock().unwrap().contains(&self.name)
+        }
     }
 
     impl Listeners for FakeListeners {
         fn dns(&self, _: Arc<Resolver>, address: SocketAddr) -> Result<Box<dyn Stop>, String> {
-            if (address.is_ipv4() && self.fail_v4) || (address.is_ipv6() && self.fail_v6) {
+            if (address.is_ipv4() && (self.fail_v4 || self.log.v4_busy.load(Ordering::SeqCst))) || (address.is_ipv6() && self.fail_v6) {
                 return Err("in use".to_string());
             }
             let name = format!("dns {address}");
@@ -491,6 +553,58 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_ipv4_port_flags_dns_as_off_and_a_later_free_port_clears_it() {
+        let (mut runtime, log) = fresh_runtime(false, false, false);
+        log.v4_busy.store(true, Ordering::SeqCst);
+        runtime.start(true, FakeSource::new(json!([]), false));
+        assert!(runtime.is_off());
+        runtime.tick();
+        assert!(runtime.is_off());
+        assert_eq!(runtime.local(), None);
+
+        log.v4_busy.store(false, Ordering::SeqCst);
+        runtime.tick();
+        assert!(!runtime.is_off());
+        assert_eq!(runtime.local(), Some(Local { v4: true, v6: true }));
+        runtime.stop();
+    }
+
+    #[test]
+    fn a_resolver_that_dies_is_restarted_and_the_flag_stays_clear() {
+        let (mut runtime, log) = fresh_runtime(false, false, false);
+        runtime.start(true, FakeSource::new(json!([]), false));
+        log.dead.lock().unwrap().push("dns 127.0.0.1:53".to_string());
+        log.dead.lock().unwrap().push("page".to_string());
+        runtime.tick();
+        assert!(!runtime.is_off());
+        assert_eq!(log.started.lock().unwrap().len(), 6);
+        assert_eq!(log.stopped.lock().unwrap().len(), 3);
+        runtime.stop();
+    }
+
+    #[test]
+    fn a_healthy_resolver_is_left_alone_by_the_check() {
+        let (mut runtime, log) = fresh_runtime(false, false, false);
+        runtime.start(true, FakeSource::new(json!([]), false));
+        runtime.tick();
+        runtime.tick();
+        assert_eq!(log.started.lock().unwrap().len(), 3);
+        assert!(log.stopped.lock().unwrap().is_empty());
+        runtime.stop();
+    }
+
+    #[test]
+    fn after_a_deliberate_stop_the_check_does_not_bring_it_back() {
+        let (mut runtime, log) = fresh_runtime(false, false, false);
+        runtime.start(true, FakeSource::new(json!([]), false));
+        runtime.stop();
+        runtime.tick();
+        assert_eq!(log.started.lock().unwrap().len(), 3);
+        assert_eq!(runtime.local(), None);
+        assert!(!runtime.is_off());
+    }
+
+    #[test]
     fn a_busy_ipv6_port_or_block_page_port_is_tolerated() {
         let (mut runtime, _) = fresh_runtime(false, true, false);
         assert_eq!(runtime.start(true, FakeSource::new(json!([]), false)), Local { v4: true, v6: false });
@@ -560,6 +674,27 @@ mod live {
         change(serde_json::json!(["example.org"]), false);
         println!("phase 3 written");
         thread::sleep(Duration::from_secs(seconds / 3));
+        stop();
+    }
+
+    #[test]
+    #[ignore]
+    fn live_flag_while_another_program_holds_port_53() {
+        let dir = std::path::PathBuf::from(std::env::var("EAGLE_RT_DIR").expect("EAGLE_RT_DIR"));
+        let source: Arc<dyn Source> = Arc::new(FileSource {
+            block_data: dir.join("blockData.json"),
+            preferences: dir.join("savedPreferences.json"),
+        });
+        let local = start(true, source);
+        println!("first start: {:?}, off = {}", local, is_off());
+        assert_eq!(local, Local::default());
+        assert!(is_off());
+        let began = std::time::Instant::now();
+        while is_off() && began.elapsed() < Duration::from_secs(40) {
+            thread::sleep(Duration::from_millis(500));
+        }
+        println!("flag cleared after {:?}, off = {}", began.elapsed(), is_off());
+        assert!(!is_off());
         stop();
     }
 

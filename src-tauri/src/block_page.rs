@@ -135,7 +135,9 @@ impl BlockPageServer {
         let mut listeners = Vec::new();
         let mut failures = Vec::new();
         for bind in binds {
-            match TcpListener::bind(bind).and_then(|listener| listener.set_nonblocking(true).map(|_| listener)) {
+            let claimed = crate::port_claim::tcp(*bind)
+                .and_then(|listener| listener.set_nonblocking(true).map(|_| listener).map_err(|e| e.to_string()));
+            match claimed {
                 Ok(listener) => listeners.push(listener),
                 Err(error) => failures.push(format!("{bind}: {error}")),
             }
@@ -154,6 +156,10 @@ impl BlockPageServer {
             })
             .collect();
         Ok(BlockPageServer { stop, threads, addrs })
+    }
+
+    pub fn alive(&self) -> bool {
+        self.threads.iter().all(|handle| !handle.is_finished())
     }
 
     pub fn stop(mut self) {

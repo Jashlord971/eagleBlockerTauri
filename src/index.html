@@ -87,6 +87,17 @@
             visibility: hidden;
         }
 
+        .row-notice {
+            grid-column: 1 / -1;
+            color: #FFA500;
+            font-size: 13px;
+            line-height: 1.4;
+        }
+
+        .row-notice.is-hidden {
+            display: none;
+        }
+
         .row-button {
             padding: 4px 10px;
             border: none;
@@ -172,6 +183,7 @@
             <input type="checkbox" id="enableProtectiveDNS">
             <span class="slider"></span>
         </label>
+        <div id="dnsOffNotice" class="row-notice is-hidden">The local filter is off because another program is using the DNS port. Only the family filter servers are protecting this PC.</div>
     </div>
 
     <div class="pref-row">

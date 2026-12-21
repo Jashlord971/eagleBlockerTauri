@@ -155,6 +155,10 @@ async function initializeEnableProtectiveDns(){
     const isProtectiveDnsActive = await isProtectiveDnsOn(key);
     protectiveDnsSwitch.checked = isProtectiveDnsActive;
 
+    if(isProtectiveDnsActive){
+        void watchLocalDnsNotice();
+    }
+
     const turnOffDns = () => invoke('turn_off_dns')
         .then(() => window.location.reload())
         .catch(error => console.log(error));
@@ -184,6 +188,19 @@ async function initializeEnableProtectiveDns(){
             openDnsStrictnessLevelDialog();
         }
     });
+}
+
+async function watchLocalDnsNotice(){
+    const notice = document.getElementById('dnsOffNotice');
+    if(!notice){
+        return;
+    }
+    const refresh = async () => {
+        const isOff = await invoke('is_local_dns_off').catch(() => false);
+        notice.classList.toggle('is-hidden', !isOff);
+    };
+    await refresh();
+    setInterval(refresh, 3000);
 }
 
 function showRowButton(id, label, onClick){

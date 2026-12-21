@@ -10,6 +10,7 @@ mod tor_listeners;
 #[allow(dead_code)]
 mod dns_rules;
 mod dns_runtime;
+mod port_claim;
 #[allow(dead_code)]
 mod dns_sinkhole;
 #[allow(dead_code)]
@@ -651,6 +652,11 @@ fn is_dns_made_safe_cached() -> Result<bool, String> {
     }
     let interface_name = get_active_interface_name()?;
     is_safe_dns(&interface_name)
+}
+
+#[tauri::command]
+fn is_local_dns_off() -> bool {
+    dns_runtime::is_off()
 }
 
 #[tauri::command]
@@ -3705,6 +3711,7 @@ fn main() {
             save_preference, 
             read_preference, 
             is_dns_made_safe,
+            is_local_dns_off,
             turn_on_dns,
             turn_off_dns,
             is_dns_strict,

@@ -364,9 +364,9 @@ pub struct Server {
 
 impl Server {
     pub fn start(resolver: Arc<Resolver>, udp_bind: SocketAddr, tcp_bind: SocketAddr) -> Result<Server, String> {
-        let udp = UdpSocket::bind(udp_bind).map_err(|e| format!("could not listen on UDP {udp_bind}: {e}"))?;
+        let udp = crate::port_claim::udp(udp_bind).map_err(|e| format!("could not listen on UDP {udp_bind}: {e}"))?;
         udp.set_read_timeout(Some(Duration::from_millis(250))).map_err(|e| e.to_string())?;
-        let tcp = TcpListener::bind(tcp_bind).map_err(|e| format!("could not listen on TCP {tcp_bind}: {e}"))?;
+        let tcp = crate::port_claim::tcp(tcp_bind).map_err(|e| format!("could not listen on TCP {tcp_bind}: {e}"))?;
         tcp.set_nonblocking(true).map_err(|e| e.to_string())?;
         let udp_addr = udp.local_addr().map_err(|e| e.to_string())?;
         let tcp_addr = tcp.local_addr().map_err(|e| e.to_string())?;
@@ -382,6 +382,10 @@ impl Server {
             thread::spawn(move || serve_tcp(tcp, resolver, stop, in_flight))
         };
         Ok(Server { stop, threads: vec![udp_thread, tcp_thread], udp_addr, tcp_addr })
+    }
+
+    pub fn alive(&self) -> bool {
+        self.threads.iter().all(|handle| !handle.is_finished())
     }
 
     pub fn stop(mut self) {
