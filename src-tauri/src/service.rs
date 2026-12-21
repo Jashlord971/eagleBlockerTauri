@@ -45,13 +45,66 @@ const MAX_REQUEST_BYTES: u64 = 16 * 1024 * 1024;
 const PIPE_SECURITY: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)";
 const PROTECTION_KEY: &str = "blockSettingsSwitch";
 const UNLOCKED_KEY: &str = "settingsUnlocked";
+const PROTECTED_SWITCHES: [(&str, &str); 4] = [
+    (PROTECTION_KEY, UNLOCKED_KEY),
+    ("enableProtectiveDNS", "dnsUnlocked"),
+    ("enforceSafeSearch", "safeSearchUnlocked"),
+    ("watchdogService", "watchdogUnlocked"),
+];
+const BLOCK_LISTS: [(&str, &str); 2] = [
+    ("blockedApps", "allowedForUnblockApps"),
+    ("blockedWebsites", "allowedForUnblockWebsites"),
+];
+const DELAY_KEY: &str = "delayTimeOut";
+const DEFAULT_DELAY_MS: u64 = 180_000;
 
 pub fn rejects_weakening(old: &Map<String, Value>, new: &Map<String, Value>) -> Option<&'static str> {
-    let was_on = old.get(PROTECTION_KEY).and_then(Value::as_bool).unwrap_or(false);
-    let still_on = new.get(PROTECTION_KEY).and_then(Value::as_bool).unwrap_or(false);
-    let unlocked = old.get(UNLOCKED_KEY).and_then(Value::as_bool).unwrap_or(false);
-    if was_on && !still_on && !unlocked {
-        return Some("protection cannot be turned off before the delay has finished");
+    let flag = |map: &Map<String, Value>, key: &str| map.get(key).and_then(Value::as_bool).unwrap_or(false);
+    for (switch, unlock) in PROTECTED_SWITCHES {
+        if flag(old, switch) && !flag(new, switch) && !flag(old, unlock) {
+            return Some("protection cannot be turned off before the delay has finished");
+        }
+    }
+    None
+}
+
+pub fn delay_of(prefs: Option<&Map<String, Value>>) -> u64 {
+    prefs
+        .and_then(|prefs| prefs.get(DELAY_KEY))
+        .and_then(|value| value.as_u64().or_else(|| value.as_str().and_then(|text| text.parse().ok())))
+        .unwrap_or(DEFAULT_DELAY_MS)
+}
+
+fn list_entries(data: &Map<String, Value>, key: &str) -> Vec<String> {
+    data.get(key)
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|entry| {
+                    entry
+                        .as_str()
+                        .or_else(|| entry.get("processName").and_then(Value::as_str))
+                        .unwrap_or_default()
+                        .trim()
+                        .to_lowercase()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn rejects_unblocking(old: &Map<String, Value>, new: &Map<String, Value>, delay: u64) -> Option<&'static str> {
+    if delay == 0 {
+        return None;
+    }
+    for (blocked, allowed) in BLOCK_LISTS {
+        let kept = list_entries(new, blocked);
+        let permitted = list_entries(old, allowed);
+        let removed_early = list_entries(old, blocked).iter().any(|entry| !kept.contains(entry) && !permitted.contains(entry));
+        if removed_early {
+            return Some("a blocked item cannot be removed before the delay has finished");
+        }
     }
     None
 }
@@ -140,9 +193,15 @@ impl Server {
             Ok(guard) => guard,
             Err(_) => return json!({ "ok": false, "error": "service store is busy" }),
         };
+        let stored = |name: &str| self.read_trusted(name).and_then(|text| serde_json::from_str::<Map<String, Value>>(&text).ok());
         if file == "savedPreferences.json" {
-            let old = self.read_trusted(file).and_then(|text| serde_json::from_str::<Map<String, Value>>(&text).ok());
-            if let Some(reason) = old.as_ref().and_then(|old| rejects_weakening(old, &new)) {
+            if let Some(reason) = stored(file).as_ref().and_then(|old| rejects_weakening(old, &new)) {
+                return json!({ "ok": false, "error": reason });
+            }
+        }
+        if file == "blockData.json" {
+            let delay = delay_of(stored("savedPreferences.json").as_ref());
+            if let Some(reason) = stored(file).as_ref().and_then(|old| rejects_unblocking(old, &new, delay)) {
                 return json!({ "ok": false, "error": reason });
             }
         }
@@ -872,6 +931,94 @@ mod tests {
     fn memory_server(allowed_dir: Option<PathBuf>) -> (Server, MemoryStore) {
         let store = MemoryStore::default();
         (Server::with_store(r"\\.\pipe\unused", Box::new(store.clone()), allowed_dir), store)
+    }
+
+    fn switches(pairs: &[(&str, bool)]) -> Map<String, Value> {
+        pairs.iter().map(|(key, value)| (key.to_string(), Value::Bool(*value))).collect()
+    }
+
+    #[test]
+    fn every_protection_switch_needs_its_own_unlock_to_turn_off() {
+        for (switch, unlock) in PROTECTED_SWITCHES {
+            let on = switches(&[(switch, true), (unlock, false)]);
+            let off = switches(&[(switch, false), (unlock, false)]);
+            let unlocked = switches(&[(switch, true), (unlock, true)]);
+            assert!(rejects_weakening(&on, &off).is_some(), "{switch}");
+            assert!(rejects_weakening(&unlocked, &switches(&[(switch, false), (unlock, true)])).is_none(), "{switch}");
+            assert!(rejects_weakening(&off, &off).is_none(), "{switch}");
+            assert!(rejects_weakening(&off, &on).is_none(), "{switch}");
+        }
+        let dns_on = switches(&[("enableProtectiveDNS", true), ("settingsUnlocked", true)]);
+        assert!(rejects_weakening(&dns_on, &Map::new()).is_some());
+    }
+
+    #[test]
+    fn the_delay_is_read_from_the_saved_settings() {
+        assert_eq!(delay_of(None), 180_000);
+        assert_eq!(delay_of(Some(&Map::new())), 180_000);
+        let mut prefs = Map::new();
+        prefs.insert(DELAY_KEY.to_string(), json!(259200000u64));
+        assert_eq!(delay_of(Some(&prefs)), 259_200_000);
+        prefs.insert(DELAY_KEY.to_string(), json!("5000"));
+        assert_eq!(delay_of(Some(&prefs)), 5000);
+        prefs.insert(DELAY_KEY.to_string(), json!("soon"));
+        assert_eq!(delay_of(Some(&prefs)), 180_000);
+    }
+
+    fn lists(value: Value) -> Map<String, Value> {
+        value.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn blocked_items_only_leave_the_lists_after_the_delay() {
+        let old = lists(json!({
+            "blockedApps": [{ "processName": "Game.exe" }, "other.exe"],
+            "blockedWebsites": ["Example.com", "b.com"],
+            "allowedForUnblockApps": ["game.exe"],
+            "allowedForUnblockWebsites": []
+        }));
+        let kept = old.clone();
+        let app_gone = lists(json!({
+            "blockedApps": ["other.exe"], "blockedWebsites": ["Example.com", "b.com"],
+            "allowedForUnblockApps": [], "allowedForUnblockWebsites": []
+        }));
+        let site_gone = lists(json!({
+            "blockedApps": [{ "processName": "Game.exe" }, "other.exe"], "blockedWebsites": ["b.com"],
+            "allowedForUnblockApps": ["game.exe"], "allowedForUnblockWebsites": []
+        }));
+        let added = lists(json!({
+            "blockedApps": [{ "processName": "Game.exe" }, "other.exe", "new.exe"],
+            "blockedWebsites": ["Example.com", "b.com", "c.com"],
+            "allowedForUnblockApps": ["game.exe"], "allowedForUnblockWebsites": []
+        }));
+        assert!(rejects_unblocking(&old, &kept, 1000).is_none());
+        assert!(rejects_unblocking(&old, &added, 1000).is_none());
+        assert!(rejects_unblocking(&old, &app_gone, 1000).is_none());
+        assert!(rejects_unblocking(&old, &site_gone, 1000).is_some());
+        assert!(rejects_unblocking(&old, &site_gone, 0).is_none());
+        assert!(rejects_unblocking(&old, &Map::new(), 1000).is_some());
+        assert!(rejects_unblocking(&Map::new(), &app_gone, 1000).is_none());
+    }
+
+    #[test]
+    fn the_service_refuses_early_removals_from_the_block_lists() {
+        let (server, store) = memory_server(None);
+        let pipe = |request: &Value| Ok(server.handle(request, None));
+        let blocks = json!({ "blockedWebsites": ["a.com", "b.com"], "allowedForUnblockWebsites": [] }).to_string();
+        let one_left = json!({ "blockedWebsites": ["b.com"], "allowedForUnblockWebsites": [] }).to_string();
+        let allowed = json!({ "blockedWebsites": ["a.com", "b.com"], "allowedForUnblockWebsites": ["a.com"] }).to_string();
+        let file = "blockData.json";
+
+        put_via(&pipe, file, &blocks).unwrap();
+        assert!(matches!(put_via(&pipe, file, &one_left), Err(ServiceError::Rejected(_))));
+        assert_eq!(store.read(file).as_deref(), Some(blocks.as_str()));
+        put_via(&pipe, file, &allowed).unwrap();
+        put_via(&pipe, file, &one_left).unwrap();
+
+        put_via(&pipe, file, &blocks).unwrap();
+        put_via(&pipe, "savedPreferences.json", &json!({ DELAY_KEY: 0 }).to_string()).unwrap();
+        put_via(&pipe, file, &one_left).unwrap();
+        assert_eq!(store.read(file).as_deref(), Some(one_left.as_str()));
     }
 
     #[test]
