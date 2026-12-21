@@ -6,6 +6,8 @@ mod block_page;
 mod bypass_tools;
 mod system_proxy;
 #[allow(dead_code)]
+mod vpn_adapters;
+#[allow(dead_code)]
 mod dns_rules;
 #[allow(dead_code)]
 mod dns_sinkhole;
