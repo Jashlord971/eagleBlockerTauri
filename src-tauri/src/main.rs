@@ -3393,9 +3393,21 @@ fn run_service_command(argument: &str) -> Option<i32> {
     })
 }
 
-fn clear_debug_port_variable(keep: bool) {
+trait ProcessEnvironment {
+    fn remove_var(&self, name: &str);
+}
+
+struct RealEnvironment;
+
+impl ProcessEnvironment for RealEnvironment {
+    fn remove_var(&self, name: &str) {
+        env::remove_var(name);
+    }
+}
+
+fn clear_debug_port_variable(environment: &dyn ProcessEnvironment, keep: bool) {
     if !keep {
-        env::remove_var(DEBUG_PORT_VARIABLE);
+        environment.remove_var(DEBUG_PORT_VARIABLE);
     }
 }
 
@@ -3404,7 +3416,7 @@ fn main() {
         std::process::exit(code);
     }
 
-    clear_debug_port_variable(cfg!(feature = "multiple-instances"));
+    clear_debug_port_variable(&RealEnvironment, cfg!(feature = "multiple-instances"));
 
     let lock_addr = match get_user_specific_lock_port() {
         Ok(addr) => addr,
@@ -3950,11 +3962,22 @@ mod tests {
 
     #[test]
     fn the_debug_port_variable_is_cleared_unless_this_is_a_test_build() {
-        env::set_var(DEBUG_PORT_VARIABLE, "--remote-debugging-port=9999");
-        clear_debug_port_variable(true);
-        assert!(env::var(DEBUG_PORT_VARIABLE).is_ok());
-        clear_debug_port_variable(false);
-        assert!(env::var(DEBUG_PORT_VARIABLE).is_err());
+        struct FakeEnvironment(Mutex<HashMap<String, String>>);
+
+        impl ProcessEnvironment for FakeEnvironment {
+            fn remove_var(&self, name: &str) {
+                self.0.lock().unwrap().remove(name);
+            }
+        }
+
+        let environment = FakeEnvironment(Mutex::new(HashMap::from([(
+            DEBUG_PORT_VARIABLE.to_string(),
+            "--remote-debugging-port=9999".to_string(),
+        )])));
+        clear_debug_port_variable(&environment, true);
+        assert!(environment.0.lock().unwrap().contains_key(DEBUG_PORT_VARIABLE));
+        clear_debug_port_variable(&environment, false);
+        assert!(!environment.0.lock().unwrap().contains_key(DEBUG_PORT_VARIABLE));
     }
 
     #[test]
