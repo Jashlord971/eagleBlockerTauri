@@ -2,6 +2,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[allow(dead_code)]
+mod block_page;
+#[allow(dead_code)]
 mod dns_sinkhole;
 mod service;
 

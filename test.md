@@ -48,7 +48,7 @@ Resolver code: `src-tauri/src/dns_sinkhole.rs`.
 
 | # | Check | Expect |
 |---|---|---|
-| 10 | `http://` blocked site | Eagle Blocker "blocked" page |
+| 10 | `http://` blocked site | Eagle Blocker "blocked" page. Done on its own: real port 80, curl and headless Chrome. Repeat once wired in |
 | 11 | `https://` blocked site | Browser certificate warning, site still blocked |
 | 12 | Page cannot be used to reach the blocked site | No pass-through |
 
