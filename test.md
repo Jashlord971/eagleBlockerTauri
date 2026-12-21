@@ -128,7 +128,6 @@ Not tested, with reasons:
 | 9d | Turn off after the delay | Original DNS restored (IPv4 static 1.1.1.1 and 8.8.8.8, IPv6 DHCP), no Eagle rules left, ports released, web works |
 | 9e | Nothing else changed | Startup entry identical before and after, hosts file untouched, test data folder removed |
 
-Not covered by this round: adding and removing a site from the app buttons, which edit the real hosts file with admin.
 
 ### Built-in Tor and VPN domain list (`tor_vpn_domains.rs`), done by hand on this PC
 
@@ -140,3 +139,15 @@ Not covered by this round: adding and removing a site from the app buttons, whic
 | 38 | Block page for a built-in name | 403 Eagle Blocker page |
 
 The list is built in, always applied while the resolver runs, and cannot be removed from the app. It stops downloads and installs only, not a VPN or Tor that is already installed.
+
+### Add and remove a site from the app, done by hand on this PC (separate build of 01061f3, isolated data folder, 10 second delay)
+
+| # | Check | Result |
+|---|---|---|
+| 39 | Add a site | Admin prompt, hosts gained the site and its www line, block data and get_block_data list it. A second add made no new lines |
+| 40 | Remove before the delay | Refused: "this website cannot be removed without waiting for the delay" |
+| 41 | Remove after the delay | Delay ran, the site was allowed to unblock, removal returned true, hosts lines gone, block data empty |
+| 42 | Bad input | "not a site", empty text and names with a newline refused as invalid. A full address with a path was reduced to the host name |
+| 43 | Nothing else changed | Hosts file identical to its backup afterwards (same hash), startup entry unchanged, no service installed, test data folder removed |
+
+Note: the app wrote autoStart into the isolated settings on start. The system startup entry stayed the same.
