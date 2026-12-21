@@ -47,6 +47,8 @@ const OVERLAY_LABEL: &str = "overlay_window";
 const CONFIRM_DIALOG_LABEL: &str = "confirmDialog";
 const DNS_DIALOG_LABEL: &str = "dnsDialog";
 static DIALOG_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+static OVERLAY_PROCESSES: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| Mutex::new(HashSet::new()));
+const DEBUG_PORT_VARIABLE: &str = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
 const DELAY_TIMEOUT_KEY: &str = "delayTimeOutAtTimeOfChange";
 
 static DNS_SAFE_CACHE: Lazy<Mutex<Option<(bool, std::time::Instant)>>> =Lazy::new(|| Mutex::new(None));
@@ -1897,11 +1899,39 @@ fn resolve_effective_delay_for_timer(
     get_delay_time_out(app_handle.clone())
 }
 
+fn process_base_name(name: &str) -> String {
+    let lowered = name.trim().to_lowercase();
+    lowered.strip_suffix(".exe").unwrap_or(&lowered).to_string()
+}
+
+fn closable_process(window_label: &str, process: &str, allowed: &HashSet<String>, own_exe: &str) -> Result<String, String> {
+    if !window_label.starts_with(OVERLAY_LABEL) {
+        return Err("only the overlay can close programs".to_string());
+    }
+    let base = process_base_name(process);
+    if base.is_empty() || base.contains(['\\', '/', ':', '"']) {
+        return Err("not a program name".to_string());
+    }
+    if base == process_base_name(own_exe) {
+        return Err("the app cannot close itself".to_string());
+    }
+    if !allowed.contains(&base) {
+        return Err("that is not the program the overlay is about".to_string());
+    }
+    Ok(format!("{}.exe", base))
+}
+
 #[tauri::command]
-fn close_app(process_name: String) -> Result<bool, String> {
+fn close_app(window: tauri::Window, process_name: String) -> Result<bool, String> {
+    let own_exe = env::current_exe()
+        .ok()
+        .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    let target_exe = {
+        let allowed = OVERLAY_PROCESSES.lock().map_err(|e| e.to_string())?;
+        closable_process(window.label(), &process_name, &allowed, &own_exe)?
+    };
     std::thread::spawn(move || {
-        let base = process_name.trim().trim_end_matches(".exe").to_string();
-        let target_exe = format!("{}.exe", base);
         let _ = run_hidden_output("taskkill", &["/F", "/IM", &target_exe]);
     });
     Ok(true)
@@ -1972,6 +2002,9 @@ async fn open_dialog(
 fn close_overlay_window(app_handle: tauri::AppHandle){
     for overlay in overlay_windows(&app_handle) {
         let _ = overlay.close();
+    }
+    if let Ok(mut processes) = OVERLAY_PROCESSES.lock() {
+        processes.clear();
     }
     OVERLAY_OPEN.store(false, Ordering::SeqCst);
 }
@@ -3062,6 +3095,12 @@ fn show_overlay(app_handle: &tauri::AppHandle, arguments: serde_json::Value) -> 
         .unwrap_or("")
         .to_string();
 
+    if !process.is_empty() {
+        if let Ok(mut processes) = OVERLAY_PROCESSES.lock() {
+            processes.insert(process_base_name(&process));
+        }
+    }
+
     let url = format!(
         "overlayWindow.html?code={}&displayName={}&processName={}",
         percent_encode(&code),
@@ -3277,10 +3316,18 @@ fn run_service_command(argument: &str) -> Option<i32> {
     })
 }
 
+fn clear_debug_port_variable(keep: bool) {
+    if !keep {
+        env::remove_var(DEBUG_PORT_VARIABLE);
+    }
+}
+
 fn main() {
     if let Some(code) = env::args().nth(1).and_then(|argument| run_service_command(&argument)) {
         std::process::exit(code);
     }
+
+    clear_debug_port_variable(cfg!(feature = "multiple-instances"));
 
     let lock_addr = match get_user_specific_lock_port() {
         Ok(addr) => addr,
@@ -3752,6 +3799,34 @@ mod tests {
         assert!(startup_entry_needs_writing(None, Some(&format!("\"{}\"", exe)), exe, everything_exists));
         assert!(startup_entry_needs_writing(None, Some(&format!("\"{}\"", exe.to_uppercase())), exe, everything_exists));
         assert!(startup_entry_needs_writing(None, Some(""), exe, nothing_exists));
+    }
+
+    #[test]
+    fn only_the_overlay_can_close_the_program_it_is_about() {
+        let allowed: HashSet<String> = ["brave", "chess"].map(String::from).into();
+        let own = "eagleblocker.exe";
+
+        assert_eq!(closable_process("overlay_window", "Brave.exe", &allowed, own).unwrap(), "brave.exe");
+        assert_eq!(closable_process("overlay_window_1", " chess ", &allowed, own).unwrap(), "chess.exe");
+
+        assert!(closable_process("main", "brave.exe", &allowed, own).is_err());
+        assert!(closable_process("confirmDialog-1", "brave.exe", &allowed, own).is_err());
+        assert!(closable_process("overlay_window", "notepad.exe", &allowed, own).is_err());
+        assert!(closable_process("overlay_window", "", &allowed, own).is_err());
+        assert!(closable_process("overlay_window", r"..\brave.exe", &allowed, own).is_err());
+
+        let with_own: HashSet<String> = ["eagleblocker"].map(String::from).into();
+        assert!(closable_process("overlay_window", "eagleblocker.exe", &with_own, own).is_err());
+        assert!(closable_process("overlay_window", "EagleBlocker", &with_own, own).is_err());
+    }
+
+    #[test]
+    fn the_debug_port_variable_is_cleared_unless_this_is_a_test_build() {
+        env::set_var(DEBUG_PORT_VARIABLE, "--remote-debugging-port=9999");
+        clear_debug_port_variable(true);
+        assert!(env::var(DEBUG_PORT_VARIABLE).is_ok());
+        clear_debug_port_variable(false);
+        assert!(env::var(DEBUG_PORT_VARIABLE).is_err());
     }
 
     #[test]
