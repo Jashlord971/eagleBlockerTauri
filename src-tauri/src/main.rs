@@ -16,6 +16,7 @@ mod port_claim;
 mod dns_sinkhole;
 #[allow(dead_code)]
 mod firewall_rules;
+mod firewall_sync;
 mod service;
 
 use tauri::WindowEvent;

@@ -10,6 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
+use crate::firewall_sync::Syncer;
 use crate::vpn_adapters::{self, Adapter};
 use windows::core::{HSTRING, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE};
@@ -125,6 +126,30 @@ pub fn client_path_allowed(client_exe: &Path, allowed_dir: &Path) -> bool {
     }
 }
 
+#[cfg(not(test))]
+fn default_syncer() -> Syncer {
+    Syncer::real()
+}
+
+#[cfg(test)]
+struct IdleMachine;
+
+#[cfg(test)]
+impl crate::firewall_sync::Machine for IdleMachine {
+    fn run_script(&self, _script: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn dns_servers(&self) -> Vec<std::net::IpAddr> {
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+fn default_syncer() -> Syncer {
+    Syncer::new(Box::new(IdleMachine))
+}
+
 pub trait TrustedStore: Send + Sync {
     fn read(&self, name: &str) -> Option<String>;
     fn write(&self, name: &str, content: &str) -> std::io::Result<()>;
@@ -196,6 +221,8 @@ pub struct Server {
     allowed_dir: Option<PathBuf>,
     write_lock: Mutex<()>,
     adapters: Box<dyn AdapterControl>,
+    firewall: Syncer,
+    firewall_wake: Mutex<Option<mpsc::Sender<()>>>,
 }
 
 impl Server {
@@ -204,13 +231,58 @@ impl Server {
     }
 
     pub fn with_store(pipe: &str, store: Box<dyn TrustedStore>, allowed_dir: Option<PathBuf>) -> Server {
-        Server { pipe: pipe.to_string(), store, allowed_dir, write_lock: Mutex::new(()), adapters: Box::new(RealAdapterControl) }
+        Server {
+            pipe: pipe.to_string(),
+            store,
+            allowed_dir,
+            write_lock: Mutex::new(()),
+            adapters: Box::new(RealAdapterControl),
+            firewall: default_syncer(),
+            firewall_wake: Mutex::new(None),
+        }
+    }
+
+    pub fn run_firewall_in_background(&self) -> mpsc::Receiver<()> {
+        let (wake, signals) = mpsc::channel();
+        if let Ok(mut slot) = self.firewall_wake.lock() {
+            *slot = Some(wake);
+        }
+        signals
+    }
+
+    fn firewall_changed(&self) {
+        let woke = self
+            .firewall_wake
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|wake| wake.send(()).is_ok()))
+            .unwrap_or(false);
+        if woke {
+            return;
+        }
+        if let Err(reason) = self.sync_firewall() {
+            let _ = fs::write(Path::new(TRUSTED_DIR).join("firewall-error.txt"), reason);
+        }
     }
 
     #[cfg(test)]
     pub fn with_adapter_control(mut self, adapters: Box<dyn AdapterControl>) -> Server {
         self.adapters = adapters;
         self
+    }
+
+    #[cfg(test)]
+    pub fn with_firewall_machine(mut self, machine: Box<dyn crate::firewall_sync::Machine>) -> Server {
+        self.firewall = Syncer::new(machine);
+        self
+    }
+
+    pub fn sync_firewall(&self) -> Result<bool, String> {
+        let preferences = self
+            .read_trusted("savedPreferences.json")
+            .and_then(|text| serde_json::from_str::<Map<String, Value>>(&text).ok())
+            .unwrap_or_default();
+        self.firewall.sync(&preferences)
     }
 
     fn disable_vpn_adapters(&self) -> Value {
@@ -252,7 +324,13 @@ impl Server {
         }
         match request.get("op").and_then(Value::as_str) {
             Some("get") => json!({ "ok": true, "content": self.read_trusted(file) }),
-            Some("put") => self.put(file, request.get("content").and_then(Value::as_str).unwrap_or("")),
+            Some("put") => {
+                let response = self.put(file, request.get("content").and_then(Value::as_str).unwrap_or(""));
+                if file == "savedPreferences.json" && response.get("ok") == Some(&Value::Bool(true)) {
+                    self.firewall_changed();
+                }
+                response
+            }
             _ => json!({ "ok": false, "error": "unknown operation" }),
         }
     }
@@ -630,6 +708,7 @@ pub fn remove_service() -> Result<(), String> {
         .map_err(|e| format!("could not open the service: {e}"))?;
     let _ = service.stop();
     thread::sleep(Duration::from_secs(2));
+    let _ = Syncer::real().remove();
     service.delete().map_err(|e| format!("could not delete the service: {e}"))
 }
 
@@ -778,6 +857,25 @@ fn watch_app(exe: PathBuf, stop: Arc<AtomicBool>) {
 
 define_windows_service!(ffi_service_main, service_main);
 
+const FIREWALL_EVERY: Duration = Duration::from_secs(60);
+const FIREWALL_STEP: Duration = Duration::from_millis(500);
+
+fn watch_firewall(server: &Server, stop: &AtomicBool, signals: &mpsc::Receiver<()>) {
+    let mut waited = FIREWALL_EVERY;
+    while !stop.load(Ordering::SeqCst) {
+        let signalled = signals.recv_timeout(FIREWALL_STEP).is_ok();
+        while signals.try_recv().is_ok() {}
+        if signalled || waited >= FIREWALL_EVERY {
+            waited = Duration::ZERO;
+            if let Err(reason) = server.sync_firewall() {
+                let _ = fs::write(Path::new(TRUSTED_DIR).join("firewall-error.txt"), reason);
+            }
+        } else {
+            waited += FIREWALL_STEP;
+        }
+    }
+}
+
 pub fn run_as_service() -> Result<(), String> {
     service_dispatcher::start(SERVICE_NAME, ffi_service_main).map_err(|e| e.to_string())
 }
@@ -838,9 +936,16 @@ fn run() -> Result<(), String> {
         thread::spawn(move || watch_app(exe, stop))
     });
 
+    let firewall = {
+        let signals = server.run_firewall_in_background();
+        let (server, stop) = (Arc::clone(&server), Arc::clone(&stop));
+        thread::spawn(move || watch_firewall(&server, &stop, &signals))
+    };
+
     let _ = stop_rx.recv();
     stop_server(PIPE_NAME, &stop);
     let _ = worker.join();
+    let _ = firewall.join();
     if let Some(watcher) = watcher {
         let _ = watcher.join();
     }
@@ -1068,6 +1173,108 @@ mod tests {
         };
         let (server, _) = memory_server(allowed_dir);
         (server.with_adapter_control(Box::new(control)), disabled)
+    }
+
+    struct RecordingMachine {
+        scripts: Arc<Mutex<Vec<String>>>,
+        dns: Vec<std::net::IpAddr>,
+    }
+
+    impl crate::firewall_sync::Machine for RecordingMachine {
+        fn run_script(&self, script: &str) -> Result<(), String> {
+            self.scripts.lock().unwrap().push(script.to_string());
+            Ok(())
+        }
+
+        fn dns_servers(&self) -> Vec<std::net::IpAddr> {
+            self.dns.clone()
+        }
+    }
+
+    fn firewall_server() -> (Server, Arc<Mutex<Vec<String>>>) {
+        let scripts = Arc::new(Mutex::new(Vec::new()));
+        let machine = RecordingMachine {
+            scripts: scripts.clone(),
+            dns: ["127.0.0.1", "185.228.168.168"].iter().map(|text| text.parse().unwrap()).collect(),
+        };
+        let (server, _) = memory_server(None);
+        (server.with_firewall_machine(Box::new(machine)), scripts)
+    }
+
+    fn put_preferences(server: &Server, content: Value) -> Value {
+        server.handle(&json!({ "op": "put", "file": "savedPreferences.json", "content": content.to_string() }), None)
+    }
+
+    #[test]
+    fn saving_the_preferences_puts_the_firewall_rules_in_line_with_them() {
+        let (server, scripts) = firewall_server();
+        assert_eq!(put_preferences(&server, json!({ "enableProtectiveDNS": true, "dnsStrict": true }))["ok"], true);
+        assert_eq!(scripts.lock().unwrap().len(), 1);
+        assert!(scripts.lock().unwrap()[0].contains("New-NetFirewallRule"));
+        assert_eq!(put_preferences(&server, json!({ "enableProtectiveDNS": true, "dnsStrict": true }))["ok"], true);
+        assert_eq!(scripts.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_rules_stay_while_the_delay_has_not_unlocked_the_switch() {
+        let (server, scripts) = firewall_server();
+        put_preferences(&server, json!({ "enableProtectiveDNS": true, "dnsUnlocked": false }));
+        let refused = put_preferences(&server, json!({ "enableProtectiveDNS": false, "dnsUnlocked": false }));
+        assert_eq!(refused["ok"], false);
+        assert_eq!(scripts.lock().unwrap().len(), 1);
+        assert!(scripts.lock().unwrap()[0].contains("New-NetFirewallRule"));
+    }
+
+    #[test]
+    fn the_rules_are_removed_once_the_switch_is_legitimately_turned_off() {
+        let (server, scripts) = firewall_server();
+        put_preferences(&server, json!({ "enableProtectiveDNS": true, "dnsUnlocked": false }));
+        assert_eq!(put_preferences(&server, json!({ "enableProtectiveDNS": true, "dnsUnlocked": true }))["ok"], true);
+        assert_eq!(put_preferences(&server, json!({ "enableProtectiveDNS": false, "dnsUnlocked": true }))["ok"], true);
+        let all = scripts.lock().unwrap().clone();
+        let last = all.last().unwrap();
+        assert!(last.contains("Remove-NetFirewallRule"));
+        assert!(!last.contains("New-NetFirewallRule"));
+    }
+
+    #[test]
+    fn saving_the_block_list_does_not_touch_the_firewall() {
+        let (server, scripts) = firewall_server();
+        let reply = server.handle(&json!({ "op": "put", "file": "blockData.json", "content": "{}" }), None);
+        assert_eq!(reply["ok"], true);
+        assert!(scripts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn with_the_background_worker_a_save_only_wakes_it_and_does_not_run_the_script_itself() {
+        let (server, scripts) = firewall_server();
+        let signals = server.run_firewall_in_background();
+        assert_eq!(put_preferences(&server, json!({ "enableProtectiveDNS": true }))["ok"], true);
+        assert!(scripts.lock().unwrap().is_empty());
+        assert!(signals.try_recv().is_ok());
+        assert_eq!(server.sync_firewall(), Ok(true));
+        assert_eq!(scripts.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_refused_save_does_not_wake_the_background_worker() {
+        let (server, _) = firewall_server();
+        let signals = server.run_firewall_in_background();
+        put_preferences(&server, json!({ "enableProtectiveDNS": true, "dnsUnlocked": false }));
+        while signals.try_recv().is_ok() {}
+        assert_eq!(put_preferences(&server, json!({ "enableProtectiveDNS": false, "dnsUnlocked": false }))["ok"], false);
+        assert!(signals.try_recv().is_err());
+    }
+
+    #[test]
+    fn the_periodic_check_applies_the_stored_settings_and_does_nothing_when_nothing_changed() {
+        let (server, scripts) = firewall_server();
+        put_preferences(&server, json!({ "blockSettingsSwitch": true }));
+        assert_eq!(server.sync_firewall(), Ok(false));
+        let all = scripts.lock().unwrap().clone();
+        assert_eq!(all.len(), 1);
+        assert!(all[0].contains("tor"));
+        assert!(all[0].contains("vpn"));
     }
 
     #[test]
