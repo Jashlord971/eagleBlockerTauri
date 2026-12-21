@@ -746,6 +746,29 @@ pub fn relaunch_step(machine: &dyn Machine, exe: &Path, last_launch: &mut Option
     Some(machine.launch(exe, session))
 }
 
+const PREFERENCES_FILE: &str = "savedPreferences.json";
+const WATCHDOG_SWITCH: &str = "watchdogService";
+
+pub fn relaunch_wanted(preferences_text: Option<&str>) -> bool {
+    preferences_text
+        .and_then(|text| serde_json::from_str::<Map<String, Value>>(text).ok())
+        .and_then(|preferences| preferences.get(WATCHDOG_SWITCH).and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+pub fn relaunch_if_wanted(
+    machine: &dyn Machine,
+    exe: &Path,
+    last_launch: &mut Option<Instant>,
+    now: Instant,
+    preferences_text: Option<&str>,
+) -> Option<Result<(), String>> {
+    if !relaunch_wanted(preferences_text) {
+        return None;
+    }
+    relaunch_step(machine, exe, last_launch, now)
+}
+
 struct RealMachine;
 
 impl Machine for RealMachine {
@@ -846,7 +869,8 @@ fn watch_app(exe: PathBuf, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::SeqCst) {
         let now = Instant::now();
         if now >= next_check {
-            if let Some(Err(e)) = relaunch_step(&machine, &exe, &mut last_launch, now) {
+            let preferences = fs::read_to_string(Path::new(TRUSTED_DIR).join(PREFERENCES_FILE)).ok();
+            if let Some(Err(e)) = relaunch_if_wanted(&machine, &exe, &mut last_launch, now, preferences.as_deref()) {
                 let _ = fs::write(Path::new(TRUSTED_DIR).join("relaunch-error.txt"), e);
             }
             next_check = now + RELAUNCH_EVERY;
@@ -1063,6 +1087,38 @@ mod tests {
         let nobody = FakeMachine::new(None, false);
         assert_eq!(relaunch_step(&nobody, exe, &mut None, now), None);
         assert!(nobody.launches.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_app_is_only_relaunched_when_the_watchdog_switch_is_on() {
+        assert!(relaunch_wanted(Some(r#"{"watchdogService":true}"#)));
+        assert!(!relaunch_wanted(Some(r#"{"watchdogService":false}"#)));
+        assert!(!relaunch_wanted(Some(r#"{"blockSettingsSwitch":true}"#)));
+        assert!(!relaunch_wanted(Some(r#"{"watchdogService":"true"}"#)));
+        assert!(!relaunch_wanted(Some("not json")));
+        assert!(!relaunch_wanted(Some("")));
+        assert!(!relaunch_wanted(None));
+    }
+
+    #[test]
+    fn a_missing_app_is_not_relaunched_while_the_watchdog_is_off() {
+        let exe = Path::new(r"C:\Program Files\EagleBlocker\eagleblocker.exe");
+        let now = Instant::now();
+
+        let off = FakeMachine::new(Some(1), false);
+        let mut last = None;
+        assert_eq!(relaunch_if_wanted(&off, exe, &mut last, now, Some(r#"{"watchdogService":false}"#)), None);
+        assert!(off.launches.borrow().is_empty());
+        assert_eq!(last, None);
+
+        let unreadable = FakeMachine::new(Some(1), false);
+        assert_eq!(relaunch_if_wanted(&unreadable, exe, &mut None, now, None), None);
+        assert!(unreadable.launches.borrow().is_empty());
+
+        let on = FakeMachine::new(Some(1), false);
+        let mut last = None;
+        assert_eq!(relaunch_if_wanted(&on, exe, &mut last, now, Some(r#"{"watchdogService":true}"#)), Some(Ok(())));
+        assert_eq!(*on.launches.borrow(), vec![1]);
     }
 
     #[test]
