@@ -3272,6 +3272,13 @@ async fn activate_app_and_settings_protection(app_handle: tauri::AppHandle) -> R
     }
 
     store_preference("blockSettingsSwitch".to_string(), Value::Bool(true), app_handle.clone())?;
+    if let Ok(current) = env::current_exe() {
+        if service::protected_install_path(&current) {
+            if let Ok(Err(e)) = tauri::async_runtime::spawn_blocking(move || bring_service_up(&current)).await {
+                eprintln!("activate_app_and_settings_protection: service not started: {}", e);
+            }
+        }
+    }
     match turn_on_settings_and_app_protection(app_handle) {
         Ok(_) => {
             let _= create_eagle_recurring_task();
@@ -3525,6 +3532,10 @@ fn watchdog_is_on(prefs: &Map<String, Value>) -> bool {
     prefs.get(WATCHDOG_KEY).and_then(Value::as_bool).unwrap_or(false)
 }
 
+fn service_wanted(prefs: &Map<String, Value>) -> bool {
+    watchdog_is_on(prefs) || protection_is_on(prefs)
+}
+
 fn program_files_roots() -> Vec<String> {
     ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"].iter().filter_map(|name| env::var(name).ok()).collect()
 }
@@ -3539,7 +3550,7 @@ fn ensure_service_running(app_handle: tauri::AppHandle) {
             return;
         }
         let prefs = get_preferences_path(&app_handle).and_then(|path| read_preferences_file(&path)).unwrap_or_default();
-        if !watchdog_is_on(&prefs) {
+        if !service_wanted(&prefs) {
             return;
         }
         if let Err(e) = bring_service_up(&exe) {
@@ -3582,7 +3593,9 @@ async fn stop_watchdog(app_handle: tauri::AppHandle) -> Result<bool, String> {
     if !read_preference(WATCHDOG_UNLOCKED.to_string(), app_handle.clone())? {
         return Err("the Service watchdog is locked".into());
     }
-    if !matches!(service::state(), service::Condition::Missing) {
+    let mut prefs_after = get_preferences_path(&app_handle).and_then(|path| read_preferences_file(&path))?;
+    prefs_after.insert(WATCHDOG_KEY.to_string(), Value::Bool(false));
+    if !service_wanted(&prefs_after) && !matches!(service::state(), service::Condition::Missing) {
         let exe = env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().to_string();
         tauri::async_runtime::spawn_blocking(move || run_elevated_exe(&exe, "--remove-service"))
             .await
@@ -4243,6 +4256,38 @@ mod tests {
         let with_own: HashSet<String> = ["eagleblocker"].map(String::from).into();
         assert!(closable_process("overlay_window", "eagleblocker.exe", &with_own, own).is_err());
         assert!(closable_process("overlay_window", "EagleBlocker", &with_own, own).is_err());
+    }
+
+    fn prefs_with(watchdog: Option<bool>, protection: Option<bool>) -> Map<String, Value> {
+        let mut prefs = Map::new();
+        if let Some(value) = watchdog {
+            prefs.insert(WATCHDOG_KEY.to_string(), Value::Bool(value));
+        }
+        if let Some(value) = protection {
+            prefs.insert("blockSettingsSwitch".to_string(), Value::Bool(value));
+        }
+        prefs
+    }
+
+    #[test]
+    fn the_service_is_wanted_when_either_protection_or_the_watchdog_is_on() {
+        assert!(!service_wanted(&prefs_with(None, None)));
+        assert!(!service_wanted(&prefs_with(Some(false), Some(false))));
+        assert!(service_wanted(&prefs_with(Some(true), Some(false))));
+        assert!(service_wanted(&prefs_with(Some(false), Some(true))));
+        assert!(service_wanted(&prefs_with(Some(true), Some(true))));
+        assert!(service_wanted(&prefs_with(None, Some(true))));
+    }
+
+    #[test]
+    fn turning_the_watchdog_off_keeps_the_service_while_protection_is_on() {
+        let mut with_protection = prefs_with(Some(true), Some(true));
+        with_protection.insert(WATCHDOG_KEY.to_string(), Value::Bool(false));
+        assert!(service_wanted(&with_protection));
+
+        let mut without_protection = prefs_with(Some(true), Some(false));
+        without_protection.insert(WATCHDOG_KEY.to_string(), Value::Bool(false));
+        assert!(!service_wanted(&without_protection));
     }
 
     #[test]
