@@ -27,16 +27,13 @@
     "security": { "csp": null },
     "bundle": {
       "active": true,
-      "targets": ["msi", "nsis"],
+      "targets": ["msi"],
       "identifier": "com.eagleblocker.app",
       "publisher": "Your Company or Name",
       "windows": {
         "wix": {
           "fragmentPaths": ["installer/forget_settings.wxs"],
           "componentRefs": ["EagleForgetSettings"]
-        },
-        "nsis": {
-          "template": "installer/installer.nsi"
         }
       },
       "icon": [
