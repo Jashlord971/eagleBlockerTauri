@@ -29,7 +29,7 @@
       "active": true,
       "targets": ["msi"],
       "identifier": "com.eagleblocker.app",
-      "publisher": "Your Company or Name",
+      "publisher": "AvastSinTechnologies",
       "windows": {
         "wix": {
           "fragmentPaths": ["installer/forget_settings.wxs"],
