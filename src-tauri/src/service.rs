@@ -56,6 +56,7 @@ const BLOCK_LISTS: [(&str, &str); 2] = [
     ("blockedWebsites", "allowedForUnblockWebsites"),
 ];
 const DELAY_KEY: &str = "delayTimeOut";
+const DELAY_UNLOCKED_KEY: &str = "delayUnlocked";
 const DEFAULT_DELAY_MS: u64 = 180_000;
 
 pub fn rejects_weakening(old: &Map<String, Value>, new: &Map<String, Value>) -> Option<&'static str> {
@@ -64,6 +65,9 @@ pub fn rejects_weakening(old: &Map<String, Value>, new: &Map<String, Value>) -> 
         if flag(old, switch) && !flag(new, switch) && !flag(old, unlock) {
             return Some("protection cannot be turned off before the delay has finished");
         }
+    }
+    if delay_of(Some(new)) < delay_of(Some(old)) && !flag(old, DELAY_UNLOCKED_KEY) {
+        return Some("the delay cannot be shortened before the countdown has finished");
     }
     None
 }
@@ -963,6 +967,39 @@ mod tests {
         assert_eq!(delay_of(Some(&prefs)), 5000);
         prefs.insert(DELAY_KEY.to_string(), json!("soon"));
         assert_eq!(delay_of(Some(&prefs)), 180_000);
+    }
+
+    #[test]
+    fn the_delay_can_only_be_shortened_after_the_countdown_sets_its_flag() {
+        let with = |delay: Value, unlocked: bool| lists(json!({ DELAY_KEY: delay, DELAY_UNLOCKED_KEY: unlocked }));
+        let old = with(json!(259_200_000u64), false);
+        assert!(rejects_weakening(&old, &with(json!(0), false)).is_some());
+        assert!(rejects_weakening(&old, &with(json!(180_000), false)).is_some());
+        assert!(rejects_weakening(&old, &lists(json!({}))).is_some());
+        assert!(rejects_weakening(&old, &with(json!(259_200_000u64), false)).is_none());
+        assert!(rejects_weakening(&old, &with(json!(604_800_000u64), false)).is_none());
+        let unlocked = with(json!(259_200_000u64), true);
+        assert!(rejects_weakening(&unlocked, &with(json!(1000), false)).is_none());
+        assert!(rejects_weakening(&lists(json!({})), &with(json!(1000), false)).is_some());
+    }
+
+    #[test]
+    fn the_service_refuses_a_one_step_shorter_delay_but_takes_the_two_step_one() {
+        let (server, store) = memory_server(None);
+        let pipe = |request: &Value| Ok(server.handle(request, None));
+        let file = "savedPreferences.json";
+        let long = json!({ DELAY_KEY: 259_200_000u64, DELAY_UNLOCKED_KEY: false }).to_string();
+        let flagged = json!({ DELAY_KEY: 259_200_000u64, DELAY_UNLOCKED_KEY: true }).to_string();
+        let shorter = json!({ DELAY_KEY: 1000, DELAY_UNLOCKED_KEY: true }).to_string();
+        let shorter_cleared = json!({ DELAY_KEY: 1000, DELAY_UNLOCKED_KEY: false }).to_string();
+
+        put_via(&pipe, file, &long).unwrap();
+        assert!(matches!(put_via(&pipe, file, &shorter_cleared), Err(ServiceError::Rejected(_))));
+        assert_eq!(store.read(file).as_deref(), Some(long.as_str()));
+        put_via(&pipe, file, &flagged).unwrap();
+        put_via(&pipe, file, &shorter).unwrap();
+        put_via(&pipe, file, &shorter_cleared).unwrap();
+        assert_eq!(store.read(file).as_deref(), Some(shorter_cleared.as_str()));
     }
 
     fn lists(value: Value) -> Map<String, Value> {

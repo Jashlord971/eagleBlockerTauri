@@ -191,6 +191,7 @@ const PROTECTED_SYSTEM_APPS : [(&str, &[&str]); 3] = [
 const TASK_NAME: &str = "Eagle Task Schedule";
 const HOSTS_PATH: &str = r"C:\Windows\System32\drivers\etc\hosts";
 const DELAY_SETTINGS: &str = "delayTimeOut";
+const DELAY_UNLOCKED: &str = "delayUnlocked";
 const UNINSTALL_OVERLAY_DISPLAY: &str = "Uninstaller";
 const DISABLE_OVERLAY_FOR_TESTING: bool = false;
 
@@ -333,6 +334,7 @@ fn settings_while_service_is_down(path: &PathBuf, mut local: Map<String, Value>)
     if path.file_name().and_then(|n| n.to_str()) == Some("savedPreferences.json") {
         local.insert("blockSettingsSwitch".to_string(), Value::Bool(true));
         local.insert(WATCHDOG_KEY.to_string(), Value::Bool(true));
+        local.insert(DELAY_UNLOCKED.to_string(), Value::Bool(false));
         for key in ["enforceSafeSearch", "enableProtectiveDNS", DNS_LENIENT_REQUEST, "blockSettingsSwitch", WATCHDOG_KEY] {
             if let Some(flag) = unlock_flag(key) {
                 local.insert(flag.to_string(), Value::Bool(false));
@@ -2396,13 +2398,22 @@ async fn get_all_installed_apps() -> Result<Vec<serde_json::Value>, String> {
     .map_err(|e| format!("spawn_blocking join error: {}", e))?
 }
 
+fn delay_change_steps(target: Value) -> [(&'static str, Value); 3] {
+    [(DELAY_UNLOCKED, Value::Bool(true)), (DELAY_SETTINGS, target), (DELAY_UNLOCKED, Value::Bool(false))]
+}
+
 fn handle_delay_changes(setting_id: String, value: Option<serde_json::Value>,app_handle: tauri::AppHandle) -> Result<(), String> {
     println!("handle_delay_changes: setting_id='{}', value={:?}", setting_id, value);
 
     if setting_id == DELAY_SETTINGS {
         let v = value.unwrap_or(serde_json::Value::Null);
         println!("handle_delay_changes: saving delayTimeOut = {}", v);
-        store_preference(DELAY_SETTINGS.to_string(), v, app_handle.clone())?;
+        for (key, step) in delay_change_steps(v) {
+            if let Err(e) = store_preference(key.to_string(), step, app_handle.clone()) {
+                let _ = store_preference(DELAY_UNLOCKED.to_string(), Value::Bool(false), app_handle.clone());
+                return Err(e);
+            }
+        }
     }
     else if setting_id.contains("-->") {
         let parts: Vec<&str> = setting_id.splitn(2, "-->").collect();
@@ -3835,6 +3846,28 @@ mod tests {
         }
         forget_service_state(&mut store);
         assert_eq!(store.keys().collect::<Vec<_>>(), vec![&untracked]);
+    }
+
+    #[test]
+    fn the_app_shortens_the_delay_in_steps_the_service_accepts() {
+        let mut prefs = Map::new();
+        prefs.insert(DELAY_SETTINGS.to_string(), json!(259_200_000u64));
+        prefs.insert(DELAY_UNLOCKED.to_string(), json!(false));
+
+        let mut one_step = prefs.clone();
+        one_step.insert(DELAY_SETTINGS.to_string(), json!(1000));
+        assert!(service::rejects_weakening(&prefs, &one_step).is_some());
+
+        let steps = delay_change_steps(json!(1000));
+        assert_eq!(steps.each_ref().map(|(key, _)| *key), [DELAY_UNLOCKED, DELAY_SETTINGS, DELAY_UNLOCKED]);
+        for (key, value) in steps {
+            let before = prefs.clone();
+            apply_preference(&mut prefs, key, value);
+            assert_eq!(service::rejects_weakening(&before, &prefs), None, "{key}");
+        }
+        assert_eq!(prefs.get(DELAY_SETTINGS), Some(&json!(1000)));
+        assert_eq!(prefs.get(DELAY_UNLOCKED), Some(&json!(false)));
+        assert!(!ui_may_save(1000, DELAY_UNLOCKED, &json!(true)));
     }
 
     #[test]
