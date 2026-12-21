@@ -9,7 +9,8 @@ const KEYS = [
     'overlayRestrictedContent',
     "enableProtectiveDNS",
     'blockSettingsSwitch',
-    "enforceSafeSearch"
+    "enforceSafeSearch",
+    'watchdogService'
 ];
 
 function initTooltips() {
@@ -67,6 +68,7 @@ function init(){
     initializeEnableProtectiveDns();
     initializeSettingsAndAppProtection();
     initializeSafeSearchProtection();
+    initializeWatchdog();
     listenForRefresh();
     listenForTimerUpdate();
     initTooltips();
@@ -288,6 +290,45 @@ async function initializeSafeSearchProtection(){
         }
         else{
             invoke('enable_safe_search');
+        }
+    });
+}
+
+async function initializeWatchdog(){
+    const key = 'watchdogService';
+    const watchdogSwitch = document.getElementById(key);
+    if(!watchdogSwitch){
+        return;
+    }
+
+    watchdogSwitch.checked = await getPreference(key);
+
+    const turnOffWatchdog = () => invoke('stop_watchdog')
+        .then(() => window.location.reload())
+        .catch(error => console.log(error));
+
+    if(await getPreference('watchdogUnlocked')){
+        showRowButton('watchdogButton', 'Remove lock', turnOffWatchdog);
+    }
+
+    watchdogSwitch.addEventListener('change', async () => {
+        if(await getPreference('watchdogUnlocked')){
+            watchdogSwitch.checked = true;
+            void turnOffWatchdog();
+            return;
+        }
+
+        if(await getPreference(key)){
+            watchdogSwitch.checked = true;
+            openConfirmationDialog(key);
+        }
+        else{
+            invoke('start_watchdog')
+                .then(() => window.location.reload())
+                .catch(error => {
+                    console.log(error);
+                    watchdogSwitch.checked = false;
+                });
         }
     });
 }

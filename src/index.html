@@ -200,6 +200,19 @@
         </label>
     </div>
 
+    <div class="pref-row">
+        <div class="label-text" style="display: flex; align-items: center; justify-content: space-between; gap: 12px;">
+            <span>Watchdog</span>
+            <button type="button" id="watchdogButton" class="row-button is-hidden"></button>
+        </div>
+        <div class="timer-icon is-hidden" id="timer-watchdogService" data-description="Is undergoing a delay change. Tap switch to see details.">⏱️</div>
+        <div class="info-icon" data-description="Runs a background service that keeps a protected copy of your settings, so they cannot be changed by editing files. Turning it on or off asks for administrator permission. Only available in an installed copy of the app.">💡</div>
+        <label class="switch">
+            <input type="checkbox" id="watchdogService">
+            <span class="slider"></span>
+        </label>
+    </div>
+
 </div>
 
 <script src="mainConfig.js"></script>

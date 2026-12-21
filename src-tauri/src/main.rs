@@ -155,6 +155,8 @@ const SAFE_SEARCH_UNLOCKED: &str = "safeSearchUnlocked";
 const DNS_UNLOCKED: &str = "dnsUnlocked";
 const DNS_LENIENT_UNLOCKED: &str = "dnsLenientUnlocked";
 const SETTINGS_UNLOCKED: &str = "settingsUnlocked";
+const WATCHDOG_KEY: &str = "watchdogService";
+const WATCHDOG_UNLOCKED: &str = "watchdogUnlocked";
 const DNS_LENIENT_REQUEST: &str = "dnsLenient";
 const DNS_STRICT: &str = "dnsStrict";
 const DNS_BEFORE: &str = "dnsBefore";
@@ -233,12 +235,15 @@ fn apply_preference(preferences: &mut Map<String, Value>, key: &str, value: Valu
     if key == "blockSettingsSwitch" && value == Value::Bool(true) {
         preferences.insert(SETTINGS_UNLOCKED.to_string(), Value::Bool(false));
     }
+    if key == WATCHDOG_KEY && value == Value::Bool(true) {
+        preferences.insert(WATCHDOG_UNLOCKED.to_string(), Value::Bool(false));
+    }
     preferences.insert(key.to_string(), value);
 }
 
 fn ui_may_save(current_delay: u64, key: &str, value: &Value) -> bool {
     match key {
-        "enableProtectiveDNS" | "enforceSafeSearch" | "blockSettingsSwitch" | "overlayRestrictedContent" => {
+        "enableProtectiveDNS" | "enforceSafeSearch" | "blockSettingsSwitch" | "overlayRestrictedContent" | WATCHDOG_KEY => {
             *value == Value::Bool(true)
         }
         DELAY_SETTINGS => value.as_u64().is_some_and(|delay| delay > current_delay),
@@ -2261,6 +2266,7 @@ fn unlock_flag(setting_id: &str) -> Option<&'static str> {
         "enableProtectiveDNS" => Some(DNS_UNLOCKED),
         DNS_LENIENT_REQUEST => Some(DNS_LENIENT_UNLOCKED),
         "blockSettingsSwitch" => Some(SETTINGS_UNLOCKED),
+        WATCHDOG_KEY => Some(WATCHDOG_UNLOCKED),
         _ => None,
     }
 }
@@ -3202,15 +3208,57 @@ fn run_elevated_exe(file: &str, argument: &str) -> Result<(), String> {
     Err(format!("{} {} failed with code {:?}: {}", file, argument, output.status.code(), String::from_utf8_lossy(&output.stderr)))
 }
 
-fn ensure_service_running() {
-    thread::spawn(|| {
+fn watchdog_is_on(prefs: &Map<String, Value>) -> bool {
+    prefs.get(WATCHDOG_KEY).and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn program_files_roots() -> Vec<String> {
+    ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"].iter().filter_map(|name| env::var(name).ok()).collect()
+}
+
+fn ensure_service_running(app_handle: tauri::AppHandle) {
+    thread::spawn(move || {
+        let prefs = get_preferences_path(&app_handle).and_then(|path| read_preferences_file(&path)).unwrap_or_default();
+        if !watchdog_is_on(&prefs) {
+            return;
+        }
         let Ok(exe) = env::current_exe() else { return };
-        let roots: Vec<String> = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"].iter().filter_map(|name| env::var(name).ok()).collect();
-        let Some((file, argument)) = service::action_for(&exe, &service::state(), &roots) else { return };
+        let Some((file, argument)) = service::action_for(&exe, &service::state(), &program_files_roots()) else { return };
         if let Err(e) = run_elevated_exe(&file, &argument) {
             eprintln!("ensure_service_running: {}", e);
         }
     });
+}
+
+#[tauri::command]
+async fn start_watchdog(app_handle: tauri::AppHandle) -> Result<bool, String> {
+    let exe = env::current_exe().map_err(|e| e.to_string())?;
+    if !service::protected_install_path(&exe) {
+        return Err("the Watchdog can only be turned on from an installed copy of the app".into());
+    }
+    if let Some((file, argument)) = service::action_for(&exe, &service::state(), &program_files_roots()) {
+        tauri::async_runtime::spawn_blocking(move || run_elevated_exe(&file, &argument))
+            .await
+            .map_err(|e| e.to_string())??;
+    }
+    store_preference(WATCHDOG_KEY.to_string(), Value::Bool(true), app_handle)?;
+    Ok(true)
+}
+
+#[tauri::command]
+async fn stop_watchdog(app_handle: tauri::AppHandle) -> Result<bool, String> {
+    if !read_preference(WATCHDOG_UNLOCKED.to_string(), app_handle.clone())? {
+        return Err("the Watchdog is locked".into());
+    }
+    if !matches!(service::state(), service::Condition::Missing) {
+        let exe = env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().to_string();
+        tauri::async_runtime::spawn_blocking(move || run_elevated_exe(&exe, "--remove-service"))
+            .await
+            .map_err(|e| e.to_string())??;
+    }
+    store_preference(WATCHDOG_KEY.to_string(), Value::Bool(false), app_handle.clone())?;
+    store_preference(WATCHDOG_UNLOCKED.to_string(), Value::Bool(false), app_handle)?;
+    Ok(true)
 }
 
 fn run_service_command(argument: &str) -> Option<i32> {
@@ -3259,7 +3307,7 @@ fn main() {
             let app_handle = app.app_handle();
             let app_clone = app_handle.clone();
             enable_autostart(app_clone)?;
-            ensure_service_running();
+            ensure_service_running(app_handle.clone());
 
             if let Err(e) = reactivate_timers(&app_handle) {
                 eprintln!("reactivate_timers failed during setup: {}", e);
@@ -3328,6 +3376,8 @@ fn main() {
             cancel_countdown_timer,
             get_delay_change_status,
             stop_settings_and_app_protection,
+            start_watchdog,
+            stop_watchdog,
             add_block_website,
             get_change_status,
             prime_for_deletion,
@@ -3450,7 +3500,7 @@ mod tests {
 
     #[test]
     fn ui_can_only_make_settings_stricter() {
-        for switch in ["enableProtectiveDNS", "enforceSafeSearch", "blockSettingsSwitch"] {
+        for switch in ["enableProtectiveDNS", "enforceSafeSearch", "blockSettingsSwitch", WATCHDOG_KEY] {
             assert!(ui_may_save(1000, switch, &json!(true)));
             assert!(!ui_may_save(1000, switch, &json!(false)));
         }
@@ -3461,6 +3511,23 @@ mod tests {
         for key in [SAFE_SEARCH_UNLOCKED, "timerInfo"] {
             assert!(!ui_may_save(1000, key, &json!(true)));
         }
+    }
+
+    #[test]
+    fn the_watchdog_follows_the_delay_rules() {
+        let mut prefs = Map::new();
+        assert!(!watchdog_is_on(&prefs));
+        apply_preference(&mut prefs, WATCHDOG_KEY, json!(true));
+        assert!(watchdog_is_on(&prefs));
+        assert_eq!(prefs.get(WATCHDOG_UNLOCKED), Some(&json!(false)));
+        apply_preference(&mut prefs, WATCHDOG_UNLOCKED, json!(true));
+        assert_eq!(unlock_flag(WATCHDOG_KEY), Some(WATCHDOG_UNLOCKED));
+        apply_preference(&mut prefs, WATCHDOG_KEY, json!(true));
+        assert_eq!(prefs.get(WATCHDOG_UNLOCKED), Some(&json!(false)));
+        assert!(!ui_may_save(1000, WATCHDOG_UNLOCKED, &json!(true)));
+        assert!(!ui_may_save(1000, WATCHDOG_KEY, &json!(false)));
+        prefs.insert(WATCHDOG_KEY.to_string(), json!("yes"));
+        assert!(!watchdog_is_on(&prefs));
     }
 
     #[test]
