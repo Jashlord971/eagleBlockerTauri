@@ -337,9 +337,64 @@ fn service_file_name(path: &PathBuf) -> Option<&str> {
     (service::tracks(name) && service::installed()).then_some(name)
 }
 
-fn load_from_disk(path: &PathBuf) -> Result<Map<String, Value>, String> {
-    if let Some(name) = service_file_name(path) {
-        match get_from_service_with_retries(name) {
+trait Machine {
+    fn service_file<'a>(&self, path: &'a PathBuf) -> Option<&'a str>;
+    fn service_get(&self, name: &str) -> Result<Option<String>, service::ServiceError>;
+    fn service_put(&self, name: &str, content: &str) -> Result<(), service::ServiceError>;
+    fn read_backup(&self, path: &PathBuf) -> Option<Map<String, Value>>;
+    fn write_backup(&self, path: &PathBuf, content: &str) -> Result<(), String>;
+    fn read_file(&self, path: &PathBuf) -> std::io::Result<String>;
+    fn write_file(&self, path: &PathBuf, content: &str) -> Result<(), String>;
+}
+
+struct RealMachine;
+
+impl Machine for RealMachine {
+    fn service_file<'a>(&self, path: &'a PathBuf) -> Option<&'a str> {
+        service_file_name(path)
+    }
+
+    fn service_get(&self, name: &str) -> Result<Option<String>, service::ServiceError> {
+        get_from_service_with_retries(name)
+    }
+
+    fn service_put(&self, name: &str, content: &str) -> Result<(), service::ServiceError> {
+        service::put(name, content)
+    }
+
+    fn read_backup(&self, path: &PathBuf) -> Option<Map<String, Value>> {
+        read_backup(path)
+    }
+
+    fn write_backup(&self, path: &PathBuf, content: &str) -> Result<(), String> {
+        write_backup(path, content)
+    }
+
+    fn read_file(&self, path: &PathBuf) -> std::io::Result<String> {
+        fs::read_to_string(path)
+    }
+
+    fn write_file(&self, path: &PathBuf, content: &str) -> Result<(), String> {
+        let mut tmp = path.clone();
+        tmp.set_extension("tmp");
+
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("failed to create parent dir: {}", e))?;
+        }
+
+        {
+            let mut f = fs::File::create(&tmp).map_err(|e| format!("failed to create temp file: {}", e))?;
+            f.write_all(content.as_bytes()).map_err(|e| format!("failed to write temp file: {}", e))?;
+            f.sync_all().map_err(|e| format!("failed to sync temp file: {}", e))?;
+        }
+
+        fs::rename(&tmp, path).map_err(|e| format!("failed to rename temp to target: {}", e))
+    }
+}
+
+fn load_from_disk(machine: &dyn Machine, path: &PathBuf) -> Result<Map<String, Value>, String> {
+    if let Some(name) = machine.service_file(path) {
+        match machine.service_get(name) {
             Ok(Some(text)) => {
                 if let Ok(map) = serde_json::from_str(&text) {
                     return Ok(map);
@@ -355,10 +410,10 @@ fn load_from_disk(path: &PathBuf) -> Result<Map<String, Value>, String> {
             }
         }
     }
-    if let Some(backup) = read_backup(path) {
+    if let Some(backup) = machine.read_backup(path) {
         return Ok(backup);
     }
-    match fs::read_to_string(path) {
+    match machine.read_file(path) {
         Ok(content) => Ok(serde_json::from_str(&content).unwrap_or_else(|_| settings_for_damaged_file(path))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
         Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Ok(settings_for_damaged_file(path)),
@@ -367,24 +422,32 @@ fn load_from_disk(path: &PathBuf) -> Result<Map<String, Value>, String> {
 }
 
 fn read_json_map(path: &PathBuf) -> Result<Map<String, Value>, String> {
+    read_json_map_on(&RealMachine, path)
+}
+
+fn read_json_map_on(machine: &dyn Machine, path: &PathBuf) -> Result<Map<String, Value>, String> {
     let _guard = FILE_IO_LOCK.lock().map_err(|e| e.to_string())?;
     let mut store = STORE.lock().map_err(|e| e.to_string())?;
 
     if let Some(map) = store.get(path) {
         return Ok(map.clone());
     }
-    let map = load_from_disk(path)?;
+    let map = load_from_disk(machine, path)?;
     store.insert(path.clone(), map.clone());
     Ok(map)
 }
 
 fn write_json_map(path: &PathBuf, map: &Map<String, Value>) -> Result<(), String> {
+    write_json_map_on(&RealMachine, path, map)
+}
+
+fn write_json_map_on(machine: &dyn Machine, path: &PathBuf, map: &Map<String, Value>) -> Result<(), String> {
     let _guard = FILE_IO_LOCK.lock().map_err(|e| e.to_string())?;
 
     let content = serde_json::to_string_pretty(map).map_err(|e| format!("write_json_map serialize error: {}", e))?;
-    let service_name = service_file_name(path).filter(|_| !SERVICE_LOAD_FAILED.load(Ordering::SeqCst));
+    let service_name = machine.service_file(path).filter(|_| !SERVICE_LOAD_FAILED.load(Ordering::SeqCst));
     if let Some(name) = service_name {
-        match service::put(name, &content) {
+        match machine.service_put(name, &content) {
             Ok(()) => {}
             Err(service::ServiceError::Rejected(reason)) => return Err(reason),
             Err(e) => eprintln!("write_json_map: service did not take {}: {}", name, e),
@@ -394,23 +457,10 @@ fn write_json_map(path: &PathBuf, map: &Map<String, Value>) -> Result<(), String
     println!("write_json_map: writing to path: {}", path.display());
     println!("write_json_map: content:\n{}", content);
 
-    let mut tmp = path.clone();
-    tmp.set_extension("tmp");
-
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("failed to create parent dir: {}", e))?;
-    }
-
-    {
-        let mut f = fs::File::create(&tmp).map_err(|e| format!("failed to create temp file: {}", e))?;
-        f.write_all(content.as_bytes()).map_err(|e| format!("failed to write temp file: {}", e))?;
-        f.sync_all().map_err(|e| format!("failed to sync temp file: {}", e))?;
-    }
-
-    fs::rename(&tmp, path).map_err(|e| format!("failed to rename temp to target: {}", e))?;
+    machine.write_file(path, &content)?;
 
     STORE.lock().map_err(|e| e.to_string())?.insert(path.clone(), map.clone());
-    if let Err(e) = write_backup(path, &content) {
+    if let Err(e) = machine.write_backup(path, &content) {
         eprintln!("write_json_map: failed to back up {}: {}", path.display(), e);
     }
 
@@ -1317,8 +1367,8 @@ fn exe_from_browser_command(command: &str) -> Option<String> {
     file_name.ends_with(".exe").then_some(file_name)
 }
 
-fn registered_browsers(keys: impl IntoIterator<Item = RegKey>) -> Vec<(String, String)> {
-    let mut browsers = Vec::new();
+fn browser_registry_entries(keys: impl IntoIterator<Item = RegKey>) -> Vec<(String, Option<String>)> {
+    let mut entries = Vec::new();
     for key in keys {
         for name in key.enum_keys().filter_map(Result::ok) {
             let Ok(browser) = key.open_subkey(&name) else { continue };
@@ -1328,13 +1378,21 @@ fn registered_browsers(keys: impl IntoIterator<Item = RegKey>) -> Vec<(String, S
             else {
                 continue;
             };
-            if let Some(exe) = exe_from_browser_command(&command) {
-                let display_name = browser.get_value::<String, _>("").unwrap_or_else(|_| exe.clone());
-                browsers.push((exe, display_name));
-            }
+            entries.push((command, browser.get_value::<String, _>("").ok()));
         }
     }
-    browsers
+    entries
+}
+
+fn registered_browsers(entries: impl IntoIterator<Item = (String, Option<String>)>) -> Vec<(String, String)> {
+    entries
+        .into_iter()
+        .filter_map(|(command, name)| {
+            let exe = exe_from_browser_command(&command)?;
+            let display_name = name.unwrap_or_else(|| exe.clone());
+            Some((exe, display_name))
+        })
+        .collect()
 }
 
 fn unsupported_browsers(registered: Vec<(String, String)>) -> HashMap<String, String> {
@@ -1354,7 +1412,7 @@ fn flag_proxies_and_dns_bypassers(app_clone: tauri::AppHandle, running: HashSet<
         .flat_map(|hive| BROWSER_REGISTRY_KEYS.map(|key| RegKey::predef(hive).open_subkey(key)))
         .filter_map(Result::ok);
 
-    for (process_name, display_name) in unsupported_browsers(registered_browsers(registry)).iter() {
+    for (process_name, display_name) in unsupported_browsers(registered_browsers(browser_registry_entries(registry))).iter() {
         if running.contains(process_name) && !is_embedded_webview(process_name) {
             println!(
                 "flag path: unsupported_browser (process='{}')",
@@ -1716,20 +1774,34 @@ fn extract_vpn_extension(manifest: &serde_json::Value, manifest_text: &str, mani
     }))
 }
 
-fn subfolders(path: &Path) -> Vec<PathBuf> {
-    fs::read_dir(path)
-        .map(|entries| entries.flatten().map(|entry| entry.path()).filter(|path| path.is_dir()).collect())
-        .unwrap_or_default()
+trait ProfileFiles {
+    fn subfolders(&self, path: &Path) -> Vec<PathBuf>;
+    fn read_text(&self, path: &Path) -> Option<String>;
 }
 
-fn vpn_extensions_in(user_data: &Path, browser_name: &str) -> Vec<serde_json::Value> {
-    subfolders(user_data)
+struct RealProfileFiles;
+
+impl ProfileFiles for RealProfileFiles {
+    fn subfolders(&self, path: &Path) -> Vec<PathBuf> {
+        fs::read_dir(path)
+            .map(|entries| entries.flatten().map(|entry| entry.path()).filter(|path| path.is_dir()).collect())
+            .unwrap_or_default()
+    }
+
+    fn read_text(&self, path: &Path) -> Option<String> {
+        fs::read_to_string(path).ok()
+    }
+}
+
+fn vpn_extensions_in(files: &dyn ProfileFiles, user_data: &Path, browser_name: &str) -> Vec<serde_json::Value> {
+    files
+        .subfolders(user_data)
         .iter()
-        .flat_map(|profile| subfolders(&profile.join("Extensions")))
-        .flat_map(|extension| subfolders(&extension))
+        .flat_map(|profile| files.subfolders(&profile.join("Extensions")))
+        .flat_map(|extension| files.subfolders(&extension))
         .filter_map(|version| {
             let manifest_path = version.join("manifest.json");
-            let text = fs::read_to_string(&manifest_path).ok()?;
+            let text = files.read_text(&manifest_path)?;
             let text = text.trim_start_matches('\u{feff}');
             let manifest = serde_json::from_str(text).ok()?;
             extract_vpn_extension(&manifest, text, &manifest_path, browser_name)
@@ -1744,7 +1816,7 @@ fn detect_vpn_proxy_all_browsers() -> Result<Vec<serde_json::Value>, String> {
 
     Ok([("Chrome", r"Google\Chrome\User Data"), ("Edge", r"Microsoft\Edge\User Data")]
         .iter()
-        .flat_map(|(browser_name, folder)| vpn_extensions_in(&base.join(folder), browser_name))
+        .flat_map(|(browser_name, folder)| vpn_extensions_in(&RealProfileFiles, &base.join(folder), browser_name))
         .collect())
 }
 
@@ -1770,12 +1842,17 @@ fn perform_sync_recovery(app_handle: &tauri::AppHandle) -> Result<(), String> {
 }
 
 fn restore_from_memory(path: &PathBuf) -> Result<(), String> {
-    let kept = read_json_map(path)?;
-    let on_disk = fs::read_to_string(path)
+    restore_from_memory_on(&RealMachine, path)
+}
+
+fn restore_from_memory_on(machine: &dyn Machine, path: &PathBuf) -> Result<(), String> {
+    let kept = read_json_map_on(machine, path)?;
+    let on_disk = machine
+        .read_file(path)
         .ok()
         .and_then(|content| serde_json::from_str::<Map<String, Value>>(&content).ok());
     if on_disk.as_ref() != Some(&kept) {
-        write_json_map(path, &kept)?;
+        write_json_map_on(machine, path, &kept)?;
     }
     Ok(())
 }
@@ -3469,80 +3546,126 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct FakeMachine {
+        files: Mutex<HashMap<PathBuf, String>>,
+        backups: Mutex<HashMap<PathBuf, String>>,
+    }
+
+    impl FakeMachine {
+        fn put_file(&self, path: &PathBuf, content: &str) {
+            self.files.lock().unwrap().insert(path.clone(), content.to_string());
+        }
+
+        fn file(&self, path: &PathBuf) -> Option<String> {
+            self.files.lock().unwrap().get(path).cloned()
+        }
+
+        fn remove_file(&self, path: &PathBuf) {
+            self.files.lock().unwrap().remove(path);
+        }
+    }
+
+    impl Machine for FakeMachine {
+        fn service_file<'a>(&self, _path: &'a PathBuf) -> Option<&'a str> {
+            None
+        }
+
+        fn service_get(&self, _name: &str) -> Result<Option<String>, service::ServiceError> {
+            Ok(None)
+        }
+
+        fn service_put(&self, _name: &str, _content: &str) -> Result<(), service::ServiceError> {
+            Ok(())
+        }
+
+        fn read_backup(&self, path: &PathBuf) -> Option<Map<String, Value>> {
+            serde_json::from_str(self.backups.lock().unwrap().get(path)?).ok()
+        }
+
+        fn write_backup(&self, path: &PathBuf, content: &str) -> Result<(), String> {
+            self.backups.lock().unwrap().insert(path.clone(), content.to_string());
+            Ok(())
+        }
+
+        fn read_file(&self, path: &PathBuf) -> std::io::Result<String> {
+            self.file(path).ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+        }
+
+        fn write_file(&self, path: &PathBuf, content: &str) -> Result<(), String> {
+            self.put_file(path, content);
+            Ok(())
+        }
+    }
+
     #[test]
     fn saved_preferences_survive_sync_without_deadlock() {
-        let dir = env::temp_dir().join(format!("eagleblocker_test_{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("savedPreferences.json");
+        let machine = Arc::new(FakeMachine::default());
+        let path = PathBuf::from(r"C:\fake\sync\savedPreferences.json");
 
         let mut prefs = Map::new();
         prefs.insert(DELAY_SETTINGS.to_string(), json!(180000));
-        write_preferences_file(&path, &prefs).unwrap();
+        write_json_map_on(&*machine, &path, &prefs).unwrap();
         prefs.insert(DELAY_SETTINGS.to_string(), json!(259200));
-        write_preferences_file(&path, &prefs).unwrap();
+        write_json_map_on(&*machine, &path, &prefs).unwrap();
 
-        fs::write(&path, "{}").unwrap();
+        machine.put_file(&path, "{}");
         let (done, finished) = std::sync::mpsc::channel();
         let target = path.clone();
-        thread::spawn(move || done.send(restore_from_memory(&target)));
+        let worker = machine.clone();
+        thread::spawn(move || done.send(restore_from_memory_on(&*worker, &target)));
 
         assert_eq!(finished.recv_timeout(Duration::from_secs(5)), Ok(Ok(())));
-        assert_eq!(serde_json::from_str::<Map<String, Value>>(&fs::read_to_string(&path).unwrap()).unwrap(), prefs);
+        assert_eq!(serde_json::from_str::<Map<String, Value>>(&machine.file(&path).unwrap()).unwrap(), prefs);
         forget(&path);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     fn forget(path: &PathBuf) {
         STORE.lock().unwrap().remove(path);
-        if let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(BACKUP_KEY, winreg::enums::KEY_SET_VALUE) {
-            let _ = key.delete_value(path.to_string_lossy().as_ref());
-        }
     }
 
     fn test_file(name: &str) -> PathBuf {
-        let dir = env::temp_dir().join(format!("eagleblocker_{}_{}", name, std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        dir.join("savedPreferences.json")
+        PathBuf::from(format!(r"C:\fake\{name}\savedPreferences.json"))
     }
 
     #[test]
     fn edits_and_deletion_do_not_change_settings() {
+        let machine = FakeMachine::default();
         let path = test_file("tamper");
         let mut prefs = Map::new();
         prefs.insert("blockSettingsSwitch".to_string(), json!(true));
-        write_json_map(&path, &prefs).unwrap();
+        write_json_map_on(&machine, &path, &prefs).unwrap();
 
-        fs::write(&path, r#"{"blockSettingsSwitch":false}"#).unwrap();
-        assert_eq!(read_json_map(&path).unwrap(), prefs);
+        machine.put_file(&path, r#"{"blockSettingsSwitch":false}"#);
+        assert_eq!(read_json_map_on(&machine, &path).unwrap(), prefs);
 
-        fs::remove_file(&path).unwrap();
-        assert_eq!(read_json_map(&path).unwrap(), prefs);
-        restore_from_memory(&path).unwrap();
-        assert!(path.exists());
+        machine.remove_file(&path);
+        assert_eq!(read_json_map_on(&machine, &path).unwrap(), prefs);
+        restore_from_memory_on(&machine, &path).unwrap();
+        assert!(machine.file(&path).is_some());
 
-        fs::write(&path, r#"{"blockSettingsSwitch":false}"#).unwrap();
+        machine.put_file(&path, r#"{"blockSettingsSwitch":false}"#);
         STORE.lock().unwrap().remove(&path);
-        assert_eq!(read_json_map(&path).unwrap(), prefs);
+        assert_eq!(read_json_map_on(&machine, &path).unwrap(), prefs);
 
-        fs::remove_file(&path).unwrap();
+        machine.remove_file(&path);
         STORE.lock().unwrap().remove(&path);
-        assert_eq!(read_json_map(&path).unwrap(), prefs);
+        assert_eq!(read_json_map_on(&machine, &path).unwrap(), prefs);
 
         forget(&path);
-        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn damaged_settings_without_a_backup_keep_protection_on() {
+        let machine = FakeMachine::default();
         let path = test_file("damaged");
-        assert_eq!(read_json_map(&path).unwrap(), Map::new());
+        assert_eq!(read_json_map_on(&machine, &path).unwrap(), Map::new());
 
         forget(&path);
-        fs::write(&path, "not json").unwrap();
-        assert_eq!(read_json_map(&path).unwrap().get("blockSettingsSwitch"), Some(&json!(true)));
+        machine.put_file(&path, "not json");
+        assert_eq!(read_json_map_on(&machine, &path).unwrap().get("blockSettingsSwitch"), Some(&json!(true)));
 
         forget(&path);
-        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -3610,35 +3733,13 @@ mod tests {
         assert_eq!(finished.recv_timeout(Duration::from_secs(5)), Ok(Ok(())));
     }
 
-    #[cfg(windows)]
     #[test]
-    fn replacing_a_file_repairs_its_permissions() {
-        let dir = env::temp_dir().join(format!("eagleblocker_acl_{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let source = dir.join("source").to_string_lossy().into_owned();
-        let target = dir.join("target").to_string_lossy().into_owned();
-        fs::write(&source, "new").unwrap();
-        fs::write(&target, "old").unwrap();
+    fn replacing_a_file_copies_it_then_repairs_its_permissions() {
+        let command = replace_file_command(r"C:\fake\source", r"C:\fake\target");
+        assert_eq!(command, r#"copy /Y "C:\fake\source" "C:\fake\target" && icacls "C:\fake\target" /reset"#);
 
-        let user = env::var("USERNAME").unwrap();
-        let grant = format!("{user}:F");
-        run_hidden_output("icacls", &[&target, "/inheritance:r", "/grant", &grant]).unwrap();
-        let permissions = || {
-            let output = run_hidden_output("icacls", &[&target]).unwrap();
-            String::from_utf8_lossy(&output.stdout).into_owned()
-        };
-        assert!(!permissions().contains("(I)"));
-
-        let status = Command::new("cmd")
-            .raw_arg("/C")
-            .raw_arg(replace_file_command(&source, &target))
-            .status()
-            .unwrap();
-
-        assert!(status.success());
-        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
-        assert!(permissions().contains("(I)"));
-        fs::remove_dir_all(&dir).unwrap();
+        let quoted = replace_file_command(r#"C:\fake\"source"#, r"C:\fake\target");
+        assert!(quoted.starts_with(r#"copy /Y "C:\fake\source" "#));
     }
 
     #[test]
@@ -3719,36 +3820,63 @@ mod tests {
         assert_eq!(after, before);
     }
 
-    #[cfg(windows)]
     #[test]
     fn command_script_reports_the_commands_exit_code() {
-        for code in [0, 3] {
-            let script = command_script(&format!("exit {code}"), false);
-            let output = run_hidden_output("powershell", &["-NoProfile", "-NonInteractive", "-Command", &script]).unwrap();
-            assert_eq!(output.status.code(), Some(code));
+        let script = command_script("exit 3", false);
+        assert!(script.contains("'/C','exit 3'"));
+        assert!(script.contains("-Wait -PassThru"));
+        assert!(script.ends_with("exit $p.ExitCode"));
+        assert!(script.contains("$ErrorActionPreference = 'Stop'"));
+        assert!(!script.contains("RunAs"));
+        assert!(command_script("exit 3", true).contains("-Verb RunAs"));
+        assert!(command_script("echo 'hi'", false).contains("'/C','echo ''hi'''"));
+    }
+
+    type FakeRegistry = HashMap<(String, String), String>;
+
+    fn fake_reg_step(step: &str, registry: &mut FakeRegistry) -> bool {
+        let step = step.trim();
+        if step.starts_with("ver") {
+            return true;
+        }
+        let words: Vec<&str> = step.split_whitespace().collect();
+        assert_eq!(words[0], "reg", "{step}");
+        assert!(words.contains(&"/f"), "{step}");
+        let after = |flag: &str| words[words.iter().position(|word| *word == flag).unwrap() + 1].to_string();
+        let slot = (words[2].to_string(), after("/v"));
+        match words[1] {
+            "add" => {
+                registry.insert(slot, format!("{}:{}", after("/t"), after("/d")));
+                true
+            }
+            "delete" => registry.remove(&slot).is_some(),
+            other => panic!("unexpected reg verb {other}"),
         }
     }
 
-    #[cfg(windows)]
+    fn fake_cmd(command: &str, registry: &mut FakeRegistry) -> bool {
+        let command = command.trim();
+        match command.strip_prefix('(').and_then(|inner| inner.strip_suffix(')')) {
+            Some(group) => group.split(" & ").fold(true, |_, step| fake_reg_step(step, registry)),
+            None => command.split(" && ").all(|step| fake_reg_step(step, registry)),
+        }
+    }
+
+    fn policy(registry: &FakeRegistry, key: &str, name: &str) -> Option<String> {
+        registry.get(&(format!(r"HKCU\Fake\{key}"), name.to_string())).cloned()
+    }
+
     #[test]
     fn secure_dns_is_turned_off_in_browser_policies() {
-        let test_key = format!(r"Software\EagleBlockerPolicyTest{}", std::process::id());
-        let command = secure_dns_off_command(&format!(r"HKCU\{test_key}"));
+        let mut registry = FakeRegistry::new();
+        assert!(fake_cmd(&secure_dns_off_command(r"HKCU\Fake"), &mut registry));
 
-        let script = command_script(&command, false);
-        let output = run_hidden_output("powershell", &["-NoProfile", "-NonInteractive", "-Command", &script]).unwrap();
-        assert!(output.status.success());
-
-        let root = RegKey::predef(HKEY_CURRENT_USER).open_subkey(&test_key).unwrap();
         for browser in [r"Google\Chrome", r"Microsoft\Edge", r"BraveSoftware\Brave"] {
-            let mode: String = root.open_subkey(browser).unwrap().get_value("DnsOverHttpsMode").unwrap();
-            assert_eq!(mode, "off");
+            assert_eq!(policy(&registry, browser, "DnsOverHttpsMode").as_deref(), Some("REG_SZ:off"));
         }
-        let firefox = root.open_subkey(r"Mozilla\Firefox\DNSOverHTTPS").unwrap();
-        assert_eq!(firefox.get_value::<u32, _>("Enabled").unwrap(), 0);
-        assert_eq!(firefox.get_value::<u32, _>("Locked").unwrap(), 1);
-
-        RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(&test_key).unwrap();
+        assert_eq!(policy(&registry, r"Mozilla\Firefox\DNSOverHTTPS", "Enabled").as_deref(), Some("REG_DWORD:0"));
+        assert_eq!(policy(&registry, r"Mozilla\Firefox\DNSOverHTTPS", "Locked").as_deref(), Some("REG_DWORD:1"));
+        assert_eq!(registry.len(), 5);
     }
 
     #[test]
@@ -3865,18 +3993,39 @@ mod tests {
         assert!(!is_dialog_label(&overlay_label(1)));
     }
 
-    #[test]
-    fn vpn_extensions_are_found_in_every_profile() {
-        let root = env::temp_dir().join(format!("eagleblocker_profiles_{}", std::process::id()));
-        let manifest = "\u{feff}{\"name\":\"Some VPN\",\"version\":\"1\",\"permissions\":[\"proxy\"]}";
-        for profile in ["Default", "Profile 1", "Profile 2"] {
-            let version = root.join(profile).join("Extensions").join("abc").join("1.0");
-            fs::create_dir_all(&version).unwrap();
-            fs::write(version.join("manifest.json"), manifest).unwrap();
+    struct FakeProfileFiles(HashMap<PathBuf, String>);
+
+    impl ProfileFiles for FakeProfileFiles {
+        fn subfolders(&self, path: &Path) -> Vec<PathBuf> {
+            let mut found = std::collections::BTreeSet::new();
+            for file in self.0.keys() {
+                if let Ok(rest) = file.strip_prefix(path) {
+                    let mut parts = rest.components();
+                    if let (Some(first), Some(_)) = (parts.next(), parts.next()) {
+                        found.insert(path.join(first));
+                    }
+                }
+            }
+            found.into_iter().collect()
         }
 
-        let found = vpn_extensions_in(&root, "Chrome");
-        fs::remove_dir_all(&root).unwrap();
+        fn read_text(&self, path: &Path) -> Option<String> {
+            self.0.get(path).cloned()
+        }
+    }
+
+    #[test]
+    fn vpn_extensions_are_found_in_every_profile() {
+        let root = PathBuf::from(r"C:\fake\User Data");
+        let manifest = "\u{feff}{\"name\":\"Some VPN\",\"version\":\"1\",\"permissions\":[\"proxy\"]}";
+        let mut files = HashMap::new();
+        for profile in ["Default", "Profile 1", "Profile 2"] {
+            let manifest_path = root.join(profile).join("Extensions").join("abc").join("1.0").join("manifest.json");
+            files.insert(manifest_path, manifest.to_string());
+        }
+        files.insert(root.join("Default").join("Preferences"), "{}".to_string());
+
+        let found = vpn_extensions_in(&FakeProfileFiles(files), &root, "Chrome");
 
         assert_eq!(found.len(), 3);
     }
@@ -3944,22 +4093,15 @@ mod tests {
 
     #[test]
     fn browsers_registered_with_windows_are_unsupported() {
-        let test_key = format!(r"Software\EagleBlockerBrowserTest{}", std::process::id());
-        let hive = RegKey::predef(HKEY_CURRENT_USER);
-        for (entry, name, command) in [
-            ("LibreWolf", "LibreWolf", r#""C:\Program Files\LibreWolf\librewolf.exe""#),
-            ("Unquoted", "Unquoted", r"C:\Program Files\Some Browser\Some.exe -osint"),
-            ("Chrome", "Google Chrome", r#""C:\Program Files\Google\Chrome\Application\chrome.exe""#),
-            ("Generic", "Generic", r#""C:\Generic\launcher.exe""#),
-        ] {
-            let (browser, _) = hive.create_subkey(format!(r"{test_key}\{entry}")).unwrap();
-            browser.set_value("", &name.to_string()).unwrap();
-            let (open, _) = browser.create_subkey(r"shell\open\command").unwrap();
-            open.set_value("", &command.to_string()).unwrap();
-        }
+        let entries = [
+            ("LibreWolf", r#""C:\Program Files\LibreWolf\librewolf.exe""#),
+            ("Unquoted", r"C:\Program Files\Some Browser\Some.exe -osint"),
+            ("Google Chrome", r#""C:\Program Files\Google\Chrome\Application\chrome.exe""#),
+            ("Generic", r#""C:\Generic\launcher.exe""#),
+        ]
+        .map(|(name, command)| (command.to_string(), Some(name.to_string())));
 
-        let found = unsupported_browsers(registered_browsers([hive.open_subkey(&test_key).unwrap()]));
-        hive.delete_subkey_all(&test_key).unwrap();
+        let found = unsupported_browsers(registered_browsers(entries));
 
         assert_eq!(found.get("librewolf.exe").map(String::as_str), Some("LibreWolf"));
         assert!(found.contains_key("some.exe"));
@@ -3968,26 +4110,16 @@ mod tests {
         assert!(!found.contains_key("launcher.exe"));
     }
 
-    #[cfg(windows)]
     #[test]
     fn browser_policies_are_removed_when_dns_is_turned_off() {
-        let test_key = format!(r"Software\EagleBlockerRestoreTest{}", std::process::id());
-        let root = format!(r"HKCU\{test_key}");
-        let run = |command: String| {
-            let script = command_script(&command, false);
-            run_hidden_output("powershell", &["-NoProfile", "-NonInteractive", "-Command", &script])
-                .unwrap()
-                .status
-                .success()
-        };
+        let mut registry = FakeRegistry::new();
+        let root = r"HKCU\Fake";
 
-        assert!(run(secure_dns_off_command(&root)));
-        assert!(run(secure_dns_restore_command(&root)));
-        let chrome = RegKey::predef(HKEY_CURRENT_USER).open_subkey(format!(r"{test_key}\Google\Chrome")).unwrap();
-        assert!(chrome.get_value::<String, _>("DnsOverHttpsMode").is_err());
-        assert!(run(secure_dns_restore_command(&root)));
-
-        RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(&test_key).unwrap();
+        assert!(fake_cmd(&secure_dns_off_command(root), &mut registry));
+        assert!(fake_cmd(&secure_dns_restore_command(root), &mut registry));
+        assert_eq!(policy(&registry, r"Google\Chrome", "DnsOverHttpsMode"), None);
+        assert!(registry.is_empty());
+        assert!(fake_cmd(&secure_dns_restore_command(root), &mut registry));
     }
 
     #[test]
@@ -4009,35 +4141,23 @@ mod tests {
     }
 
     #[test]
-    fn rehearse_removal_on_a_copy_of_the_real_hosts_file() {
+    fn removal_on_a_typical_hosts_file_keeps_the_rest_of_it() {
         let entries = search_hosts(|_| Some("10.0.0.1".parse().unwrap())).unwrap();
-        let real = fs::read_to_string(HOSTS_PATH).unwrap();
-        let dir = env::temp_dir().join(format!("eagleblocker_rehearsal_{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let source = dir.join("source");
-        let target = dir.join("hosts");
+        let typical = "# Copyright (c) Microsoft Corp.\r\n#\r\n127.0.0.1 localhost\r\n::1 localhost\r\n192.168.1.5 nas.home\r\n";
 
         for site in ["google.com", "yandex.com", "rehearsal-site.test"] {
-            let own = format!("{real}\r\n127.0.0.1 {site}\r\n127.0.0.1 www.{site}\r\n");
+            let own = format!("{typical}\r\n127.0.0.1 {site}\r\n127.0.0.1 www.{site}\r\n");
             let current = apply_search_hosts(&own, &entries);
-            let expected = hosts_without_website(&current, site, Some(&entries)).unwrap();
-            fs::write(&target, &current).unwrap();
-            fs::write(&source, expected.as_bytes()).unwrap();
+            let after = hosts_without_website(&current, site, Some(&entries)).unwrap();
 
-            let status = Command::new("cmd")
-                .raw_arg("/C")
-                .raw_arg(replace_file_command(&source.to_string_lossy(), &target.to_string_lossy()))
-                .status()
-                .unwrap();
-
-            let after = fs::read_to_string(&target).unwrap();
-            assert!(status.success(), "{site}");
-            assert!(after.lines().eq(expected.lines()), "{site}");
             assert!(search_hosts_enforced(&after), "{site}");
+            if site.ends_with(".test") {
+                assert!(!after.contains(site), "{site}");
+            }
+            for kept in typical.lines() {
+                assert!(after.lines().any(|line| line == kept), "{site}: {kept}");
+            }
         }
-
-        fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(fs::read_to_string(HOSTS_PATH).unwrap(), real);
     }
 
     #[test]

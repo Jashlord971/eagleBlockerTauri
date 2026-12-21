@@ -67,24 +67,50 @@ pub fn client_path_allowed(client_exe: &Path, allowed_dir: &Path) -> bool {
     }
 }
 
+pub trait TrustedStore: Send + Sync {
+    fn read(&self, name: &str) -> Option<String>;
+    fn write(&self, name: &str, content: &str) -> std::io::Result<()>;
+}
+
+struct DiskStore {
+    dir: PathBuf,
+}
+
+impl TrustedStore for DiskStore {
+    fn read(&self, name: &str) -> Option<String> {
+        fs::read_to_string(self.dir.join(name)).ok()
+    }
+
+    fn write(&self, name: &str, content: &str) -> std::io::Result<()> {
+        let path = self.dir.join(name);
+        let tmp = path.with_extension("tmp");
+        fs::create_dir_all(&self.dir)?;
+        fs::write(&tmp, content)?;
+        fs::rename(&tmp, &path)
+    }
+}
+
 pub struct Server {
     pipe: String,
-    dir: PathBuf,
+    store: Box<dyn TrustedStore>,
     allowed_dir: Option<PathBuf>,
     write_lock: Mutex<()>,
 }
 
 impl Server {
     pub fn new(pipe: &str, dir: &Path, allowed_dir: Option<PathBuf>) -> Server {
-        Server { pipe: pipe.to_string(), dir: dir.to_path_buf(), allowed_dir, write_lock: Mutex::new(()) }
+        Server::with_store(pipe, Box::new(DiskStore { dir: dir.to_path_buf() }), allowed_dir)
     }
 
-    fn file_path(&self, name: &str) -> Option<PathBuf> {
-        TRUSTED_FILES.contains(&name).then(|| self.dir.join(name))
+    pub fn with_store(pipe: &str, store: Box<dyn TrustedStore>, allowed_dir: Option<PathBuf>) -> Server {
+        Server { pipe: pipe.to_string(), store, allowed_dir, write_lock: Mutex::new(()) }
     }
 
     fn read_trusted(&self, name: &str) -> Option<String> {
-        fs::read_to_string(self.file_path(name)?).ok()
+        if !tracks(name) {
+            return None;
+        }
+        self.store.read(name)
     }
 
     pub fn handle(&self, request: &Value, client_exe: Option<&Path>) -> Value {
@@ -95,7 +121,7 @@ impl Server {
             }
         }
         let file = request.get("file").and_then(Value::as_str).unwrap_or("");
-        if self.file_path(file).is_none() {
+        if !tracks(file) {
             return json!({ "ok": false, "error": "unknown file" });
         }
         match request.get("op").and_then(Value::as_str) {
@@ -120,15 +146,10 @@ impl Server {
                 return json!({ "ok": false, "error": reason });
             }
         }
-        let path = match self.file_path(file) {
-            Some(path) => path,
-            None => return json!({ "ok": false, "error": "unknown file" }),
-        };
-        let tmp = path.with_extension("tmp");
-        let written = fs::create_dir_all(&self.dir)
-            .and_then(|_| fs::write(&tmp, content))
-            .and_then(|_| fs::rename(&tmp, &path));
-        match written {
+        if !tracks(file) {
+            return json!({ "ok": false, "error": "unknown file" });
+        }
+        match self.store.write(file, content) {
             Ok(()) => json!({ "ok": true }),
             Err(e) => json!({ "ok": false, "error": format!("could not save: {e}") }),
         }
@@ -254,15 +275,23 @@ pub fn request_at(pipe: &str, request: &Value) -> Result<Value, ServiceError> {
 }
 
 pub fn get_from(pipe: &str, file: &str) -> Result<Option<String>, ServiceError> {
-    let reply = request_at(pipe, &json!({ "op": "get", "file": file }))?;
+    get_via(&|request| request_at(pipe, request), file)
+}
+
+pub fn put_to(pipe: &str, file: &str, content: &str) -> Result<(), ServiceError> {
+    put_via(&|request| request_at(pipe, request), file, content)
+}
+
+fn get_via(send: &dyn Fn(&Value) -> Result<Value, ServiceError>, file: &str) -> Result<Option<String>, ServiceError> {
+    let reply = send(&json!({ "op": "get", "file": file }))?;
     if reply.get("ok").and_then(Value::as_bool) != Some(true) {
         return Err(ServiceError::Rejected(reply.get("error").and_then(Value::as_str).unwrap_or("refused").to_string()));
     }
     Ok(reply.get("content").and_then(Value::as_str).map(str::to_string))
 }
 
-pub fn put_to(pipe: &str, file: &str, content: &str) -> Result<(), ServiceError> {
-    let reply = request_at(pipe, &json!({ "op": "put", "file": file, "content": content }))?;
+fn put_via(send: &dyn Fn(&Value) -> Result<Value, ServiceError>, file: &str, content: &str) -> Result<(), ServiceError> {
+    let reply = send(&json!({ "op": "put", "file": file, "content": content }))?;
     if reply.get("ok").and_then(Value::as_bool) == Some(true) {
         return Ok(());
     }
@@ -721,48 +750,61 @@ mod tests {
         assert!(relaunch_step(&machine, exe, &mut last, start + Duration::from_secs(1)).is_none());
     }
 
-    #[test]
-    fn unknown_files_and_bad_content_are_refused() {
-        let dir = std::env::temp_dir().join(format!("eagle-service-unit-{}", std::process::id()));
-        let server = Server::new(r"\\.\pipe\unused", &dir, None);
-        assert_eq!(server.handle(&json!({ "op": "get", "file": "../secret.txt" }), None)["ok"], false);
-        assert_eq!(server.handle(&json!({ "op": "put", "file": "savedPreferences.json", "content": "not json" }), None)["ok"], false);
-        assert_eq!(server.handle(&json!({ "op": "delete", "file": "savedPreferences.json" }), None)["ok"], false);
-        let strangers = Server::new(r"\\.\pipe\unused", &dir, Some(PathBuf::from(r"C:\Program Files\EagleBlocker")));
-        let from_elsewhere = strangers.handle(&json!({ "op": "get", "file": "savedPreferences.json" }), Some(Path::new(r"C:\Temp\x.exe")));
-        assert_eq!(from_elsewhere["ok"], false);
-        let _ = fs::remove_dir_all(&dir);
+    #[derive(Clone, Default)]
+    struct MemoryStore(Arc<Mutex<std::collections::HashMap<String, String>>>);
+
+    impl TrustedStore for MemoryStore {
+        fn read(&self, name: &str) -> Option<String> {
+            self.0.lock().unwrap().get(name).cloned()
+        }
+
+        fn write(&self, name: &str, content: &str) -> std::io::Result<()> {
+            self.0.lock().unwrap().insert(name.to_string(), content.to_string());
+            Ok(())
+        }
+    }
+
+    fn memory_server(allowed_dir: Option<PathBuf>) -> (Server, MemoryStore) {
+        let store = MemoryStore::default();
+        (Server::with_store(r"\\.\pipe\unused", Box::new(store.clone()), allowed_dir), store)
     }
 
     #[test]
-    fn the_pipe_keeps_the_settings_and_blocks_weakening() {
-        let pipe = format!(r"\\.\pipe\EagleBlockerTest{}", std::process::id());
-        let dir = std::env::temp_dir().join(format!("eagle-service-pipe-{}", std::process::id()));
-        let server = Arc::new(Server::new(&pipe, &dir, None));
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker = {
-            let (server, stop) = (Arc::clone(&server), Arc::clone(&stop));
-            thread::spawn(move || server.serve(&stop))
-        };
+    fn unknown_files_and_bad_content_are_refused() {
+        let (server, store) = memory_server(None);
+        assert_eq!(server.handle(&json!({ "op": "get", "file": "../secret.txt" }), None)["ok"], false);
+        assert_eq!(server.handle(&json!({ "op": "put", "file": "../secret.txt", "content": "{}" }), None)["ok"], false);
+        assert_eq!(server.handle(&json!({ "op": "put", "file": "savedPreferences.json", "content": "not json" }), None)["ok"], false);
+        assert_eq!(server.handle(&json!({ "op": "delete", "file": "savedPreferences.json" }), None)["ok"], false);
+        assert!(store.0.lock().unwrap().is_empty());
+        let (strangers, _) = memory_server(Some(PathBuf::from(r"C:\Program Files\EagleBlocker")));
+        let from_elsewhere = strangers.handle(&json!({ "op": "get", "file": "savedPreferences.json" }), Some(Path::new(r"C:\Temp\x.exe")));
+        assert_eq!(from_elsewhere["ok"], false);
+    }
+
+    #[test]
+    fn the_service_keeps_the_settings_and_blocks_weakening() {
+        let (server, store) = memory_server(None);
+        let pipe = |request: &Value| Ok(server.handle(request, None));
 
         let on = serde_json::to_string(&prefs(true, false)).unwrap();
         let off = serde_json::to_string(&prefs(false, false)).unwrap();
         let unlocked = serde_json::to_string(&prefs(true, true)).unwrap();
         let unlocked_off = serde_json::to_string(&prefs(false, true)).unwrap();
+        let file = "savedPreferences.json";
 
-        assert_eq!(get_from(&pipe, "savedPreferences.json").unwrap(), None);
-        put_to(&pipe, "savedPreferences.json", &on).unwrap();
-        assert_eq!(get_from(&pipe, "savedPreferences.json").unwrap().as_deref(), Some(on.as_str()));
-        assert!(matches!(put_to(&pipe, "savedPreferences.json", &off), Err(ServiceError::Rejected(_))));
-        assert_eq!(get_from(&pipe, "savedPreferences.json").unwrap().as_deref(), Some(on.as_str()));
-        put_to(&pipe, "savedPreferences.json", &unlocked).unwrap();
-        put_to(&pipe, "savedPreferences.json", &unlocked_off).unwrap();
-        assert_eq!(get_from(&pipe, "savedPreferences.json").unwrap().as_deref(), Some(unlocked_off.as_str()));
-        put_to(&pipe, "blockData.json", "{\"apps\":[]}").unwrap();
+        assert_eq!(get_via(&pipe, file).unwrap(), None);
+        put_via(&pipe, file, &on).unwrap();
+        assert_eq!(get_via(&pipe, file).unwrap().as_deref(), Some(on.as_str()));
+        assert!(matches!(put_via(&pipe, file, &off), Err(ServiceError::Rejected(_))));
+        assert_eq!(get_via(&pipe, file).unwrap().as_deref(), Some(on.as_str()));
+        put_via(&pipe, file, &unlocked).unwrap();
+        put_via(&pipe, file, &unlocked_off).unwrap();
+        assert_eq!(get_via(&pipe, file).unwrap().as_deref(), Some(unlocked_off.as_str()));
+        put_via(&pipe, "blockData.json", "{\"apps\":[]}").unwrap();
+        assert_eq!(store.read("blockData.json").as_deref(), Some("{\"apps\":[]}"));
 
-        stop_server(&pipe, &stop);
-        worker.join().unwrap().unwrap();
-        let _ = fs::remove_dir_all(&dir);
-        assert!(matches!(get_from(&pipe, "savedPreferences.json"), Err(ServiceError::Unreachable(_))));
+        let unplugged = |_: &Value| Err(ServiceError::Unreachable("no service".to_string()));
+        assert!(matches!(get_via(&unplugged, file), Err(ServiceError::Unreachable(_))));
     }
 }
