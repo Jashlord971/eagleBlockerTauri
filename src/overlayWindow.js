@@ -102,6 +102,13 @@ function setUpAppInfo(){
                 "We detected a VPN or Tor program running: " + (friendlyAppName || exactProcessName) + ". " +
                 "Please close it to allow this overlay to close automatically.";
     }
+    else if(code === "system-proxy"){
+        paragraph.textContent =
+                "We detected a proxy turned on in your system settings. " +
+                "Press the button to remove it and allow this overlay to close automatically.";
+        const proxyButton = document.getElementById('closeBtn');
+        if(proxyButton) proxyButton.textContent = "Remove Proxy and Close Overlay";
+    }
     else if(code === "browser-with-vpn"){
         paragraph.textContent =
                 "We noticed a supported browser with a vpn extension running. " +
@@ -133,7 +140,13 @@ function initializeCloseButton(){
     }
 
     closeButton.addEventListener('click', () => {
-        invoke('close_app', { processName: appInfo.processName });
+        const removingProxy = appInfo.code === 'system-proxy';
+        if(removingProxy){
+            invoke('remove_system_proxy');
+        }
+        else{
+            invoke('close_app', { processName: appInfo.processName });
+        }
 
         const loadingIcon = document.getElementById('loading');
         if(loadingIcon){
@@ -141,7 +154,7 @@ function initializeCloseButton(){
         }
 
         closeButton.disabled = true;
-        closeButton.textContent = "Closing...";
+        closeButton.textContent = removingProxy ? "Removing..." : "Closing...";
 
         setTimeout(() => {
             showElement('hidden');

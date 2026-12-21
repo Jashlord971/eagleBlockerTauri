@@ -4,6 +4,7 @@
 #[allow(dead_code)]
 mod block_page;
 mod bypass_tools;
+mod system_proxy;
 #[allow(dead_code)]
 mod dns_rules;
 #[allow(dead_code)]
@@ -1410,6 +1411,33 @@ fn flag_bypass_tools(app_clone: tauri::AppHandle, running: HashSet<String>) -> R
     Ok(false)
 }
 
+fn flag_system_proxy(app_clone: tauri::AppHandle) -> Result<bool, String> {
+    use system_proxy::ProxyRegistry;
+    if system_proxy::proxy_in_use(&system_proxy::RealProxyRegistry.read()) {
+        println!("flag path: system-proxy");
+        let arguments = serde_json::json!({
+            "displayName": "System proxy",
+            "processName": "",
+            "code" : "system-proxy"
+        });
+        let _ = show_overlay(&app_clone, arguments);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn proxy_removal_allowed(window_label: &str) -> bool {
+    window_label.starts_with(OVERLAY_LABEL)
+}
+
+#[tauri::command]
+fn remove_system_proxy(window: tauri::Window) -> Result<bool, String> {
+    if !proxy_removal_allowed(window.label()) {
+        return Err("only the overlay can remove the proxy".to_string());
+    }
+    system_proxy::remove_proxy(&system_proxy::RealProxyRegistry)
+}
+
 fn requires_supported_browser(prefs: &Map<String, Value>) -> bool {
     ["enableProtectiveDNS", "enforceSafeSearch"]
         .iter()
@@ -1729,6 +1757,10 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
 
                 if !has_flagged && protection_on {
                     has_flagged = flag_bypass_tools(app_clone.clone(), running_snapshot.clone()).unwrap_or(false);
+                }
+
+                if !has_flagged && protection_on {
+                    has_flagged = flag_system_proxy(app_clone.clone()).unwrap_or(false);
                 }
 
                 if !has_flagged && block_unsupported_browsers {
@@ -3584,6 +3616,7 @@ fn main() {
             turn_off_safe_search,
             turn_on_settings_and_app_protection,
             close_app,
+            remove_system_proxy,
             get_block_data,
             add_blocked_apps,
             remove_blocked_app,
@@ -4082,6 +4115,15 @@ mod tests {
         let with_own: HashSet<String> = ["eagleblocker"].map(String::from).into();
         assert!(closable_process("overlay_window", "eagleblocker.exe", &with_own, own).is_err());
         assert!(closable_process("overlay_window", "EagleBlocker", &with_own, own).is_err());
+    }
+
+    #[test]
+    fn only_the_overlay_may_remove_the_proxy() {
+        assert!(proxy_removal_allowed(&overlay_label(0)));
+        assert!(proxy_removal_allowed(&overlay_label(2)));
+        assert!(!proxy_removal_allowed("main"));
+        assert!(!proxy_removal_allowed(&format!("{CONFIRM_DIALOG_LABEL}-1")));
+        assert!(!proxy_removal_allowed(&format!("{DNS_DIALOG_LABEL}-1")));
     }
 
     #[test]
