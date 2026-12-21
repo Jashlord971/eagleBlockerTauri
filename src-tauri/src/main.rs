@@ -8,6 +8,8 @@ mod bypass_tools;
 mod dns_rules;
 #[allow(dead_code)]
 mod dns_sinkhole;
+#[allow(dead_code)]
+mod firewall_rules;
 mod service;
 
 use tauri::WindowEvent;

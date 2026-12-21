@@ -70,3 +70,19 @@ Resolver code: `src-tauri/src/dns_sinkhole.rs`.
 | 18 | Apps with their own encrypted DNS, or DNS over TLS on port 853, skip the resolver | A firewall rule could cover part of it |
 | 19 | VPN and Tor traffic skips the resolver | Separate worry |
 | 20 | A newly plugged-in screen, Windows key and similar overlay gaps | Not DNS, tracked in the main worries table |
+
+### Firewall rules (`firewall_rules.rs`)
+
+| # | Check | Expect |
+|---|---|---|
+| 21 | Rules applied with 1.1.1.1 and 8.8.8.8 allowed, program copies named tor.exe and vpn.exe | 12 rules in the group |
+| 22 | DNS over UDP and TCP to a public server not on the allow list | Blocked |
+| 23 | DNS to an allowed server and to the family filter | Answered |
+| 24 | Port 853 and port 443 to a listed DoH provider | Blocked |
+| 25 | Port 443 to an allowed address, and web through an ordinary program | Works |
+| 26 | Web through programs named as Tor or VPN apps | Blocked |
+| 27 | Rules removed | 0 left, DNS and web work again |
+
+Done by hand on this PC: all of 21 to 27 passed, with the rules removing themselves after 90 seconds.
+
+Still to check once wired in: the plain DNS rule must only be applied after the adapter DNS is set to allowed servers, or lookups stop. Removal must go through the delay. The DoH and VPN port lists need checking against provider documents.
