@@ -97,6 +97,11 @@ function setUpAppInfo(){
             "We detected an unsupported browser: " + (friendlyAppName || exactProcessName) + ". " +
             "Please close this browser to allow this overlay to close automatically.";
     }
+    else if(code === "vpn-or-tor-app"){
+        paragraph.textContent =
+                "We detected a VPN or Tor program running: " + (friendlyAppName || exactProcessName) + ". " +
+                "Please close it to allow this overlay to close automatically.";
+    }
     else if(code === "browser-with-vpn"){
         paragraph.textContent =
                 "We noticed a supported browser with a vpn extension running. " +

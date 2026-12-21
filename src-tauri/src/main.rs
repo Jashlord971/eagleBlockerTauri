@@ -3,6 +3,7 @@
 
 #[allow(dead_code)]
 mod block_page;
+mod bypass_tools;
 #[allow(dead_code)]
 mod dns_rules;
 #[allow(dead_code)]
@@ -1307,6 +1308,24 @@ fn flag_blocked_apps(app_clone: tauri::AppHandle, running: HashSet<String>) -> R
     Ok(false)
 }
 
+fn flag_bypass_tools(app_clone: tauri::AppHandle, running: HashSet<String>) -> Result<bool, String> {
+    if let Some((display_name, process_name)) = bypass_tools::find_bypass_tool(&running) {
+        println!(
+            "flag path: vpn-or-tor-app (display='{}', process='{}')",
+            display_name,
+            process_name
+        );
+        let arguments = serde_json::json!({
+            "displayName": display_name,
+            "processName": process_name,
+            "code" : "vpn-or-tor-app"
+        });
+        let _ = show_overlay(&app_clone, arguments);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn requires_supported_browser(prefs: &Map<String, Value>) -> bool {
     ["enableProtectiveDNS", "enforceSafeSearch"]
         .iter()
@@ -1614,6 +1633,10 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
 
                 if !has_flagged && protection_on {
                     has_flagged = flag_blocked_apps(app_clone.clone(), running_snapshot.clone()).unwrap_or(false);
+                }
+
+                if !has_flagged && protection_on {
+                    has_flagged = flag_bypass_tools(app_clone.clone(), running_snapshot.clone()).unwrap_or(false);
                 }
 
                 if !has_flagged && block_unsupported_browsers {
