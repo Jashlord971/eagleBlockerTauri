@@ -310,6 +310,18 @@ impl Resolver {
         self.rules.read().map(|rules| rules.verdict(name)).unwrap_or(Verdict::Forward)
     }
 
+    pub fn blocked_reply(&self, packet: &[u8]) -> Option<Vec<u8>> {
+        let question = parse_question(packet)?;
+        match self.verdict(&question.name) {
+            Verdict::Block => Some(address_response(
+                packet,
+                &question,
+                &[IpAddr::V4(self.sinkhole_v4), IpAddr::V6(self.sinkhole_v6)],
+            )),
+            _ => None,
+        }
+    }
+
     pub fn handle(&self, packet: &[u8], over_tcp: bool) -> Option<Vec<u8>> {
         let Some(question) = parse_question(packet) else {
             return self.forward(packet, over_tcp);
@@ -402,6 +414,10 @@ fn serve_udp(socket: UdpSocket, resolver: Arc<Resolver>, stop: Arc<AtomicBool>, 
     let mut buffer = vec![0u8; MAX_UDP];
     while !stop.load(Ordering::SeqCst) {
         let Ok((received, from)) = socket.recv_from(&mut buffer) else { continue };
+        if let Some(reply) = resolver.blocked_reply(&buffer[..received]) {
+            let _ = socket.send_to(&reply, from);
+            continue;
+        }
         let Some(slot) = InFlight::enter(&in_flight) else { continue };
         let Ok(reply_socket) = socket.try_clone() else { continue };
         let packet = buffer[..received].to_vec();
@@ -787,6 +803,23 @@ mod tests {
 
         assert!(resolver.handle(&[1, 2, 3], false).is_none());
         assert_eq!(ask("allowed.org", TYPE_A).len(), 1);
+    }
+
+    #[test]
+    fn blocked_names_are_answered_without_any_lookup_and_everything_else_is_left_alone() {
+        let (resolver, fake) = fake_resolver(&["192.0.2.1:53"], &[]);
+        let reply = resolver.blocked_reply(&build_query(7, "deep.sub.example.com", TYPE_A)).unwrap();
+        assert_eq!(parse_answers(&reply), vec![IpAddr::V4(LOOPBACK)]);
+        assert_eq!(read_u16(&reply, 0), Some(7));
+
+        let reply = resolver.blocked_reply(&build_query(8, "example.com", TYPE_AAAA)).unwrap();
+        assert_eq!(parse_answers(&reply), vec![IpAddr::V6(Ipv6Addr::LOCALHOST)]);
+
+        assert!(resolver.blocked_reply(&build_query(9, "allowed.org", TYPE_A)).is_none());
+        assert!(resolver.blocked_reply(&build_query(10, "docs.example.com", TYPE_A)).is_none());
+        assert!(resolver.blocked_reply(&build_query(11, "www.google.com", TYPE_A)).is_none());
+        assert!(resolver.blocked_reply(&[1, 2, 3]).is_none());
+        assert!(fake.calls().is_empty());
     }
 
     #[test]

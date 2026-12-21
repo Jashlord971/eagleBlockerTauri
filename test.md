@@ -100,3 +100,21 @@ Still to check once wired in: the plain DNS rule must only be applied after the 
 | 34 | Original DNS restored | Static IPv4 1.1.1.1 and 8.8.8.8, IPv6 DHCP, 0 Eagle rules left |
 
 Not covered: the app's own turn-on and turn-off buttons and the delay, and the Windows lookup cache can make a safe-search change show late.
+
+### Final end-to-end round, done by hand on this PC
+
+| # | Check | Result |
+|---|---|---|
+| 2 | Heavy load | 20,000 blocked lookups all answered with the sinkhole (3,000 in about 0.2 s). Normal lookups are forwarded, and when slow forwards fill the 256 slots the extra ones are dropped and the client retries. Blocked names are now answered before the slot limit so a flood cannot push them to the fallback server |
+| 6 | Browser uses it | Chrome and Edge resolved a blocked name to 127.0.0.1 through Windows DNS and tried to connect there. `en.wikipedia.org` is on the browsers' HSTS list, so they go to https and are refused |
+| 11 | `https://` blocked site | Connection refused, site not reachable. No certificate warning, because nothing listens on port 443 |
+| 12 | Page cannot be used to reach the blocked site | Absolute-form requests, use as a proxy, CONNECT tunnels, path tricks and oversized requests all got the Eagle Blocker page, 405/refused or 431. No content from other sites |
+
+Not tested, with reasons:
+
+| # | Check | Why |
+|---|---|---|
+| 7 | Safe search on Google and Bing | The family filter already forces both, so the resolver's effect cannot be seen. Brave and Yahoo were verified |
+| 8 | Safe search with the resolver down, hosts-file lines | Safe search is off in the real app on this PC, so the hosts file has no lines to check, and the test would have changed the real hosts file |
+| 9 | Turning off through the app's button and the delay | The service from the watchdog test is installed, and an isolated copy of the app would still read and write the service's saved settings by file name. Run it after that test install is removed |
+| 6 | Block page rendered in a browser through Windows DNS | Chrome and Edge refuse `example.*` names with ERR_BLOCKED_BY_CLIENT on this PC before connecting. The page was rendered earlier in Chrome by name, and curl through Windows DNS shows it |
