@@ -3273,7 +3273,7 @@ fn ensure_service_running(app_handle: tauri::AppHandle) {
 async fn start_watchdog(app_handle: tauri::AppHandle) -> Result<bool, String> {
     let exe = env::current_exe().map_err(|e| e.to_string())?;
     if !service::protected_install_path(&exe) {
-        return Err("the Watchdog can only be turned on from an installed copy of the app".into());
+        return Err("the Service watchdog can only be turned on from an installed copy of the app".into());
     }
     if let Some((file, argument)) = service::action_for(&exe, &service::state(), &program_files_roots()) {
         tauri::async_runtime::spawn_blocking(move || run_elevated_exe(&file, &argument))
@@ -3287,7 +3287,7 @@ async fn start_watchdog(app_handle: tauri::AppHandle) -> Result<bool, String> {
 #[tauri::command]
 async fn stop_watchdog(app_handle: tauri::AppHandle) -> Result<bool, String> {
     if !read_preference(WATCHDOG_UNLOCKED.to_string(), app_handle.clone())? {
-        return Err("the Watchdog is locked".into());
+        return Err("the Service watchdog is locked".into());
     }
     if !matches!(service::state(), service::Condition::Missing) {
         let exe = env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().to_string();
