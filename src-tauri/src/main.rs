@@ -6,6 +6,7 @@ mod block_page;
 mod bypass_tools;
 mod system_proxy;
 mod vpn_adapters;
+mod tor_listeners;
 #[allow(dead_code)]
 mod dns_rules;
 mod dns_runtime;
@@ -1459,6 +1460,24 @@ fn flag_system_proxy(app_clone: tauri::AppHandle) -> Result<bool, String> {
     Ok(false)
 }
 
+fn flag_tor_listener(app_clone: tauri::AppHandle) -> Result<bool, String> {
+    let own_exe = env::current_exe()
+        .ok()
+        .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    let Some((program, port)) = tor_listeners::find_tor_listener(&tor_listeners::RealListenerSource, &own_exe) else {
+        return Ok(false);
+    };
+    println!("flag path: tor-listener (process='{}', port={})", program, port);
+    let arguments = serde_json::json!({
+        "displayName": program,
+        "processName": program,
+        "code" : "vpn-or-tor-app"
+    });
+    let _ = show_overlay(&app_clone, arguments);
+    Ok(true)
+}
+
 fn flag_vpn_adapters(app_clone: tauri::AppHandle) -> Result<bool, String> {
     let active = vpn_adapters::active_vpn_adapters(&vpn_adapters::RealAdapterSource);
     let Some(adapter) = active.first() else {
@@ -1816,6 +1835,10 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
 
                 if !has_flagged && protection_on {
                     has_flagged = flag_bypass_tools(app_clone.clone(), running_snapshot.clone()).unwrap_or(false);
+                }
+
+                if !has_flagged && protection_on {
+                    has_flagged = flag_tor_listener(app_clone.clone()).unwrap_or(false);
                 }
 
                 if !has_flagged && protection_on {
