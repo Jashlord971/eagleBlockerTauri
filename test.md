@@ -86,3 +86,17 @@ Resolver code: `src-tauri/src/dns_sinkhole.rs`.
 Done by hand on this PC: all of 21 to 27 passed, with the rules removing themselves after 90 seconds.
 
 Still to check once wired in: the plain DNS rule must only be applied after the adapter DNS is set to allowed servers, or lookups stop. Removal must go through the delay. The DoH and VPN port lists need checking against provider documents.
+
+### Wiring (`dns_runtime.rs`), done by hand on this PC
+
+| # | Check | Result |
+|---|---|---|
+| 28 | Windows DNS set to the local resolver first and the family filter second, both address families, plus the system-wide rule | Passed |
+| 29 | Blocked site through the normal Windows DNS client | 127.0.0.1 and ::1, block page 403 shown |
+| 30 | 40 fresh blocked subdomains | All 40 answered by the local resolver (test 5) |
+| 31 | Site added to or removed from the block list | Applied within seconds |
+| 32 | Safe search on, then off | Brave and Yahoo changed as expected. Google and Bing not provable here, the family filter already forces them |
+| 33 | Resolver stopped while Windows still points at it | Lookups and web work through the family filter within a few seconds |
+| 34 | Original DNS restored | Static IPv4 1.1.1.1 and 8.8.8.8, IPv6 DHCP, 0 Eagle rules left |
+
+Not covered: the app's own turn-on and turn-off buttons and the delay, and the Windows lookup cache can make a safe-search change show late.

@@ -8,6 +8,7 @@ mod system_proxy;
 mod vpn_adapters;
 #[allow(dead_code)]
 mod dns_rules;
+mod dns_runtime;
 #[allow(dead_code)]
 mod dns_sinkhole;
 #[allow(dead_code)]
@@ -671,7 +672,9 @@ async fn turn_on_dns(is_strict: bool, app_handle: tauri::AppHandle) -> Result<()
         store_preference(DNS_BEFORE.to_string(), before, app_handle.clone())?;
     }
 
-    configure_safe_dns(&interface_name, is_strict).await.map_err(|e| {
+    let local = dns_runtime::start(is_strict, dns_source(&app_handle)?);
+    configure_safe_dns(&interface_name, is_strict, local).await.map_err(|e| {
+        dns_runtime::stop();
         eprintln!("turn_on_dns: configure_safe_dns failed: {}", e);
         let elow = e.to_lowercase();
         if elow.contains("elevation canceled") || elow.contains("canceled by the user") || elow.contains("operation was canceled") {
@@ -787,13 +790,38 @@ fn dns_command(family: &str, interface_name: &str, servers: &[String]) -> String
     commands.join(" && ")
 }
 
-fn safe_dns_command(interface_name: &str, is_strict: bool) -> String {
-    let (v4, v6) = if is_strict { (STRICT_DNS, STRICT_DNS_V6) } else { (LENIENT_DNS, LENIENT_DNS_V6) };
+fn safe_dns_command(interface_name: &str, is_strict: bool, local: dns_runtime::Local) -> String {
+    let (v4, v6) = dns_runtime::dns_servers(is_strict, local);
     format!(
         "{} && {}",
-        dns_command("ipv4", interface_name, &v4.map(String::from)),
-        dns_command("ipv6", interface_name, &v6.map(String::from))
+        dns_command("ipv4", interface_name, &v4),
+        dns_command("ipv6", interface_name, &v6)
     )
+}
+
+fn dns_source(app_handle: &tauri::AppHandle) -> Result<Arc<dyn dns_runtime::Source>, String> {
+    Ok(Arc::new(dns_runtime::FileSource {
+        block_data: get_app_file_path(app_handle, "blockData.json")?,
+        preferences: get_preferences_path(app_handle)?,
+    }))
+}
+
+fn start_local_dns_if_on(app_handle: tauri::AppHandle) {
+    thread::spawn(move || {
+        let Ok(path) = get_preferences_path(&app_handle) else { return };
+        let preferences = read_preferences_file(&path).unwrap_or_default();
+        if !preferences.get("enableProtectiveDNS").and_then(Value::as_bool).unwrap_or(false) {
+            return;
+        }
+        let is_strict = preferences.get(DNS_STRICT).and_then(Value::as_bool).unwrap_or(true);
+        match dns_source(&app_handle) {
+            Ok(source) => {
+                let local = dns_runtime::start(is_strict, source);
+                println!("start_local_dns_if_on: local resolver {:?}", local);
+            }
+            Err(e) => eprintln!("start_local_dns_if_on: {}", e),
+        }
+    });
 }
 
 fn recorded_servers(before: Option<&Value>, key: &str) -> Vec<String> {
@@ -842,6 +870,7 @@ async fn turn_off_dns(app_handle: tauri::AppHandle) -> Result<(), String> {
     );
     run_elevated_command(command).await?;
 
+    dns_runtime::stop();
     dns_cache_set(false);
     store_preference("enableProtectiveDNS".to_string(), Value::Bool(false), app_handle.clone())?;
     store_preference(DNS_UNLOCKED.to_string(), Value::Bool(false), app_handle.clone())?;
@@ -1010,12 +1039,13 @@ fn nrpt_command(servers: &[&str]) -> String {
     format!("powershell -NoProfile -NonInteractive -Command \"{script}\" && ipconfig /flushdns >nul")
 }
 
-async fn configure_safe_dns(interface_name: &str, is_strict: bool) -> Result<(), String> {
-    let (v4, v6) = if is_strict { (STRICT_DNS, STRICT_DNS_V6) } else { (LENIENT_DNS, LENIENT_DNS_V6) };
+async fn configure_safe_dns(interface_name: &str, is_strict: bool, local: dns_runtime::Local) -> Result<(), String> {
+    let (v4, v6) = dns_runtime::dns_servers(is_strict, local);
+    let servers: Vec<&str> = v4.iter().chain(v6.iter()).map(String::as_str).collect();
     let command = format!(
         "{} && {} && {}",
-        safe_dns_command(interface_name, is_strict),
-        nrpt_command(&[v4, v6].concat()),
+        safe_dns_command(interface_name, is_strict, local),
+        nrpt_command(&servers),
         secure_dns_off_command(r"HKLM\SOFTWARE\Policies")
     );
     println!("Command: {}", &command);
@@ -3600,6 +3630,7 @@ fn main() {
             let app_clone = app_handle.clone();
             enable_autostart(app_clone)?;
             ensure_service_running(app_handle.clone());
+            start_local_dns_if_on(app_handle.clone());
 
             if let Err(e) = reactivate_timers(&app_handle) {
                 eprintln!("reactivate_timers failed during setup: {}", e);
@@ -4336,12 +4367,26 @@ mod tests {
     #[test]
     fn both_address_families_are_filtered() {
         for (is_strict, v4, v6) in [(true, STRICT_DNS, STRICT_DNS_V6), (false, LENIENT_DNS, LENIENT_DNS_V6)] {
-            let command = safe_dns_command("Wi-Fi", is_strict);
+            let command = safe_dns_command("Wi-Fi", is_strict, dns_runtime::Local::default());
             for server in v4.iter().chain(v6.iter()) {
                 assert!(server.parse::<IpAddr>().is_ok());
                 assert!(command.contains(server));
             }
             assert!(command.contains("interface ipv6 set dns"));
+            assert!(!command.contains("127.0.0.1"));
+            assert!(!command.contains("::1 "));
+        }
+    }
+
+    #[test]
+    fn the_local_resolver_is_set_first_with_the_family_filter_after_it() {
+        for (is_strict, v4, v6) in [(true, STRICT_DNS, STRICT_DNS_V6), (false, LENIENT_DNS, LENIENT_DNS_V6)] {
+            let command = safe_dns_command("Wi-Fi", is_strict, dns_runtime::Local { v4: true, v6: true });
+            assert!(command.contains("set dns name=\"Wi-Fi\" static 127.0.0.1 primary"));
+            assert!(command.contains(&format!("add dns name=\"Wi-Fi\" {} index=2", v4[0])));
+            assert!(command.contains(&format!("add dns name=\"Wi-Fi\" {} index=3", v4[1])));
+            assert!(command.contains("static ::1 primary"));
+            assert!(command.contains(&format!("add dns name=\"Wi-Fi\" {} index=2", v6[0])));
         }
     }
 
