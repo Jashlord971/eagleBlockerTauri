@@ -129,3 +129,14 @@ Not tested, with reasons:
 | 9e | Nothing else changed | Startup entry identical before and after, hosts file untouched, test data folder removed |
 
 Not covered by this round: adding and removing a site from the app buttons, which edit the real hosts file with admin.
+
+### Built-in Tor and VPN domain list (`tor_vpn_domains.rs`), done by hand on this PC
+
+| # | Check | Result |
+|---|---|---|
+| 35 | Listed sites and subdomains, A and AAAA, through the live resolver | torproject.org, dist.torproject.org, www.nordvpn.com, api.mullvad.net, wireguard.com, tailscale.com and openvpn.net all answered with the sinkhole |
+| 36 | Look-alike names (mynordvpn.com, nordvpn.com.example.net, notorproject.org) | Not blocked |
+| 37 | The user's own list changed underneath | The built-in names stayed blocked while the user's sites were added and removed |
+| 38 | Block page for a built-in name | 403 Eagle Blocker page |
+
+The list is built in, always applied while the resolver runs, and cannot be removed from the app. It stops downloads and installs only, not a VPN or Tor that is already installed.

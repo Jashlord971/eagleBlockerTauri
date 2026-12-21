@@ -7,6 +7,7 @@ mod bypass_tools;
 mod system_proxy;
 mod vpn_adapters;
 mod tor_listeners;
+mod tor_vpn_domains;
 #[allow(dead_code)]
 mod dns_rules;
 mod dns_runtime;

@@ -41,6 +41,9 @@ pub fn snapshot(block_data: &Map<String, Value>, preferences: &Map<String, Value
 
 pub fn rules_for(snapshot: &Snapshot) -> Rules {
     let mut rules = Rules::default();
+    for domain in crate::tor_vpn_domains::DOMAINS {
+        rules.block(domain);
+    }
     for site in &snapshot.sites {
         rules.block(site);
     }
