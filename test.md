@@ -116,5 +116,16 @@ Not tested, with reasons:
 |---|---|---|
 | 7 | Safe search on Google and Bing | The family filter already forces both, so the resolver's effect cannot be seen. Brave and Yahoo were verified |
 | 8 | Safe search with the resolver down, hosts-file lines | Safe search is off in the real app on this PC, so the hosts file has no lines to check, and the test would have changed the real hosts file |
-| 9 | Turning off through the app's button and the delay | The service from the watchdog test is installed, and an isolated copy of the app would still read and write the service's saved settings by file name. Run it after that test install is removed |
 | 6 | Block page rendered in a browser through Windows DNS | Chrome and Edge refuse `example.*` names with ERR_BLOCKED_BY_CLIENT on this PC before connecting. The page was rendered earlier in Chrome by name, and curl through Windows DNS shows it |
+
+### App buttons and the delay, done by hand on this PC (separate build, isolated data folder, 10 second delay)
+
+| # | Check | Result |
+|---|---|---|
+| 9a | Turn on DNS protection from the app | Windows DNS set local resolver first, family filter second. The app itself held ports 53 and 80 on both address families. Lookups, block page and normal web all correct |
+| 9b | Turn off before the delay | Refused with "protective DNS is locked". Protection stayed on |
+| 9c | Delay runs | Protection stayed fully on during the countdown, then the setting unlocked |
+| 9d | Turn off after the delay | Original DNS restored (IPv4 static 1.1.1.1 and 8.8.8.8, IPv6 DHCP), no Eagle rules left, ports released, web works |
+| 9e | Nothing else changed | Startup entry identical before and after, hosts file untouched, test data folder removed |
+
+Not covered by this round: adding and removing a site from the app buttons, which edit the real hosts file with admin.
