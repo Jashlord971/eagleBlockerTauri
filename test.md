@@ -1,0 +1,70 @@
+# Local DNS: end-to-end test plan
+
+Run these by hand once the local DNS is wired in. None of them belong in unit tests, because they act on the real system.
+
+Resolver code: `src-tauri/src/dns_sinkhole.rs`.
+
+## Safety first (before any test that changes network settings)
+
+1. Save the current DNS settings of every adapter to a file (`Get-DnsClientServerAddress`, and the NRPT rules with `Get-DnsClientNrptRule`).
+2. Run the test.
+3. Restore the saved settings, even if the test fails halfway.
+4. Confirm normal internet works again before moving on.
+
+## Already done (resolver on its own, port 53, real family-filter servers)
+
+| Check | Result |
+|---|---|
+| Unit tests (12 for the resolver; 59 in the whole suite after the rebase) | Pass |
+| `wikipedia.org` through `127.0.0.1:53` | Resolved normally |
+| `deep.sub.example.com` (A) | `127.0.0.1` |
+| `x.example.com` (AAAA) | `::1` |
+| `www.google.com` | `216.239.38.120` (safe-search address) |
+| TCP lookup through the resolver | Pass |
+
+## Still to test
+
+### Easy (resolver alone)
+
+| # | Check | How | Expect |
+|---|---|---|---|
+| 1 | Re-run the live check after the rebase onto main | `cargo test live_check -- --ignored --nocapture` with `EAGLE_DNS_LIVE_BIND=127.0.0.1:53` | Passes |
+| 2 | Heavy load | Script sends a few thousand lookups, blocked and normal mixed | Every blocked name answers the sinkhole address, normal names resolve, no crash, sensible speed |
+
+### Medium (changes the Windows DNS setting; use the safety steps above)
+
+| # | Check | How | Expect |
+|---|---|---|---|
+| 3 | Windows really uses the resolver | Point the adapter DNS at `127.0.0.1` and `::1`, then `Resolve-DnsName` a blocked subdomain | Sinkhole address |
+| 4 | Fallback when the resolver is down | List the family filter as the second DNS server, stop the resolver, look up a normal name | Still resolves through the family filter |
+| 5 | Fallback leak | With the resolver up and two DNS servers set, look up a blocked name a few hundred times and count unblocked answers | Zero. If any leak, change how the fallback is set up |
+| 6 | Browser uses it | Open a blocked subdomain in Chrome and Edge (browser Secure DNS off) | Blocked page or a failed load |
+| 7 | Safe search | Search on Google, Bing, DuckDuckGo and Brave | Safe-search results |
+| 8 | Safe search with the resolver down | Stop the resolver, search again | The hosts-file lines still enforce it |
+| 9 | Turning off | Turn DNS protection off through the delay | Original adapter DNS restored, resolver stopped |
+
+### Blocked page (once built)
+
+| # | Check | Expect |
+|---|---|---|
+| 10 | `http://` blocked site | Eagle Blocker "blocked" page |
+| 11 | `https://` blocked site | Browser certificate warning, site still blocked |
+| 12 | Page cannot be used to reach the blocked site | No pass-through |
+
+### Needs the service (Taylor's area)
+
+| # | Check | Expect |
+|---|---|---|
+| 13 | Service claims port 53 exclusively at boot | Nothing else can bind it |
+| 14 | A non-Eagle program holds port 53 | DNS setting points at the family filter and "DNS is off" is flagged |
+| 15 | Resolver dies | Service restarts it and the flag clears |
+| 16 | Watchdog setting off | App still works with the family-filter fallback |
+| 17 | Docker, WSL, Hyper-V or internet sharing hold port 53 | Clear error, fallback to the family filter |
+
+### Known gaps to check at the end
+
+| # | Gap | Note |
+|---|---|---|
+| 18 | Apps with their own encrypted DNS, or DNS over TLS on port 853, skip the resolver | A firewall rule could cover part of it |
+| 19 | VPN and Tor traffic skips the resolver | Separate worry |
+| 20 | A newly plugged-in screen, Windows key and similar overlay gaps | Not DNS, tracked in the main worries table |
