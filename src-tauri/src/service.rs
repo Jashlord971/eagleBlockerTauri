@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::windows::io::{FromRawHandle, RawHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,9 +14,9 @@ use windows::core::{HSTRING, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE};
 use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows::Win32::Foundation::BOOL;
@@ -135,8 +135,10 @@ impl Server {
     }
 
     pub fn serve(self: &Arc<Self>, stop: &Arc<AtomicBool>) -> Result<(), String> {
+        let mut first = true;
         while !stop.load(Ordering::SeqCst) {
-            let pipe = create_pipe_instance(&self.pipe)?;
+            let pipe = create_pipe_instance(&self.pipe, first)?;
+            first = false;
             let connected = unsafe { ConnectNamedPipe(pipe, None) };
             let ready = match connected {
                 Ok(()) => true,
@@ -172,7 +174,15 @@ impl Server {
     }
 }
 
-fn create_pipe_instance(name: &str) -> Result<HANDLE, String> {
+fn pipe_open_mode(first: bool) -> FILE_FLAGS_AND_ATTRIBUTES {
+    if first {
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
+    } else {
+        PIPE_ACCESS_DUPLEX
+    }
+}
+
+fn create_pipe_instance(name: &str, first: bool) -> Result<HANDLE, String> {
     unsafe {
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
         ConvertStringSecurityDescriptorToSecurityDescriptorW(&HSTRING::from(PIPE_SECURITY), SDDL_REVISION_1, &mut descriptor, None)
@@ -184,7 +194,7 @@ fn create_pipe_instance(name: &str) -> Result<HANDLE, String> {
         };
         let pipe = CreateNamedPipeW(
             &HSTRING::from(name),
-            PIPE_ACCESS_DUPLEX,
+            pipe_open_mode(first),
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
             64 * 1024,
@@ -234,11 +244,33 @@ impl std::fmt::Display for ServiceError {
     }
 }
 
+pub fn server_trusted(pipe_server_pid: Option<u32>, service_pid: Option<u32>) -> bool {
+    match (pipe_server_pid, service_pid) {
+        (Some(server), Some(service)) => server != 0 && server == service,
+        _ => false,
+    }
+}
+
+fn pipe_server_pid(file: &fs::File) -> Option<u32> {
+    let mut pid = 0u32;
+    unsafe { GetNamedPipeServerProcessId(HANDLE(file.as_raw_handle()), &mut pid) }.ok()?;
+    Some(pid)
+}
+
+fn service_pid() -> Option<u32> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).ok()?;
+    let service = manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS).ok()?;
+    service.query_status().ok()?.process_id
+}
+
 pub fn request_at(pipe: &str, request: &Value) -> Result<Value, ServiceError> {
     let mut last = String::from("no attempt made");
     for _ in 0..6 {
         match fs::OpenOptions::new().read(true).write(true).open(pipe) {
             Ok(mut file) => {
+                if pipe == PIPE_NAME && !server_trusted(pipe_server_pid(&file), service_pid()) {
+                    return Err(ServiceError::Unreachable("the pipe is not served by the Eagle Blocker service".to_string()));
+                }
                 writeln!(file, "{request}").map_err(|e| ServiceError::Unreachable(e.to_string()))?;
                 let mut line = String::new();
                 BufReader::new(file).read_line(&mut line).map_err(|e| ServiceError::Unreachable(e.to_string()))?;
@@ -338,6 +370,15 @@ pub fn action_for(exe: &Path, state: &Condition, roots: &[String]) -> Option<(St
     }
 }
 
+const RESTART_ATTEMPTS: usize = 10;
+const RESTART_DELAY: Duration = Duration::from_secs(15);
+
+fn restart_actions() -> Vec<ServiceAction> {
+    (0..RESTART_ATTEMPTS)
+        .map(|_| ServiceAction { action_type: ServiceActionType::Restart, delay: RESTART_DELAY })
+        .collect()
+}
+
 pub fn install_service(exe: &Path) -> Result<(), String> {
     if !protected_install_path(exe) {
         return Err("the service can only be installed from a Program Files folder, which normal users cannot change".to_string());
@@ -359,13 +400,12 @@ pub fn install_service(exe: &Path) -> Result<(), String> {
     let service = manager
         .create_service(&info, ServiceAccess::START | ServiceAccess::CHANGE_CONFIG)
         .map_err(|e| format!("could not create the service: {e}"))?;
-    let restart = ServiceAction { action_type: ServiceActionType::Restart, delay: Duration::from_secs(1) };
     service
         .update_failure_actions(ServiceFailureActions {
             reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(86400)),
             reboot_msg: None,
             command: None,
-            actions: Some(vec![restart.clone(), restart.clone(), restart]),
+            actions: Some(restart_actions()),
         })
         .map_err(|e| format!("could not set the restart actions: {e}"))?;
     service.set_failure_actions_on_non_crash_failures(true).map_err(|e| format!("could not set failure handling: {e}"))?;
@@ -540,6 +580,7 @@ fn service_main(_args: Vec<OsString>) {
 
 fn run() -> Result<(), String> {
     let (stop_tx, stop_rx) = mpsc::channel();
+    let failure_tx = stop_tx.clone();
     let handler = move |control| match control {
         ServiceControl::Stop => {
             let _ = stop_tx.send(());
@@ -570,9 +611,16 @@ fn run() -> Result<(), String> {
     let exe_dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
     let server = Arc::new(Server::new(PIPE_NAME, &dir, exe_dir));
     let stop = Arc::new(AtomicBool::new(false));
+    let pipe_failed = Arc::new(AtomicBool::new(false));
     let worker = {
-        let (server, stop) = (Arc::clone(&server), Arc::clone(&stop));
-        thread::spawn(move || server.serve(&stop))
+        let (server, stop, pipe_failed) = (Arc::clone(&server), Arc::clone(&stop), Arc::clone(&pipe_failed));
+        thread::spawn(move || {
+            if let Err(e) = server.serve(&stop) {
+                let _ = fs::write(Path::new(TRUSTED_DIR).join("service-error.txt"), e);
+                pipe_failed.store(true, Ordering::SeqCst);
+                let _ = failure_tx.send(());
+            }
+        })
     };
 
     let watcher = std::env::current_exe().ok().map(|exe| {
@@ -586,7 +634,11 @@ fn run() -> Result<(), String> {
     if let Some(watcher) = watcher {
         let _ = watcher.join();
     }
-    status_handle.set_service_status(status(ServiceState::Stopped, ServiceControlAccept::empty())).map_err(|e| e.to_string())
+    let mut stopped = status(ServiceState::Stopped, ServiceControlAccept::empty());
+    if pipe_failed.load(Ordering::SeqCst) {
+        stopped.exit_code = ServiceExitCode::ServiceSpecific(1);
+    }
+    status_handle.set_service_status(stopped).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -696,6 +748,30 @@ mod tests {
         let nobody = FakeMachine::new(None, false);
         assert_eq!(relaunch_step(&nobody, exe, &mut None, now), None);
         assert!(nobody.launches.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_failed_service_is_restarted_ten_times_fifteen_seconds_apart() {
+        let actions = restart_actions();
+        assert_eq!(actions.len(), 10);
+        assert!(actions.iter().all(|action| action.delay == Duration::from_secs(15)));
+        assert!(actions.iter().all(|action| action.action_type == ServiceActionType::Restart));
+    }
+
+    #[test]
+    fn only_the_first_pipe_instance_is_flagged_as_first() {
+        assert_eq!(pipe_open_mode(true), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE);
+        assert_eq!(pipe_open_mode(false), PIPE_ACCESS_DUPLEX);
+    }
+
+    #[test]
+    fn the_app_only_trusts_a_pipe_served_by_the_service_process() {
+        assert!(server_trusted(Some(4242), Some(4242)));
+        assert!(!server_trusted(Some(4242), Some(1717)));
+        assert!(!server_trusted(None, Some(4242)));
+        assert!(!server_trusted(Some(4242), None));
+        assert!(!server_trusted(None, None));
+        assert!(!server_trusted(Some(0), Some(0)));
     }
 
     #[test]
