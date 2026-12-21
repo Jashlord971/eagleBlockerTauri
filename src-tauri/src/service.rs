@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 use windows::core::{HSTRING, PWSTR};
@@ -19,7 +19,14 @@ use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
-use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::Foundation::BOOL;
+use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId, WTSQueryUserToken};
+use windows::Win32::System::Threading::{
+    CreateProcessAsUserW, OpenProcess, QueryFullProcessImageNameW, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
+};
 use windows_service::define_windows_service;
 use windows_service::service::{
     ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept, ServiceErrorControl,
@@ -380,6 +387,145 @@ pub fn remove_trusted_data() {
     let _ = fs::remove_dir_all(TRUSTED_DIR);
 }
 
+const RELAUNCH_CHECK_MS: u64 = 500;
+const RELAUNCH_EVERY: Duration = Duration::from_secs(5);
+const RELAUNCH_COOLDOWN: Duration = Duration::from_secs(20);
+
+pub trait Machine {
+    fn user_session(&self) -> Option<u32>;
+    fn app_running(&self, exe: &Path, session: u32) -> bool;
+    fn launch(&self, exe: &Path, session: u32) -> Result<(), String>;
+}
+
+pub fn relaunch_session(app_running: bool, user_session: Option<u32>, since_last_launch: Option<Duration>) -> Option<u32> {
+    if app_running {
+        return None;
+    }
+    let session = user_session?;
+    if since_last_launch.is_some_and(|elapsed| elapsed < RELAUNCH_COOLDOWN) {
+        return None;
+    }
+    Some(session)
+}
+
+pub fn relaunch_step(machine: &dyn Machine, exe: &Path, last_launch: &mut Option<Instant>, now: Instant) -> Option<Result<(), String>> {
+    let session = machine.user_session();
+    let running = session.is_some_and(|session| machine.app_running(exe, session));
+    let since = last_launch.map(|launched| now.saturating_duration_since(launched));
+    let session = relaunch_session(running, session, since)?;
+    *last_launch = Some(now);
+    Some(machine.launch(exe, session))
+}
+
+struct RealMachine;
+
+impl Machine for RealMachine {
+    fn user_session(&self) -> Option<u32> {
+        let session = unsafe { WTSGetActiveConsoleSessionId() };
+        if session == u32::MAX {
+            return None;
+        }
+        let mut token = HANDLE::default();
+        unsafe { WTSQueryUserToken(session, &mut token) }.ok()?;
+        unsafe {
+            let _ = CloseHandle(token);
+        }
+        Some(session)
+    }
+
+    fn app_running(&self, exe: &Path, session: u32) -> bool {
+        let wanted = exe.to_string_lossy().to_lowercase();
+        let file_name = exe.file_name().map(|name| name.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else { return false };
+        let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut found = false;
+        let mut more = unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok();
+        while more && !found {
+            let name = String::from_utf16_lossy(&entry.szExeFile).trim_end_matches('\0').to_lowercase();
+            if name == file_name {
+                let mut process_session = 0u32;
+                let in_session = unsafe { ProcessIdToSessionId(entry.th32ProcessID, &mut process_session) }.is_ok() && process_session == session;
+                found = in_session && process_image_path(entry.th32ProcessID).is_some_and(|path| path.to_lowercase() == wanted);
+            }
+            more = unsafe { Process32NextW(snapshot, &mut entry) }.is_ok();
+        }
+        unsafe {
+            let _ = CloseHandle(snapshot);
+        }
+        found
+    }
+
+    fn launch(&self, exe: &Path, session: u32) -> Result<(), String> {
+        let mut token = HANDLE::default();
+        unsafe { WTSQueryUserToken(session, &mut token) }.map_err(|e| format!("could not get the user token: {e}"))?;
+        let mut environment = std::ptr::null_mut();
+        let have_environment = unsafe { CreateEnvironmentBlock(&mut environment, token, BOOL(0)) }.is_ok();
+        let mut command_line: Vec<u16> = format!("\"{}\"", exe.to_string_lossy()).encode_utf16().chain(std::iter::once(0)).collect();
+        let mut desktop: Vec<u16> = "winsta0\\default".encode_utf16().chain(std::iter::once(0)).collect();
+        let startup = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: PWSTR(desktop.as_mut_ptr()),
+            ..Default::default()
+        };
+        let mut process = PROCESS_INFORMATION::default();
+        let working_dir = HSTRING::from(exe.parent().map(|dir| dir.to_string_lossy().to_string()).unwrap_or_default());
+        let created = unsafe {
+            CreateProcessAsUserW(
+                token,
+                None,
+                PWSTR(command_line.as_mut_ptr()),
+                None,
+                None,
+                BOOL(0),
+                CREATE_UNICODE_ENVIRONMENT,
+                have_environment.then_some(environment as *const _),
+                &working_dir,
+                &startup,
+                &mut process,
+            )
+        };
+        unsafe {
+            if have_environment {
+                let _ = DestroyEnvironmentBlock(environment);
+            }
+            if created.is_ok() {
+                let _ = CloseHandle(process.hProcess);
+                let _ = CloseHandle(process.hThread);
+            }
+            let _ = CloseHandle(token);
+        }
+        created.map_err(|e| format!("could not start the app: {e}"))
+    }
+}
+
+fn process_image_path(pid: u32) -> Option<String> {
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buffer = [0u16; 1024];
+        let mut length = buffer.len() as u32;
+        let queried = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut length);
+        let _ = CloseHandle(process);
+        queried.ok()?;
+        Some(String::from_utf16_lossy(&buffer[..length as usize]))
+    }
+}
+
+fn watch_app(exe: PathBuf, stop: Arc<AtomicBool>) {
+    let machine = RealMachine;
+    let mut last_launch = None;
+    let mut next_check = Instant::now();
+    while !stop.load(Ordering::SeqCst) {
+        let now = Instant::now();
+        if now >= next_check {
+            if let Some(Err(e)) = relaunch_step(&machine, &exe, &mut last_launch, now) {
+                let _ = fs::write(Path::new(TRUSTED_DIR).join("relaunch-error.txt"), e);
+            }
+            next_check = now + RELAUNCH_EVERY;
+        }
+        thread::sleep(Duration::from_millis(RELAUNCH_CHECK_MS));
+    }
+}
+
 define_windows_service!(ffi_service_main, service_main);
 
 pub fn run_as_service() -> Result<(), String> {
@@ -429,9 +575,17 @@ fn run() -> Result<(), String> {
         thread::spawn(move || server.serve(&stop))
     };
 
+    let watcher = std::env::current_exe().ok().map(|exe| {
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || watch_app(exe, stop))
+    });
+
     let _ = stop_rx.recv();
     stop_server(PIPE_NAME, &stop);
     let _ = worker.join();
+    if let Some(watcher) = watcher {
+        let _ = watcher.join();
+    }
     status_handle.set_service_status(status(ServiceState::Stopped, ServiceControlAccept::empty())).map_err(|e| e.to_string())
 }
 
@@ -495,6 +649,76 @@ mod tests {
         assert_eq!(action_for(installed, &Condition::Running, &roots), None);
         assert_eq!(action_for(dev, &Condition::Missing, &roots), None);
         assert_eq!(action_for(dev, &Condition::Stopped, &roots), None);
+    }
+
+    struct FakeMachine {
+        session: Option<u32>,
+        running: bool,
+        launch_fails: bool,
+        launches: std::cell::RefCell<Vec<u32>>,
+    }
+
+    impl FakeMachine {
+        fn new(session: Option<u32>, running: bool) -> Self {
+            FakeMachine { session, running, launch_fails: false, launches: std::cell::RefCell::new(Vec::new()) }
+        }
+    }
+
+    impl Machine for FakeMachine {
+        fn user_session(&self) -> Option<u32> {
+            self.session
+        }
+
+        fn app_running(&self, _exe: &Path, _session: u32) -> bool {
+            self.running
+        }
+
+        fn launch(&self, _exe: &Path, session: u32) -> Result<(), String> {
+            self.launches.borrow_mut().push(session);
+            if self.launch_fails { Err("no".to_string()) } else { Ok(()) }
+        }
+    }
+
+    #[test]
+    fn the_app_is_relaunched_only_when_missing_and_a_user_is_logged_on() {
+        let exe = Path::new(r"C:\Program Files\EagleBlocker\eagleblocker.exe");
+        let now = Instant::now();
+
+        let missing = FakeMachine::new(Some(1), false);
+        let mut last = None;
+        assert_eq!(relaunch_step(&missing, exe, &mut last, now), Some(Ok(())));
+        assert_eq!(*missing.launches.borrow(), vec![1]);
+
+        let running = FakeMachine::new(Some(1), true);
+        assert_eq!(relaunch_step(&running, exe, &mut None, now), None);
+        assert!(running.launches.borrow().is_empty());
+
+        let nobody = FakeMachine::new(None, false);
+        assert_eq!(relaunch_step(&nobody, exe, &mut None, now), None);
+        assert!(nobody.launches.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_relaunch_waits_between_attempts() {
+        let exe = Path::new(r"C:\Program Files\EagleBlocker\eagleblocker.exe");
+        let start = Instant::now();
+        let machine = FakeMachine::new(Some(2), false);
+        let mut last = None;
+        assert!(relaunch_step(&machine, exe, &mut last, start).is_some());
+        assert!(relaunch_step(&machine, exe, &mut last, start + Duration::from_secs(5)).is_none());
+        assert!(relaunch_step(&machine, exe, &mut last, start + RELAUNCH_COOLDOWN).is_some());
+        assert_eq!(*machine.launches.borrow(), vec![2, 2]);
+    }
+
+    #[test]
+    fn a_failed_launch_is_reported_and_still_waits() {
+        let exe = Path::new(r"C:\Program Files\EagleBlocker\eagleblocker.exe");
+        let start = Instant::now();
+        let mut machine = FakeMachine::new(Some(1), false);
+        machine.launch_fails = true;
+        let mut last = None;
+        assert_eq!(relaunch_step(&machine, exe, &mut last, start), Some(Err("no".to_string())));
+        assert!(relaunch_step(&machine, exe, &mut last, start + Duration::from_secs(1)).is_none());
     }
 
     #[test]
