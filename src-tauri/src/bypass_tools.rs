@@ -12,8 +12,7 @@ pub const BYPASS_TOOLS: &[(&str, &[&str])] = &[
             "conjure-client.exe",
         ],
     ),
-    ("OpenVPN", &["openvpn.exe", "openvpn-gui.exe"]),
-    ("WireGuard", &["wireguard.exe", "wg.exe"]),
+    ("OpenVPN", &["openvpn-gui.exe"]),
     ("NordVPN", &["nordvpn.exe"]),
     ("ExpressVPN", &["expressvpn.exe"]),
     ("Proton VPN", &["protonvpn.exe", "protonvpn.client.exe"]),
@@ -75,6 +74,13 @@ mod tests {
     #[test]
     fn an_empty_process_list_finds_nothing() {
         assert_eq!(find_bypass_tool(&HashSet::new()), None);
+    }
+
+    #[test]
+    fn programs_that_also_run_as_system_services_are_not_listed() {
+        for name in ["wireguard.exe", "wg.exe", "openvpn.exe", "tailscaled.exe", "nordvpn-service.exe"] {
+            assert_eq!(find_bypass_tool(&running(&[name])), None, "{name}");
+        }
     }
 
     #[test]
