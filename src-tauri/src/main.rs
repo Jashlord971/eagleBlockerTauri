@@ -124,11 +124,13 @@ static KNOWN_BROWSERS: Lazy<HashSet<String>> = Lazy::new(|| {
     .map(|s| s.to_string())
     .collect::<HashSet<String>>()
 });
+const ALLOWED_BROWSER_PROCS: [&str; 3] = ["chrome.exe", "msedge.exe", "brave.exe"];
+
 static UNSUPPORTED_BROWSER_PROCS: Lazy<HashSet<String>> = Lazy::new(|| {
     KNOWN_BROWSERS
         .iter()
         .map(|b| b.to_lowercase())
-        .filter(|p| p != "chrome.exe" && p != "msedge.exe")
+        .filter(|p| !ALLOWED_BROWSER_PROCS.contains(&p.as_str()))
         .collect::<HashSet<String>>()
 });
 
@@ -1615,8 +1617,8 @@ fn unsupported_browsers(registered: Vec<(String, String)>) -> HashMap<String, St
     for name in UNSUPPORTED_BROWSER_PROCS.iter() {
         browsers.entry(name.clone()).or_insert_with(|| name.clone());
     }
-    for supported_or_generic in ["chrome.exe", "msedge.exe", "launcher.exe"] {
-        browsers.remove(supported_or_generic);
+    for allowed_or_generic in ALLOWED_BROWSER_PROCS.iter().copied().chain(["launcher.exe"]) {
+        browsers.remove(allowed_or_generic);
     }
     browsers
 }
@@ -4911,6 +4913,7 @@ mod tests {
             ("Unquoted", r"C:\Program Files\Some Browser\Some.exe -osint"),
             ("Google Chrome", r#""C:\Program Files\Google\Chrome\Application\chrome.exe""#),
             ("Generic", r#""C:\Generic\launcher.exe""#),
+            ("Brave", r#""C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe""#),
         ]
         .map(|(name, command)| (command.to_string(), Some(name.to_string())));
 
@@ -4921,6 +4924,8 @@ mod tests {
         assert!(found.contains_key("firefox.exe"));
         assert!(!found.contains_key("chrome.exe"));
         assert!(!found.contains_key("launcher.exe"));
+        assert!(!found.contains_key("brave.exe"));
+        assert!(!UNSUPPORTED_BROWSER_PROCS.contains("brave.exe"));
     }
 
     #[test]
