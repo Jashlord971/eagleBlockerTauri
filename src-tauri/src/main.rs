@@ -19,6 +19,7 @@ mod dns_sinkhole;
 mod firewall_rules;
 mod firewall_sync;
 mod service;
+mod vpn_extensions;
 
 use tauri::WindowEvent;
 use std::net::{IpAddr, TcpListener, ToSocketAddrs};
@@ -130,8 +131,9 @@ static UNSUPPORTED_BROWSER_PROCS: Lazy<HashSet<String>> = Lazy::new(|| {
         .collect::<HashSet<String>>()
 });
 
-static VPN_EXT_CACHE: Lazy<Mutex<Option<(Vec<serde_json::Value>, std::time::Instant)>>> = Lazy::new(|| Mutex::new(None));
-const VPN_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(90);
+static VPN_EXT_CACHE: Lazy<Mutex<Option<Vec<serde_json::Value>>>> = Lazy::new(|| Mutex::new(None));
+const VPN_SCAN_EVERY: std::time::Duration = std::time::Duration::from_secs(8);
+const VPN_SCAN_STEP: std::time::Duration = std::time::Duration::from_millis(100);
 
 static VPN_WORKER_HANDLE: Lazy<Mutex<Option<std::thread::JoinHandle<()>>>> = Lazy::new(|| Mutex::new(None));
 static VPN_WORKER_STOP: Lazy<Mutex<Option<Arc<AtomicBool>>>> = Lazy::new(|| Mutex::new(None));
@@ -1520,6 +1522,35 @@ fn is_overlay_label(window_label: &str) -> bool {
 }
 
 #[tauri::command]
+fn can_remove_vpn_extensions(window: tauri::Window) -> bool {
+    is_overlay_label(window.label()) && vpn_extensions::current_user_is_admin()
+}
+
+#[tauri::command]
+async fn remove_vpn_extensions(window: tauri::Window, process_name: String) -> Result<usize, String> {
+    let exe = {
+        let allowed = OVERLAY_PROCESSES.lock().map_err(|e| e.to_string())?;
+        closable_process(window.label(), &process_name, &allowed, &own_exe_name())?
+    };
+    if !vpn_extensions::current_user_is_admin() {
+        return Err("only an administrator can remove VPN extensions".to_string());
+    }
+    let browser = vpn_extensions::browser_for_process(&exe).ok_or("that browser is not supported")?;
+    let plan = vpn_extensions::plan_removal(
+        &get_vpn_extensions_cached(),
+        browser,
+        &vpn_extensions::RealSettingsRegistry,
+    )?;
+    if plan.extensions == 0 {
+        return Err("no VPN extensions were found to remove".to_string());
+    }
+    if let Some(command) = plan.command {
+        run_elevated_command(command).await?;
+    }
+    Ok(plan.extensions)
+}
+
+#[tauri::command]
 fn remove_system_proxy(window: tauri::Window) -> Result<bool, String> {
     if !is_overlay_label(window.label()) {
         return Err("only the overlay can remove the proxy".to_string());
@@ -1660,20 +1691,36 @@ fn flag_supported_browser_with_vpn_extension(app_clone: tauri::AppHandle, runnin
 
 fn vpn_cache_set(items: Vec<serde_json::Value>) {
     if let Ok(mut g) = VPN_EXT_CACHE.lock() {
-        *g = Some((items, std::time::Instant::now()));
+        *g = Some(items);
     }
 }
 
 fn get_vpn_extensions_cached() -> Vec<serde_json::Value> {
-    let now = std::time::Instant::now();
-    if let Ok(g) = VPN_EXT_CACHE.lock() {
-        if let Some((items, ts)) = g.as_ref() {
-            if now.duration_since(*ts) < VPN_CACHE_TTL {
-                return items.clone();
+    VPN_EXT_CACHE.lock().ok().and_then(|g| g.clone()).unwrap_or_default()
+}
+
+fn run_vpn_scans(
+    stop: &AtomicBool,
+    every: std::time::Duration,
+    scan: impl Fn() -> Result<Vec<serde_json::Value>, String>,
+    publish: impl Fn(Vec<serde_json::Value>),
+) {
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Ok(items) = scan() {
+            publish(items);
+        }
+        let mut waited = std::time::Duration::ZERO;
+        while waited < every {
+            if stop.load(Ordering::SeqCst) {
+                return;
             }
+            std::thread::sleep(VPN_SCAN_STEP);
+            waited += VPN_SCAN_STEP;
         }
     }
-    Vec::new()
 }
 
 fn start_vpn_detector_worker() {
@@ -1689,22 +1736,7 @@ fn start_vpn_detector_worker() {
     }
 
     let handle = std::thread::spawn(move || {
-        if let Ok(items) = detect_vpn_proxy_all_browsers() {
-            vpn_cache_set(items);
-        }
-        loop {
-            if stop.load(Ordering::SeqCst) {
-                break;
-            }
-            std::thread::sleep(VPN_CACHE_TTL);
-            if stop.load(Ordering::SeqCst) {
-                break;
-            }
-
-            if let Ok(items) = detect_vpn_proxy_all_browsers() {
-                vpn_cache_set(items);
-            }
-        }
+        run_vpn_scans(&stop, VPN_SCAN_EVERY, detect_vpn_proxy_all_browsers, vpn_cache_set);
     });
 
     if let Ok(mut gh) = VPN_WORKER_HANDLE.lock() {
@@ -1913,6 +1945,7 @@ fn extract_vpn_extension(manifest: &serde_json::Value, manifest_text: &str, mani
     }
 
     let ext_id = manifest_path.parent()
+        .and_then(|version_folder| version_folder.parent())
         .and_then(|p| p.file_name())
         .and_then(|n| n.to_str())
         .unwrap_or("Unknown")
@@ -2194,15 +2227,18 @@ fn closable_process(window_label: &str, process: &str, allowed: &HashSet<String>
     Ok(format!("{}.exe", base))
 }
 
-#[tauri::command]
-fn close_app(window: tauri::Window, process_name: String) -> Result<bool, String> {
-    let own_exe = env::current_exe()
+fn own_exe_name() -> String {
+    env::current_exe()
         .ok()
         .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn close_app(window: tauri::Window, process_name: String) -> Result<bool, String> {
     let target_exe = {
         let allowed = OVERLAY_PROCESSES.lock().map_err(|e| e.to_string())?;
-        closable_process(window.label(), &process_name, &allowed, &own_exe)?
+        closable_process(window.label(), &process_name, &allowed, &own_exe_name())?
     };
     std::thread::spawn(move || {
         let _ = run_hidden_output("taskkill", &["/F", "/IM", &target_exe]);
@@ -3811,6 +3847,8 @@ fn main() {
             close_app,
             remove_system_proxy,
             disconnect_vpn,
+            can_remove_vpn_extensions,
+            remove_vpn_extensions,
             get_block_data,
             add_blocked_apps,
             remove_blocked_app,
@@ -3842,6 +3880,141 @@ fn main() {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    fn scan_with(
+        results: Vec<Result<Vec<serde_json::Value>, String>>,
+        every: Duration,
+        run_for: Duration,
+    ) -> (usize, Vec<Vec<serde_json::Value>>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let published = Arc::new(Mutex::new(Vec::new()));
+        let results = Arc::new(Mutex::new(results));
+        let worker = {
+            let (stop, calls, published, results) = (stop.clone(), calls.clone(), published.clone(), results.clone());
+            thread::spawn(move || {
+                run_vpn_scans(
+                    &stop,
+                    every,
+                    || {
+                        let n = calls.fetch_add(1, Ordering::SeqCst);
+                        let list = results.lock().unwrap();
+                        list.get(n).or(list.last()).cloned().unwrap_or(Ok(Vec::new()))
+                    },
+                    |items| published.lock().unwrap().push(items),
+                );
+            })
+        };
+        thread::sleep(run_for);
+        stop.store(true, Ordering::SeqCst);
+        worker.join().unwrap();
+        let seen = published.lock().unwrap().clone();
+        (calls.load(Ordering::SeqCst), seen)
+    }
+
+    #[test]
+    fn a_new_vpn_extension_is_published_on_the_next_scan() {
+        let vpn = json!({"name": "VPN"});
+        let (calls, seen) = scan_with(
+            vec![Ok(vec![]), Ok(vec![vpn.clone()])],
+            Duration::from_millis(200),
+            Duration::from_millis(700),
+        );
+        assert!(calls >= 3, "scanned {calls} times");
+        assert_eq!(seen.first(), Some(&vec![]));
+        assert_eq!(seen.get(1), Some(&vec![vpn]));
+    }
+
+    #[test]
+    fn the_first_vpn_scan_runs_before_any_waiting() {
+        let (calls, seen) = scan_with(vec![Ok(vec![json!({"name": "VPN"})])], Duration::from_secs(30), Duration::from_millis(300));
+        assert_eq!(calls, 1);
+        assert_eq!(seen.len(), 1);
+    }
+
+    #[test]
+    fn a_failed_vpn_scan_publishes_nothing_so_the_last_result_stays() {
+        let vpn = json!({"name": "VPN"});
+        let (calls, seen) = scan_with(
+            vec![Ok(vec![vpn.clone()]), Err("read failed".to_string())],
+            Duration::from_millis(150),
+            Duration::from_millis(600),
+        );
+        assert!(calls >= 3);
+        assert_eq!(seen, vec![vec![vpn]]);
+    }
+
+    #[test]
+    fn the_vpn_scan_loop_stops_quickly_even_with_a_long_interval() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let stop = stop.clone();
+            thread::spawn(move || run_vpn_scans(&stop, Duration::from_secs(60), || Ok(Vec::new()), |_| {}))
+        };
+        thread::sleep(Duration::from_millis(250));
+        let started = Instant::now();
+        stop.store(true, Ordering::SeqCst);
+        worker.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    #[ignore]
+    fn live_a_new_vpn_extension_is_seen_within_seconds() {
+        let base = env::temp_dir().join(format!("eagle-vpn-scan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let previous = env::var_os("LOCALAPPDATA");
+        env::set_var("LOCALAPPDATA", &base);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen_at = Arc::new(Mutex::new(None::<Instant>));
+        let worker = {
+            let (stop, seen_at) = (stop.clone(), seen_at.clone());
+            thread::spawn(move || {
+                run_vpn_scans(&stop, VPN_SCAN_EVERY, detect_vpn_proxy_all_browsers, |items| {
+                    if !items.is_empty() {
+                        seen_at.lock().unwrap().get_or_insert_with(Instant::now);
+                    }
+                })
+            })
+        };
+
+        thread::sleep(Duration::from_millis(1300));
+        let folder = base.join(r"Microsoft\Edge\User Data\Default\Extensions\testvpnextension\1.0");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join("manifest.json"),
+            r#"{"name":"VPN","version":"1.0","permissions":["proxy","storage"]}"#,
+        )
+        .unwrap();
+        let written = Instant::now();
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while seen_at.lock().unwrap().is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        stop.store(true, Ordering::SeqCst);
+        worker.join().unwrap();
+        match previous {
+            Some(value) => env::set_var("LOCALAPPDATA", value),
+            None => env::remove_var("LOCALAPPDATA"),
+        }
+        let _ = fs::remove_dir_all(&base);
+
+        let seen = seen_at.lock().unwrap().expect("the extension was never seen");
+        let latency = seen.duration_since(written);
+        println!("detected {:.2}s after the extension appeared", latency.as_secs_f64());
+        assert!(latency < VPN_SCAN_EVERY + Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_published_vpn_scan_does_not_expire() {
+        vpn_cache_set(vec![json!({"name": "VPN"})]);
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(get_vpn_extensions_cached().len(), 1);
+        vpn_cache_set(Vec::new());
+    }
 
     #[test]
     fn stopping_vpn_worker_does_not_wait_for_it() {
@@ -4510,6 +4683,16 @@ mod tests {
         let found = vpn_extensions_in(&FakeProfileFiles(files), &root, "Chrome");
 
         assert_eq!(found.len(), 3);
+    }
+
+    #[test]
+    fn a_found_vpn_extension_reports_its_id_and_not_its_version_folder() {
+        let manifest = json!({ "name": "VPN", "version": "4.3.1", "permissions": ["proxy"] });
+        let path = PathBuf::from(r"User Data\Default\Extensions\dalhgafbhpdolibignjckpmiejgfddjp\4.3.1_0\manifest.json");
+
+        let found = extract_vpn_extension(&manifest, &manifest.to_string(), &path, "Edge").unwrap();
+
+        assert_eq!(found["id"], json!("dalhgafbhpdolibignjckpmiejgfddjp"));
     }
 
     #[test]

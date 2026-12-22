@@ -6,7 +6,44 @@ document.addEventListener('DOMContentLoaded', async () => {
     initializeCloseButton();
     setUpAppInfo();
     hideElement('hidden');
+    await initializeRemoveExtensionsButton();
 });
+
+async function initializeRemoveExtensionsButton(){
+    const removeButton = document.getElementById('removeExtBtn');
+    if(!removeButton || appInfo.code !== 'browser-with-vpn'){
+        return;
+    }
+
+    let allowed = false;
+    try{
+        allowed = await invoke('can_remove_vpn_extensions');
+    }
+    catch(error){
+        allowed = false;
+    }
+    if(!allowed){
+        return;
+    }
+
+    const paragraph = document.getElementById('warning-paragraph');
+    paragraph.textContent += " Or remove the VPN extensions from this browser, which also closes it.";
+    removeButton.style.display = 'inline-block';
+
+    removeButton.addEventListener('click', async () => {
+        removeButton.disabled = true;
+        removeButton.textContent = "Removing...";
+        try{
+            await invoke('remove_vpn_extensions', { processName: appInfo.processName });
+            removeButton.textContent = "Removed. Closing the browser...";
+            invoke('close_app', { processName: appInfo.processName });
+        }
+        catch(error){
+            removeButton.disabled = false;
+            removeButton.textContent = "Remove VPN Extensions";
+        }
+    });
+}
 
 function hideButton(){
     const closeButton = document.getElementById('closeBtn');
