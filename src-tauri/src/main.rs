@@ -66,6 +66,7 @@ const DNS_DIALOG_LABEL: &str = "dnsDialog";
 static DIALOG_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 static OVERLAY_PROCESSES: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| Mutex::new(HashSet::new()));
 static SHOWN_OVERLAY: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
+static PINNED_FLAG: Lazy<Mutex<Option<(String, String, String)>>> = Lazy::new(|| Mutex::new(None));
 const DEBUG_PORT_VARIABLE: &str = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
 const DELAY_TIMEOUT_KEY: &str = "delayTimeOutAtTimeOfChange";
 
@@ -1836,6 +1837,10 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
 
             if !has_flagged {
                 if protection_on {
+                    has_flagged = keep_pinned_flag(&app_clone, &running_snapshot);
+                }
+
+                if !has_flagged && protection_on {
                     has_flagged = flag_protected_apps(app_clone.clone(), running_snapshot.clone()).unwrap_or(false);
                 }
 
@@ -2277,11 +2282,53 @@ fn close_overlay_window(app_handle: tauri::AppHandle){
     if let Ok(mut shown) = SHOWN_OVERLAY.lock() {
         *shown = None;
     }
+    if let Ok(mut pinned) = PINNED_FLAG.lock() {
+        *pinned = None;
+    }
     OVERLAY_OPEN.store(false, Ordering::SeqCst);
 }
 
 fn overlay_page_changed(shown: Option<&str>, next: &str) -> bool {
     shown != Some(next)
+}
+
+fn pinned_flag_still_offending(
+    code: &str,
+    process: &str,
+    running: &HashSet<String>,
+    proxy_on: impl Fn() -> bool,
+    vpn_up: impl Fn() -> bool,
+) -> Option<bool> {
+    match code {
+        "protected-system-app" | "blocked-app" | "vpn-or-tor-app" => Some(process_matches_running(process, running)),
+        "system-proxy" => Some(proxy_on()),
+        "vpn-adapter" => Some(vpn_up()),
+        _ => None,
+    }
+}
+
+fn keep_pinned_flag(app_handle: &tauri::AppHandle, running: &HashSet<String>) -> bool {
+    use system_proxy::ProxyRegistry;
+    let Some((code, display, process)) = PINNED_FLAG.lock().ok().and_then(|pinned| pinned.clone()) else {
+        return false;
+    };
+    let still_offending = pinned_flag_still_offending(
+        &code,
+        &process,
+        running,
+        || system_proxy::proxy_in_use(&system_proxy::RealProxyRegistry.read()),
+        || service::installed() && !vpn_adapters::active_vpn_adapters(&vpn_adapters::RealAdapterSource).is_empty(),
+    );
+    if still_offending != Some(true) {
+        return false;
+    }
+    let arguments = serde_json::json!({
+        "displayName": display,
+        "processName": process,
+        "code": code
+    });
+    let _ = show_overlay(app_handle, arguments);
+    true
 }
 
 #[tauri::command]
@@ -3399,6 +3446,10 @@ fn show_overlay(app_handle: &tauri::AppHandle, arguments: serde_json::Value) -> 
         percent_encode(&process)
     );
 
+    if let Ok(mut pinned) = PINNED_FLAG.lock() {
+        *pinned = Some((code.clone(), display.clone(), process.clone()));
+    }
+
     let page_changed = match SHOWN_OVERLAY.lock() {
         Ok(mut shown) => {
             let changed = overlay_page_changed(shown.as_deref(), &url);
@@ -4325,6 +4376,38 @@ mod tests {
         assert!(overlay_page_changed(Some(openvpn), psiphon));
         assert!(overlay_page_changed(Some(psiphon), proxy));
         assert!(overlay_page_changed(Some(proxy), openvpn));
+    }
+
+    fn names(list: &[&str]) -> HashSet<String> {
+        list.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn a_program_flag_holds_while_its_program_runs() {
+        let running = names(&["explorer.exe", "openvpn-gui.exe"]);
+        for code in ["protected-system-app", "blocked-app", "vpn-or-tor-app"] {
+            assert_eq!(pinned_flag_still_offending(code, "openvpn-gui.exe", &running, || false, || false), Some(true));
+            assert_eq!(pinned_flag_still_offending(code, "OpenVPN-GUI", &running, || false, || false), Some(true));
+            assert_eq!(pinned_flag_still_offending(code, "psiphon3.exe", &running, || false, || false), Some(false));
+            assert_eq!(pinned_flag_still_offending(code, "", &running, || false, || false), Some(false));
+        }
+    }
+
+    #[test]
+    fn the_proxy_and_adapter_flags_hold_while_they_are_still_on() {
+        let running = names(&[]);
+        assert_eq!(pinned_flag_still_offending("system-proxy", "", &running, || true, || false), Some(true));
+        assert_eq!(pinned_flag_still_offending("system-proxy", "", &running, || false, || true), Some(false));
+        assert_eq!(pinned_flag_still_offending("vpn-adapter", "", &running, || false, || true), Some(true));
+        assert_eq!(pinned_flag_still_offending("vpn-adapter", "", &running, || true, || false), Some(false));
+    }
+
+    #[test]
+    fn flags_that_cannot_be_checked_again_are_never_held() {
+        let running = names(&["explorer.exe"]);
+        for code in ["uninstaller-window-detected", "dns-bypasser", "unsupported-browser", ""] {
+            assert_eq!(pinned_flag_still_offending(code, "explorer.exe", &running, || true, || true), None);
+        }
     }
 
     #[test]
