@@ -1,0 +1,22 @@
+{
+  "porn": {
+    "project": "The Block List Project",
+    "url": "https://raw.githubusercontent.com/blocklistproject/Lists/master/porn.txt",
+    "license": "Unlicense (repository), MIT (list header)"
+  },
+  "ads": {
+    "project": "The Block List Project",
+    "url": "https://raw.githubusercontent.com/blocklistproject/Lists/master/ads.txt",
+    "license": "Unlicense (repository), MIT (list header)"
+  },
+  "malware": {
+    "project": "The Block List Project",
+    "url": "https://raw.githubusercontent.com/blocklistproject/Lists/master/malware.txt",
+    "license": "Unlicense (repository), MIT (list header)"
+  },
+  "gambling": {
+    "project": "The Block List Project",
+    "url": "https://raw.githubusercontent.com/blocklistproject/Lists/master/gambling.txt",
+    "license": "Unlicense (repository), MIT (list header)"
+  }
+}

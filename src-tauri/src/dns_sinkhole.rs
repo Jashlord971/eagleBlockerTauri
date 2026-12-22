@@ -31,9 +31,18 @@ pub struct Rules {
     blocked: HashSet<String>,
     allowed: HashSet<String>,
     safe_search: HashMap<String, String>,
+    listed: Option<Arc<crate::bundled_lists::Lists>>,
 }
 
 impl Rules {
+    pub fn use_lists(&mut self, lists: Arc<crate::bundled_lists::Lists>) {
+        self.listed = Some(lists);
+    }
+
+    fn is_listed(&self, name: &str) -> bool {
+        name.contains('.') && self.listed.as_ref().map_or(false, |lists| lists.contains(name))
+    }
+
     pub fn normalise(name: &str) -> String {
         name.trim().trim_end_matches('.').to_lowercase()
     }
@@ -66,7 +75,7 @@ impl Rules {
             if self.allowed.contains(rest) {
                 break;
             }
-            if self.blocked.contains(rest) {
+            if self.blocked.contains(rest) || self.is_listed(rest) {
                 return Verdict::Block;
             }
             match rest.split_once('.') {
@@ -514,6 +523,53 @@ mod tests {
         assert_eq!(rules.verdict("docs.example.com"), Verdict::Forward);
         assert_eq!(rules.verdict("www.docs.example.com"), Verdict::Forward);
         assert_eq!(rules.verdict("other.example.com"), Verdict::Block);
+    }
+
+    fn listed(names: &[&str]) -> Rules {
+        use crate::bundled_lists::{HashedSet, Lists};
+        let mut rules = Rules::default();
+        rules.use_lists(Arc::new(Lists::new(vec![HashedSet::from_names(names.iter().copied())])));
+        rules
+    }
+
+    #[test]
+    fn a_listed_domain_blocks_itself_and_every_subdomain_but_not_its_parent() {
+        let rules = listed(&["bad.example.com"]);
+        for name in ["bad.example.com", "www.bad.example.com", "a.b.bad.example.com", "BAD.example.com."] {
+            assert_eq!(rules.verdict(name), Verdict::Block, "{name}");
+        }
+        for name in ["example.com", "good.example.com", "xbad.example.com", "bad.example.org", "com"] {
+            assert_eq!(rules.verdict(name), Verdict::Forward, "{name}");
+        }
+    }
+
+    #[test]
+    fn an_allowed_domain_beats_a_listed_one() {
+        let mut rules = listed(&["shop.example"]);
+        rules.allow("shop.example");
+        assert_eq!(rules.verdict("shop.example"), Verdict::Forward);
+        assert_eq!(rules.verdict("www.shop.example"), Verdict::Forward);
+        let mut narrower = listed(&["shop.example"]);
+        narrower.allow("help.shop.example");
+        assert_eq!(narrower.verdict("help.shop.example"), Verdict::Forward);
+        assert_eq!(narrower.verdict("pay.shop.example"), Verdict::Block);
+    }
+
+    #[test]
+    fn the_users_own_sites_and_the_lists_both_block_and_neither_hides_the_other() {
+        let mut rules = listed(&["listed.example"]);
+        rules.block("mine.example");
+        assert_eq!(rules.verdict("www.listed.example"), Verdict::Block);
+        assert_eq!(rules.verdict("www.mine.example"), Verdict::Block);
+        let without_mine = listed(&["listed.example"]);
+        assert_eq!(without_mine.verdict("www.listed.example"), Verdict::Block);
+        assert_eq!(without_mine.verdict("www.mine.example"), Verdict::Forward);
+    }
+
+    #[test]
+    fn a_resolver_without_lists_blocks_only_what_it_was_told() {
+        let rules = rules();
+        assert_eq!(rules.verdict("anything.example"), Verdict::Forward);
     }
 
     #[test]

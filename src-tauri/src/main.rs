@@ -3,6 +3,7 @@
 
 #[allow(dead_code)]
 mod block_page;
+mod bundled_lists;
 mod bypass_tools;
 mod system_proxy;
 mod vpn_adapters;

@@ -1,0 +1,46 @@
+{
+  "generated": "2026-12-22",
+  "hash": "fnv1a64-mixed",
+  "lists": {
+    "porn": {
+      "project": "The Block List Project",
+      "url": "https://raw.githubusercontent.com/blocklistproject/Lists/master/porn.txt",
+      "license": "Unlicense (repository), MIT (list header)",
+      "sourceSha256": "425590c37e3ea624fdf646b14ba661f8b8f38391686adcf02b73f8b2d74b0db1",
+      "sourceEntries": 953393,
+      "invalidLines": 0,
+      "entries": 937160,
+      "bytes": 7497280
+    },
+    "ads": {
+      "project": "The Block List Project",
+      "url": "https://raw.githubusercontent.com/blocklistproject/Lists/master/ads.txt",
+      "license": "Unlicense (repository), MIT (list header)",
+      "sourceSha256": "bf23271a8dab547e6aeff1940d1a4d1263940c92fc3a5d1e299779a3ca712692",
+      "sourceEntries": 235901,
+      "invalidLines": 0,
+      "entries": 145575,
+      "bytes": 1164600
+    },
+    "malware": {
+      "project": "The Block List Project",
+      "url": "https://raw.githubusercontent.com/blocklistproject/Lists/master/malware.txt",
+      "license": "Unlicense (repository), MIT (list header)",
+      "sourceSha256": "0b439fa1a71f1482eaf922321ee7c824beabebdd81173b68ead7e4ffa07e0115",
+      "sourceEntries": 2655820,
+      "invalidLines": 573,
+      "entries": 2443707,
+      "bytes": 19549656
+    },
+    "gambling": {
+      "project": "The Block List Project",
+      "url": "https://raw.githubusercontent.com/blocklistproject/Lists/master/gambling.txt",
+      "license": "Unlicense (repository), MIT (list header)",
+      "sourceSha256": "d583202e86eb80f8cb6311e65d10f36e472d921d7cac5ff18e98d7dd0b9cf439",
+      "sourceEntries": 342623,
+      "invalidLines": 0,
+      "entries": 342619,
+      "bytes": 2740952
+    }
+  }
+}

@@ -44,6 +44,10 @@ pub fn rules_for(snapshot: &Snapshot) -> Rules {
     for domain in crate::tor_vpn_domains::DOMAINS {
         rules.block(domain);
     }
+    rules.use_lists(crate::bundled_lists::bundled());
+    for domain in crate::bundled_lists::mixed_sites() {
+        rules.block(domain);
+    }
     for site in &snapshot.sites {
         rules.block(site);
     }
@@ -421,6 +425,40 @@ mod tests {
         assert_eq!(rules.verdict("example.com"), Verdict::Block);
         assert_eq!(rules.verdict("deep.sub.example.com"), Verdict::Block);
         assert_eq!(rules.verdict("example.org"), Verdict::Forward);
+    }
+
+    #[test]
+    fn the_bundled_lists_block_known_sites_in_every_category_with_no_user_sites_at_all() {
+        let rules = rules_for(&snapshot(&map(json!({ "blockedWebsites": [] })), &Map::new()));
+        for name in ["pornhub.com", "www.xvideos.com", "bet365.com", "www.draftkings.com", "pokerstars.com", "doubleclick.net", "adservice.google.com"] {
+            assert_eq!(rules.verdict(name), Verdict::Block, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_mixed_content_sites_and_their_subdomains_are_blocked() {
+        let rules = rules_for(&snapshot(&map(json!({ "blockedWebsites": [] })), &Map::new()));
+        for name in ["x.com", "twitter.com", "www.reddit.com", "old.reddit.com", "i.redd.it", "pbs.twimg.com", "mastodon.social", "tumblr.com"] {
+            assert_eq!(rules.verdict(name), Verdict::Block, "{name}");
+        }
+    }
+
+    #[test]
+    fn ordinary_sites_are_still_forwarded_with_the_bundled_lists_loaded() {
+        let rules = rules_for(&snapshot(&map(json!({ "blockedWebsites": [] })), &Map::new()));
+        for name in ["wikipedia.org", "en.wikipedia.org", "example.com", "github.com", "www.microsoft.com", "update.microsoft.com", "www.bbc.co.uk", "fonts.googleapis.com", "x.org", "reddit.org", "notx.com"] {
+            assert_eq!(rules.verdict(name), Verdict::Forward, "{name}");
+        }
+    }
+
+    #[test]
+    fn removing_a_site_the_user_added_never_unblocks_a_bundled_one() {
+        let with = rules_for(&snapshot(&map(json!({ "blockedWebsites": ["bet365.com", "mine.example"] })), &Map::new()));
+        let without = rules_for(&snapshot(&map(json!({ "blockedWebsites": [] })), &Map::new()));
+        assert_eq!(with.verdict("bet365.com"), Verdict::Block);
+        assert_eq!(without.verdict("bet365.com"), Verdict::Block);
+        assert_eq!(with.verdict("mine.example"), Verdict::Block);
+        assert_eq!(without.verdict("mine.example"), Verdict::Forward);
     }
 
     #[test]
