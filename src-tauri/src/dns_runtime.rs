@@ -113,11 +113,18 @@ pub fn refresh(resolver: &Resolver, source: &dyn Source, last: &mut Option<Snaps
 pub trait Stop: Send {
     fn stop(self: Box<Self>);
     fn alive(&self) -> bool;
+    #[cfg(test)]
+    fn crash(&self) {}
 }
 
 impl Stop for Server {
     fn stop(self: Box<Self>) {
         Server::stop(*self);
+    }
+
+    #[cfg(test)]
+    fn crash(&self) {
+        Server::crash(self)
     }
 
     fn alive(&self) -> bool {
@@ -178,6 +185,15 @@ impl Runtime {
 
     pub fn is_off(&self) -> bool {
         self.off
+    }
+
+    #[cfg(test)]
+    pub fn crash_resolver(&self) {
+        if let Some(running) = self.running.as_ref() {
+            if let Some(server) = running.servers.first() {
+                server.crash();
+            }
+        }
     }
 
     pub fn start(&mut self, is_strict: bool, source: Arc<dyn Source>) -> Local {
@@ -697,6 +713,54 @@ mod live {
             thread::sleep(Duration::from_millis(500));
         }
         println!("flag cleared after {:?}, off = {}", began.elapsed(), is_off());
+        assert!(!is_off());
+        stop();
+    }
+
+    #[test]
+    #[ignore]
+    fn live_a_crashed_resolver_is_restarted_and_answers_again() {
+        use crate::dns_sinkhole::build_query;
+        let dir = std::path::PathBuf::from(std::env::var("EAGLE_RT_DIR").expect("EAGLE_RT_DIR"));
+        let source: Arc<dyn Source> = Arc::new(FileSource {
+            block_data: dir.join("blockData.json"),
+            preferences: dir.join("savedPreferences.json"),
+        });
+        let ask = || -> bool {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.set_read_timeout(Some(Duration::from_millis(400))).unwrap();
+            if socket.send_to(&build_query(0x1234, "wikipedia.org", 1), "127.0.0.1:53").is_err() {
+                return false;
+            }
+            let mut buffer = [0u8; 512];
+            socket.recv_from(&mut buffer).is_ok()
+        };
+        let local = start(true, source);
+        println!("started: {:?}, answers: {}", local, ask());
+        assert!(ask());
+
+        RUNTIME.lock().unwrap().crash_resolver();
+        let crashed_at = std::time::Instant::now();
+        let mut down_seen = false;
+        while crashed_at.elapsed() < Duration::from_secs(2) {
+            if !ask() {
+                down_seen = true;
+                break;
+            }
+        }
+        println!("resolver seen down after the crash: {down_seen} ({:?})", crashed_at.elapsed());
+        assert!(down_seen);
+
+        let mut back_after = None;
+        while crashed_at.elapsed() < Duration::from_secs(20) {
+            if ask() {
+                back_after = Some(crashed_at.elapsed());
+                break;
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+        println!("answering again after {:?}, flag off = {}", back_after, is_off());
+        assert!(back_after.is_some());
         assert!(!is_off());
         stop();
     }

@@ -388,6 +388,11 @@ impl Server {
         self.threads.iter().all(|handle| !handle.is_finished())
     }
 
+    #[cfg(test)]
+    pub fn crash(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::SeqCst);
         for handle in self.threads.drain(..) {
