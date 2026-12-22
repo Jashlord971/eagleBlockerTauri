@@ -153,6 +153,70 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
+const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+
+fn ip_from_socket_address(address: *const windows::Win32::Networking::WinSock::SOCKADDR) -> Option<IpAddr> {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_IN, SOCKADDR_IN6};
+
+    if address.is_null() {
+        return None;
+    }
+    let family = unsafe { (*address).sa_family };
+    if family == AF_INET {
+        let entry = unsafe { &*(address as *const SOCKADDR_IN) };
+        let raw = unsafe { entry.sin_addr.S_un.S_addr };
+        Some(IpAddr::V4(Ipv4Addr::from(raw.to_ne_bytes())))
+    } else if family == AF_INET6 {
+        let entry = unsafe { &*(address as *const SOCKADDR_IN6) };
+        let bytes = unsafe { entry.sin6_addr.u.Byte };
+        Some(IpAddr::V6(Ipv6Addr::from(bytes)))
+    } else {
+        None
+    }
+}
+
+fn adapter_dns_servers() -> Option<Vec<IpAddr>> {
+    use windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST, GAA_FLAG_SKIP_UNICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows::Win32::Networking::WinSock::AF_UNSPEC;
+
+    let flags = GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
+    let mut size: u32 = 16 * 1024;
+    for _ in 0..4 {
+        let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+        let first = buffer.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH;
+        let result = unsafe { GetAdaptersAddresses(AF_UNSPEC.0 as u32, flags, None, Some(first), &mut size) };
+        if result == ERROR_BUFFER_OVERFLOW.0 {
+            continue;
+        }
+        if result != 0 {
+            return None;
+        }
+        let mut servers = BTreeSet::new();
+        let mut adapter = first as *const IP_ADAPTER_ADDRESSES_LH;
+        while !adapter.is_null() {
+            let entry = unsafe { &*adapter };
+            if entry.OperStatus == IfOperStatusUp && entry.IfType != IF_TYPE_SOFTWARE_LOOPBACK {
+                let mut dns = entry.FirstDnsServerAddress;
+                while !dns.is_null() {
+                    let server = unsafe { &*dns };
+                    if let Some(address) = ip_from_socket_address(server.Address.lpSockaddr) {
+                        servers.insert(address);
+                    }
+                    dns = server.Next;
+                }
+            }
+            adapter = entry.Next;
+        }
+        return Some(servers.into_iter().collect());
+    }
+    None
+}
+
 impl Machine for RealMachine {
     fn run_script(&self, script: &str) -> Result<(), String> {
         let output = powershell(script)?;
@@ -164,6 +228,9 @@ impl Machine for RealMachine {
     }
 
     fn dns_servers(&self) -> Vec<IpAddr> {
+        if let Some(servers) = adapter_dns_servers() {
+            return servers;
+        }
         let script = "Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | Get-DnsClientServerAddress | ForEach-Object { $_.ServerAddresses } | Sort-Object -Unique";
         match powershell(script) {
             Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
@@ -339,5 +406,61 @@ mod tests {
         assert_eq!(base64_encode(b"M"), "TQ==");
         let utf16: Vec<u8> = "a".encode_utf16().flat_map(|unit| unit.to_le_bytes()).collect();
         assert_eq!(base64_encode(&utf16), "YQA=");
+    }
+
+    #[test]
+    fn an_ipv4_socket_address_is_read_in_the_right_byte_order() {
+        use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR, SOCKADDR_IN};
+        let mut entry = SOCKADDR_IN::default();
+        entry.sin_family = AF_INET;
+        entry.sin_addr.S_un.S_addr = u32::from_ne_bytes([185, 228, 168, 168]);
+        let address = ip_from_socket_address(&entry as *const SOCKADDR_IN as *const SOCKADDR);
+        assert_eq!(address, Some("185.228.168.168".parse().unwrap()));
+    }
+
+    #[test]
+    fn an_ipv6_socket_address_is_read_in_the_right_byte_order() {
+        use windows::Win32::Networking::WinSock::{AF_INET6, SOCKADDR, SOCKADDR_IN6};
+        let expected: IpAddr = "2a0d:2a00:1::".parse().unwrap();
+        let IpAddr::V6(v6) = expected else { unreachable!() };
+        let mut entry = SOCKADDR_IN6::default();
+        entry.sin6_family = AF_INET6;
+        entry.sin6_addr.u.Byte = v6.octets();
+        let address = ip_from_socket_address(&entry as *const SOCKADDR_IN6 as *const SOCKADDR);
+        assert_eq!(address, Some(expected));
+    }
+
+    #[test]
+    fn a_missing_or_unknown_socket_address_is_ignored() {
+        use windows::Win32::Networking::WinSock::{SOCKADDR, SOCKADDR_IN};
+        assert_eq!(ip_from_socket_address(std::ptr::null()), None);
+        let entry = SOCKADDR_IN::default();
+        assert_eq!(ip_from_socket_address(&entry as *const SOCKADDR_IN as *const SOCKADDR), None);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_the_adapter_dns_read_matches_powershell_and_is_fast() {
+        let started = Instant::now();
+        let from_api = adapter_dns_servers().expect("the adapter list could not be read");
+        let api_time = started.elapsed();
+
+        let started = Instant::now();
+        let script = "Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | Get-DnsClientServerAddress | ForEach-Object { $_.ServerAddresses } | Sort-Object -Unique";
+        let output = powershell(script).expect("PowerShell did not run");
+        let mut from_powershell: Vec<IpAddr> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.trim().parse::<IpAddr>().ok())
+            .collect();
+        from_powershell.sort();
+        from_powershell.dedup();
+        let powershell_time = started.elapsed();
+
+        println!("api: {:?} in {:?}", from_api, api_time);
+        println!("powershell: {:?} in {:?}", from_powershell, powershell_time);
+        let real: Vec<&IpAddr> = from_api.iter().filter(|address| !is_site_local_placeholder(address)).collect();
+        let reference: Vec<&IpAddr> = from_powershell.iter().filter(|address| !is_site_local_placeholder(address)).collect();
+        assert_eq!(real, reference);
+        assert!(api_time < powershell_time);
     }
 }
