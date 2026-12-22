@@ -31,16 +31,33 @@ async function initializeRemoveExtensionsButton(){
     removeButton.style.display = 'inline-block';
 
     removeButton.addEventListener('click', async () => {
+        const loadingIcon = document.getElementById('loading');
+        const loadingText = document.getElementById('loadingText');
         removeButton.disabled = true;
         removeButton.textContent = "Removing...";
+        if(loadingText){
+            loadingText.textContent = "Removing VPN extensions, please wait...";
+        }
+        if(loadingIcon){
+            loadingIcon.style.display = 'block';
+        }
         try{
             await invoke('remove_vpn_extensions', { processName: appInfo.processName });
             removeButton.textContent = "Removed. Closing the browser...";
+            if(loadingText){
+                loadingText.textContent = "Closing the browser, please wait...";
+            }
             invoke('close_app', { processName: appInfo.processName });
         }
         catch(error){
             removeButton.disabled = false;
             removeButton.textContent = "Remove VPN Extensions";
+            if(loadingIcon){
+                loadingIcon.style.display = 'none';
+            }
+            if(loadingText){
+                loadingText.textContent = "Closing app, please wait...";
+            }
         }
     });
 }

@@ -1756,8 +1756,19 @@ fn stop_vpn_detector_worker() {
     }
 }
 
+fn confirmed_vpn_extensions(
+    cached: Vec<serde_json::Value>,
+    scan: impl FnOnce() -> Result<Vec<serde_json::Value>, String>,
+) -> Vec<serde_json::Value> {
+    if cached.is_empty() {
+        return cached;
+    }
+    scan().unwrap_or(cached)
+}
+
 fn flag_vpn_proxy(app_clone: tauri::AppHandle, running: HashSet<String>) -> Result<bool, String> {
-    let extensions = get_vpn_extensions_cached();
+    let extensions = confirmed_vpn_extensions(get_vpn_extensions_cached(), detect_vpn_proxy_all_browsers);
+    vpn_cache_set(extensions.clone());
     if extensions.is_empty() {
         return Ok(false);
     }
@@ -4683,6 +4694,32 @@ mod tests {
         let found = vpn_extensions_in(&FakeProfileFiles(files), &root, "Chrome");
 
         assert_eq!(found.len(), 3);
+    }
+
+    #[test]
+    fn a_vpn_extension_that_is_already_gone_is_not_flagged_from_the_old_scan() {
+        let cached = vec![json!({"name": "VPN"})];
+        assert!(confirmed_vpn_extensions(cached, || Ok(Vec::new())).is_empty());
+    }
+
+    #[test]
+    fn a_vpn_extension_that_is_still_there_stays_flagged() {
+        let still_there = vec![json!({"name": "VPN"})];
+        let confirmed = confirmed_vpn_extensions(still_there.clone(), || Ok(still_there.clone()));
+        assert_eq!(confirmed, still_there);
+    }
+
+    #[test]
+    fn nothing_is_rescanned_when_the_old_scan_found_nothing() {
+        let confirmed = confirmed_vpn_extensions(Vec::new(), || panic!("scanned without a reason"));
+        assert!(confirmed.is_empty());
+    }
+
+    #[test]
+    fn a_failed_rescan_keeps_the_old_result() {
+        let cached = vec![json!({"name": "VPN"})];
+        let confirmed = confirmed_vpn_extensions(cached.clone(), || Err("read failed".to_string()));
+        assert_eq!(confirmed, cached);
     }
 
     #[test]
