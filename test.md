@@ -168,3 +168,25 @@ Sources read: developers.cloudflare.com/1.1.1.1/ip-addresses, docs.quad9.net/ser
 | 49 | IPsec uses ESP (IP protocol 50) without UDP in some setups. Many work VPNs use UDP 500 and 4500 | Not added. Blocking 500 and 4500 already also cuts company IPsec VPNs, which the user should know about |
 
 The lists are correct for what the providers publish. They are not complete: a provider not listed, a private DoH server, or a VPN on port 443 still gets through.
+
+### Service, firewall rules and local resolver together, done by hand on this PC (December 2026)
+
+Setup: test service installed from a copy in `C:\Program Files\EagleBlockerWatchdogTest`, the app run from the same copy with its own data folder and its own web view profile, then the app's own commands used for every turn-on and turn-off. Delay set to 10 seconds. Every admin prompt accepted by the user.
+
+| # | Check | Result |
+|---|---|---|
+| 50 | Turn on Protective DNS with the service installed | Passed. Windows DNS became 127.0.0.1 then the family filter, the app held UDP and TCP 53 and 80 on 127.0.0.1 and ::1, and the service created the 6 DNS rules (plain DNS, DoT, DoQ, DoH) within 8 seconds. The service accepted 127.0.0.1 as a ready DNS server |
+| 51 | System lookups while it runs | Passed. example.org resolved, en.wikipedia.org answered 127.0.0.1, the block page answered 403, ordinary web gave 200 |
+| 52 | Raw UDP 53 straight to other resolvers | Passed. 9.9.9.9, 1.1.1.1 and 8.8.8.8 got no answer. The family filter 185.228.168.168 and 127.0.0.1 answered. The PowerShell lookup with a chosen server wrongly showed answers from the blocked ones, so only the raw socket result counts |
+| 53 | TCP 53, DoT 853 and DoH 443 to listed addresses (9.9.9.9, 1.1.1.1, 9.9.9.11, 8.8.8.8, 9.9.9.10, 94.140.14.140, 1.1.1.2) | Passed. All refused |
+| 54 | Another program binding 127.0.0.1:53, UDP and TCP, while the app holds it | Passed. Refused both times |
+| 55 | Turn on Settings and App Protection | Passed. The 4 Tor and VPN rules appeared within 3 seconds, 10 rules in total |
+| 56 | Tor and VPN rules against the router (192.168.1.1) | TCP 9001, 9030, 1194 and 1723 refused by the firewall. TCP 9002, 9031 and 8081 reached the router and were refused by it, so the rule is limited to the listed ports. The UDP ports could not be told apart because the router sends no reply for any UDP port, listed or not |
+| 57 | DoH to addresses that are not in the list: 104.16.248.249, 162.159.61.4, 146.112.41.5, 45.90.28.0 | Open, as expected. The DoH host names (dns.google, cloudflare-dns.com, dns.quad9.net) did not resolve through the family filter, so an app that finds them by name fails, and only an app with a built-in address gets through |
+| 58 | Turn off DNS before the delay | Passed. Refused with "protective DNS is locked", all 10 rules stayed |
+| 59 | Turn off DNS after the delay | Passed. The 6 DNS rules were removed within 5 seconds and the 4 Tor and VPN rules stayed. Windows DNS went back to static 1.1.1.1 and 8.8.8.8 with IPv6 on DHCP, ports 53 and 80 were released, and web still worked |
+| 60 | While the delay ran, rules and the blocked name | Passed. All 10 rules stayed and the blocked name still answered 127.0.0.1 |
+| 61 | Turn off Settings and App Protection, before and after the delay | Passed. Refused with "locked" before, the 4 rules held during the delay, and 0 rules left after. No startup entry or scheduled task existed, so the cleanup step ran nothing and the real startup entry was untouched |
+| 62 | Remove the service and check the PC | Passed. No service, 0 rules, no `C:\ProgramData\EagleBlocker`, no test folder, no Eagle scheduled task, nothing listening on 53 or 80, no test variable in the user environment, hosts file hash unchanged |
+
+Not covered here: a real browser using its own DoH, Docker, WSL or Hyper-V holding the port, several adapters, an IPv6-only network, a real VPN client, and the turn-off through the app window instead of the command.
