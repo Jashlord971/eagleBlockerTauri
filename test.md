@@ -153,3 +153,18 @@ Run by a subagent, not by me. I checked the end state myself: hosts file hash id
 | 43 | Nothing else changed | Hosts file identical to its backup afterwards (same hash), startup entry unchanged, no service installed, test data folder removed |
 
 Note: the app wrote autoStart into the isolated settings on start. The system startup entry stayed the same.
+
+### Firewall lists checked against the providers' own pages (December 2026)
+
+Sources read: developers.cloudflare.com/1.1.1.1/ip-addresses, docs.quad9.net/services, adguard-dns.io/kb/general/dns-providers, cisco.com Umbrella DoH article 224705 and umbrella.cisco.com/doh-help, developers.google.com/speed/public-dns, support.torproject.org and the tor(1) manual (tor 0.4.9), plus VPN vendor pages (NordVPN, Surfshark, CyberGhost, Windscribe, ExpressVPN, SpeedGuide).
+
+| # | Finding | Action |
+|---|---|---|
+| 44 | Resolver addresses for Cloudflare, Google, Quad9, OpenDNS and AdGuard were right, but the other published variants were missing: Cloudflare malware and families, Quad9 10, 11 and 12, AdGuard unfiltered and family, and OpenDNS IPv6 | Added. The list is now 24 IPv4 and 24 IPv6 addresses, with a test that every published address is present and none repeats |
+| 45 | The app's own family filters (CleanBrowsing and OpenDNS FamilyShield) are not in the provider list | Test added so they can never be blocked by it |
+| 46 | DoH host names resolve to addresses the providers do not publish as resolver addresses: cloudflare-dns.com 104.16.248.249 and 104.16.249.249, mozilla.cloudflare-dns.com 162.159.61.4 and 172.64.41.4, chrome.cloudflare-dns.com 162.159.61.3 and 172.64.41.3, doh.umbrella.com 146.112.41.5 | Not added. Seen only in a lookup on this PC, and the Cloudflare ones sit in shared address space, so blocking them could also block other sites. Needs the user's decision |
+| 47 | Tor ports 9001 and 9030 are example values in Tor's sample config. The daemon's own defaults for ORPort and DirPort are 0 | Kept. They catch relays that use the conventional ports. Tor clients can reach relays on any port, so this rule is partial |
+| 48 | VPN ports: OpenVPN UDP and TCP 1194, WireGuard UDP 51820 (the common choice, not an official default), IKE UDP 500, IPsec NAT traversal UDP 4500, L2TP UDP 1701, PPTP TCP 1723 and GRE 47 | Confirmed. Some vendors list L2TP on TCP 1701 too, which is not standard |
+| 49 | IPsec uses ESP (IP protocol 50) without UDP in some setups. Many work VPNs use UDP 500 and 4500 | Not added. Blocking 500 and 4500 already also cuts company IPsec VPNs, which the user should know about |
+
+The lists are correct for what the providers publish. They are not complete: a provider not listed, a private DoH server, or a VPN on port 443 still gets through.
