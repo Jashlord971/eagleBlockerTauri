@@ -142,6 +142,8 @@ The list is built in, always applied while the resolver runs, and cannot be remo
 
 ### Add and remove a site from the app, done by hand on this PC (separate build of 01061f3, isolated data folder, 10 second delay)
 
+Run by a subagent, not by me. I checked the end state myself: hosts file hash identical to the original, no leftover test lines, no service, no app process, test data folder removed, startup entry unchanged. The in-app steps below are from the subagent's report and I did not watch them.
+
 | # | Check | Result |
 |---|---|---|
 | 39 | Add a site | Admin prompt, hosts gained the site and its www line, block data and get_block_data list it. A second add made no new lines |
