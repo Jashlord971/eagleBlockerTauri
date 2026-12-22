@@ -64,6 +64,7 @@ const CONFIRM_DIALOG_LABEL: &str = "confirmDialog";
 const DNS_DIALOG_LABEL: &str = "dnsDialog";
 static DIALOG_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 static OVERLAY_PROCESSES: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| Mutex::new(HashSet::new()));
+static SHOWN_OVERLAY: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
 const DEBUG_PORT_VARIABLE: &str = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
 const DELAY_TIMEOUT_KEY: &str = "delayTimeOutAtTimeOfChange";
 
@@ -2272,7 +2273,14 @@ fn close_overlay_window(app_handle: tauri::AppHandle){
     if let Ok(mut processes) = OVERLAY_PROCESSES.lock() {
         processes.clear();
     }
+    if let Ok(mut shown) = SHOWN_OVERLAY.lock() {
+        *shown = None;
+    }
     OVERLAY_OPEN.store(false, Ordering::SeqCst);
+}
+
+fn overlay_page_changed(shown: Option<&str>, next: &str) -> bool {
+    shown != Some(next)
 }
 
 #[tauri::command]
@@ -3390,6 +3398,15 @@ fn show_overlay(app_handle: &tauri::AppHandle, arguments: serde_json::Value) -> 
         percent_encode(&process)
     );
 
+    let page_changed = match SHOWN_OVERLAY.lock() {
+        Ok(mut shown) => {
+            let changed = overlay_page_changed(shown.as_deref(), &url);
+            *shown = Some(url.clone());
+            changed
+        }
+        Err(_) => false,
+    };
+
     let monitors = app_handle
         .get_window("main")
         .and_then(|main| main.available_monitors().ok())
@@ -3398,6 +3415,11 @@ fn show_overlay(app_handle: &tauri::AppHandle, arguments: serde_json::Value) -> 
     for index in 0..monitors.len().max(1) {
         let label = overlay_label(index);
         if let Some(win) = app_handle.get_window(&label) {
+            if page_changed {
+                if let Ok(target) = serde_json::to_string(&url) {
+                    let _ = win.eval(&format!("window.location.replace({target})"));
+                }
+            }
             let _ = win.unminimize();
             let _ = win.show();
             let _ = win.set_always_on_top(true);
@@ -4289,6 +4311,19 @@ mod tests {
         let mut without_protection = prefs_with(Some(true), Some(false));
         without_protection.insert(WATCHDOG_KEY.to_string(), Value::Bool(false));
         assert!(!service_wanted(&without_protection));
+    }
+
+    #[test]
+    fn an_open_overlay_is_pointed_at_the_page_only_when_the_flag_changes() {
+        let openvpn = "overlayWindow.html?code=vpn-or-tor-app&displayName=OpenVPN&processName=openvpn-gui.exe";
+        let psiphon = "overlayWindow.html?code=vpn-or-tor-app&displayName=Psiphon&processName=psiphon3.exe";
+        let proxy = "overlayWindow.html?code=system-proxy&displayName=&processName=";
+
+        assert!(overlay_page_changed(None, openvpn));
+        assert!(!overlay_page_changed(Some(openvpn), openvpn));
+        assert!(overlay_page_changed(Some(openvpn), psiphon));
+        assert!(overlay_page_changed(Some(psiphon), proxy));
+        assert!(overlay_page_changed(Some(proxy), openvpn));
     }
 
     #[test]
