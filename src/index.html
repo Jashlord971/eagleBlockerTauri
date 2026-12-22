@@ -225,6 +225,19 @@
         </label>
     </div>
 
+    <div class="pref-row">
+        <div class="label-text" style="display: flex; align-items: center; justify-content: space-between; gap: 12px;">
+            <span>Protection via screen capture</span>
+            <button type="button" id="screenCaptureButton" class="row-button is-hidden"></button>
+        </div>
+        <div class="timer-icon is-hidden" id="timer-screenCaptureProtection" data-description="Is undergoing a delay change. Tap switch to see details.">⏱️</div>
+        <div class="info-icon" data-description="Uses screen capture to check what is on your screen and detects adult content when it is viewed. The check runs on this PC, and the captured images are never saved or sent anywhere.">💡</div>
+        <label class="switch">
+            <input type="checkbox" id="screenCaptureProtection">
+            <span class="slider"></span>
+        </label>
+    </div>
+
 </div>
 
 <script src="mainConfig.js"></script>

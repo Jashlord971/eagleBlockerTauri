@@ -18,6 +18,7 @@ mod dns_sinkhole;
 #[allow(dead_code)]
 mod firewall_rules;
 mod firewall_sync;
+mod screen_guard;
 mod service;
 mod vpn_extensions;
 
@@ -180,6 +181,10 @@ const DNS_LENIENT_UNLOCKED: &str = "dnsLenientUnlocked";
 const SETTINGS_UNLOCKED: &str = "settingsUnlocked";
 const WATCHDOG_KEY: &str = "watchdogService";
 const WATCHDOG_UNLOCKED: &str = "watchdogUnlocked";
+const SCREEN_KEY: &str = "screenCaptureProtection";
+const SCREEN_UNLOCKED: &str = "screenCaptureUnlocked";
+const SCREEN_SCAN_INTERVAL: Duration = Duration::from_secs(3);
+const SCREEN_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
 const DNS_LENIENT_REQUEST: &str = "dnsLenient";
 const DNS_STRICT: &str = "dnsStrict";
 const DNS_BEFORE: &str = "dnsBefore";
@@ -262,12 +267,15 @@ fn apply_preference(preferences: &mut Map<String, Value>, key: &str, value: Valu
     if key == WATCHDOG_KEY && value == Value::Bool(true) {
         preferences.insert(WATCHDOG_UNLOCKED.to_string(), Value::Bool(false));
     }
+    if key == SCREEN_KEY && value == Value::Bool(true) {
+        preferences.insert(SCREEN_UNLOCKED.to_string(), Value::Bool(false));
+    }
     preferences.insert(key.to_string(), value);
 }
 
 fn ui_may_save(current_delay: u64, key: &str, value: &Value) -> bool {
     match key {
-        "enableProtectiveDNS" | "enforceSafeSearch" | "blockSettingsSwitch" | "overlayRestrictedContent" | WATCHDOG_KEY => {
+        "enableProtectiveDNS" | "enforceSafeSearch" | "blockSettingsSwitch" | "overlayRestrictedContent" | WATCHDOG_KEY | SCREEN_KEY => {
             *value == Value::Bool(true)
         }
         DELAY_SETTINGS => value.as_u64().is_some_and(|delay| delay > current_delay),
@@ -346,7 +354,7 @@ fn settings_while_service_is_down(path: &PathBuf, mut local: Map<String, Value>)
         local.insert("blockSettingsSwitch".to_string(), Value::Bool(true));
         local.insert(WATCHDOG_KEY.to_string(), Value::Bool(true));
         local.insert(DELAY_UNLOCKED.to_string(), Value::Bool(false));
-        for key in ["enforceSafeSearch", "enableProtectiveDNS", DNS_LENIENT_REQUEST, "blockSettingsSwitch", WATCHDOG_KEY] {
+        for key in ["enforceSafeSearch", "enableProtectiveDNS", DNS_LENIENT_REQUEST, "blockSettingsSwitch", WATCHDOG_KEY, SCREEN_KEY] {
             if let Some(flag) = unlock_flag(key) {
                 local.insert(flag.to_string(), Value::Bool(false));
             }
@@ -1916,7 +1924,7 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
                 }
             }
 
-            if has_flagged == false {
+            if has_flagged == false && !screen_guard::flagged() {
                 close_overlay_window(app_clone.clone());
             }
 
@@ -1935,6 +1943,91 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
     }
 
     Ok(true)
+}
+
+fn show_screen_overlay(app_handle: &tauri::AppHandle) {
+    let arguments = serde_json::json!({
+        "displayName": "",
+        "processName": screen_guard::offender().unwrap_or_default(),
+        "code": screen_guard::OVERLAY_CODE
+    });
+    let _ = show_overlay(app_handle, arguments);
+}
+
+fn start_screen_guard(app_handle: tauri::AppHandle) {
+    thread::spawn(move || {
+        let mut judge: Option<screen_guard::ModelJudge> = None;
+        let mut watcher = screen_guard::Watcher::default();
+        loop {
+            thread::sleep(if watcher.suspects() { SCREEN_RECHECK_INTERVAL } else { SCREEN_SCAN_INTERVAL });
+
+            if !read_preferences_for_key(&app_handle, SCREEN_KEY).unwrap_or(false) {
+                if screen_guard::flagged() {
+                    screen_guard::clear();
+                    close_overlay_window(app_handle.clone());
+                }
+                judge = None;
+                watcher = screen_guard::Watcher::default();
+                continue;
+            }
+
+            if screen_guard::flagged() {
+                if !OVERLAY_OPEN.load(Ordering::SeqCst) {
+                    show_screen_overlay(&app_handle);
+                }
+                continue;
+            }
+
+            if judge.is_none() {
+                match screen_guard::ModelJudge::load() {
+                    Ok(loaded) => judge = Some(loaded),
+                    Err(e) => eprintln!("screen guard: the model could not be loaded: {}", e),
+                }
+            }
+            let Some(judge) = judge.as_mut() else { continue };
+
+            let frames = screen_guard::desktop::frames();
+            match watcher.check(judge, &frames) {
+                Ok(Some(hit)) => {
+                    let found = screen_guard::desktop::program_showing(&frames[hit.monitor], hit.area);
+                    screen_guard::flag(screen_guard::closable_app(found, &own_exe_name()));
+                    watcher = screen_guard::Watcher::default();
+                    show_screen_overlay(&app_handle);
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("screen guard: scan failed: {}", e),
+            }
+        }
+    });
+}
+
+#[tauri::command]
+fn close_flagged_app(window: tauri::Window, app_handle: tauri::AppHandle) -> Result<(), String> {
+    if !is_overlay_label(window.label()) {
+        return Err("only the overlay can close the flagged app".to_string());
+    }
+    let target = screen_guard::offender().unwrap_or_default();
+    thread::spawn(move || {
+        let closed = !target.is_empty()
+            && run_hidden_output("taskkill", &["/F", "/IM", &target]).is_ok_and(|output| output.status.success());
+        close_overlay_window(app_handle);
+        thread::sleep(Duration::from_millis(500));
+        if !closed {
+            screen_guard::desktop::minimize_all_windows();
+        }
+        thread::sleep(Duration::from_secs(1));
+        screen_guard::clear();
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn turn_off_screen_protection(app_handle: tauri::AppHandle) -> Result<(), String> {
+    if !read_preference(SCREEN_UNLOCKED.to_string(), app_handle.clone())? {
+        return Err("Protection via screen capture is locked".to_string());
+    }
+    store_preference(SCREEN_KEY.to_string(), Value::Bool(false), app_handle.clone())?;
+    store_preference(SCREEN_UNLOCKED.to_string(), Value::Bool(false), app_handle)
 }
 
 fn protection_is_on(prefs: &Map<String, Value>) -> bool {
@@ -2678,6 +2771,7 @@ fn unlock_flag(setting_id: &str) -> Option<&'static str> {
         DNS_LENIENT_REQUEST => Some(DNS_LENIENT_UNLOCKED),
         "blockSettingsSwitch" => Some(SETTINGS_UNLOCKED),
         WATCHDOG_KEY => Some(WATCHDOG_UNLOCKED),
+        SCREEN_KEY => Some(SCREEN_UNLOCKED),
         _ => None,
     }
 }
@@ -3797,6 +3891,7 @@ fn main() {
             enable_autostart(app_clone)?;
             ensure_service_running(app_handle.clone());
             start_local_dns_if_on(app_handle.clone());
+            start_screen_guard(app_handle.clone());
 
             if let Err(e) = reactivate_timers(&app_handle) {
                 eprintln!("reactivate_timers failed during setup: {}", e);
@@ -3881,7 +3976,9 @@ fn main() {
             close_confirmation_dialog,
             open_dialog,
             get_block_data_for_block_websites,
-            activate_app_and_settings_protection
+            activate_app_and_settings_protection,
+            close_flagged_app,
+            turn_off_screen_protection
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

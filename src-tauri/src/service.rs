@@ -47,11 +47,12 @@ const MAX_REQUEST_BYTES: u64 = 16 * 1024 * 1024;
 const PIPE_SECURITY: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)";
 const PROTECTION_KEY: &str = "blockSettingsSwitch";
 const UNLOCKED_KEY: &str = "settingsUnlocked";
-const PROTECTED_SWITCHES: [(&str, &str); 4] = [
+const PROTECTED_SWITCHES: [(&str, &str); 5] = [
     (PROTECTION_KEY, UNLOCKED_KEY),
     ("enableProtectiveDNS", "dnsUnlocked"),
     ("enforceSafeSearch", "safeSearchUnlocked"),
     ("watchdogService", "watchdogUnlocked"),
+    ("screenCaptureProtection", "screenCaptureUnlocked"),
 ];
 const BLOCK_LISTS: [(&str, &str); 2] = [
     ("blockedApps", "allowedForUnblockApps"),

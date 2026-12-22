@@ -10,7 +10,8 @@ const KEYS = [
     "enableProtectiveDNS",
     'blockSettingsSwitch',
     "enforceSafeSearch",
-    'watchdogService'
+    'watchdogService',
+    'screenCaptureProtection'
 ];
 
 function initTooltips() {
@@ -69,6 +70,7 @@ function init(){
     initializeSettingsAndAppProtection();
     initializeSafeSearchProtection();
     initializeWatchdog();
+    initializeScreenCaptureProtection();
     listenForRefresh();
     listenForTimerUpdate();
     initTooltips();
@@ -346,6 +348,40 @@ async function initializeWatchdog(){
                     console.log(error);
                     watchdogSwitch.checked = false;
                 });
+        }
+    });
+}
+
+async function initializeScreenCaptureProtection(){
+    const key = 'screenCaptureProtection';
+    const screenSwitch = document.getElementById(key);
+    if(!screenSwitch){
+        return;
+    }
+
+    screenSwitch.checked = await getPreference(key);
+
+    const turnOffScreenProtection = () => invoke('turn_off_screen_protection')
+        .then(() => window.location.reload())
+        .catch(error => console.log(error));
+
+    if(await getPreference('screenCaptureUnlocked')){
+        showRowButton('screenCaptureButton', 'Remove lock', turnOffScreenProtection);
+    }
+
+    screenSwitch.addEventListener('change', async () => {
+        if(await getPreference('screenCaptureUnlocked')){
+            screenSwitch.checked = true;
+            void turnOffScreenProtection();
+            return;
+        }
+
+        if(await getPreference(key)){
+            screenSwitch.checked = true;
+            openConfirmationDialog(key);
+        }
+        else{
+            saveSharedPreference(key);
         }
     });
 }

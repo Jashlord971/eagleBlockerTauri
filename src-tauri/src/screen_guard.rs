@@ -1,0 +1,487 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex};
+
+use tract_onnx::prelude::*;
+
+const MODEL_BYTES: &[u8] = include_bytes!("../models/image-safety.onnx");
+const SIDE: usize = 224;
+const NSFW_INDEX: usize = 1;
+const THRESHOLD: f32 = 0.8;
+const HITS_NEEDED: u32 = 2;
+const TILE_PERCENT: usize = 60;
+
+pub const OVERLAY_CODE: &str = "adult-content";
+
+const NEVER_CLOSED: [&str; 9] = [
+    "explorer.exe",
+    "applicationframehost.exe",
+    "dwm.exe",
+    "shellexperiencehost.exe",
+    "startmenuexperiencehost.exe",
+    "searchhost.exe",
+    "textinputhost.exe",
+    "lockapp.exe",
+    "msedgewebview2.exe",
+];
+
+static FLAGGED: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn flagged() -> bool {
+    offender().is_some()
+}
+
+pub fn offender() -> Option<String> {
+    FLAGGED.lock().ok().and_then(|flagged| flagged.clone())
+}
+
+pub fn flag(app: String) {
+    if let Ok(mut flagged) = FLAGGED.lock() {
+        *flagged = Some(app);
+    }
+}
+
+pub fn clear() {
+    if let Ok(mut flagged) = FLAGGED.lock() {
+        *flagged = None;
+    }
+}
+
+pub fn closable_app(found: Option<String>, own_exe: &str) -> String {
+    found
+        .map(|name| name.to_lowercase())
+        .filter(|name| !name.eq_ignore_ascii_case(own_exe) && !NEVER_CLOSED.contains(&name.as_str()))
+        .unwrap_or_default()
+}
+
+pub fn most_common(names: &[String]) -> Option<String> {
+    names
+        .iter()
+        .max_by_key(|name| names.iter().filter(|other| other == name).count())
+        .cloned()
+}
+
+#[derive(Clone)]
+pub struct Frame {
+    pub left: i32,
+    pub top: i32,
+    pub width: usize,
+    pub height: usize,
+    pub rgb: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Area {
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub height: usize,
+}
+
+fn starts(length: usize, side: usize) -> Vec<usize> {
+    let spare = length.saturating_sub(side);
+    if spare == 0 {
+        return vec![0];
+    }
+    let steps = spare.div_ceil(side);
+    (0..=steps).map(|step| spare * step / steps).collect()
+}
+
+pub fn areas(width: usize, height: usize) -> Vec<Area> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let whole = Area { x: 0, y: 0, width, height };
+    let side = (width.min(height) * TILE_PERCENT / 100).max(1);
+    let mut found = vec![whole];
+    for y in starts(height, side) {
+        for x in starts(width, side) {
+            found.push(Area { x, y, width: side, height: side });
+        }
+    }
+    found
+}
+
+pub fn model_input(frame: &Frame, area: Area) -> Vec<f32> {
+    let mut input = vec![0.0f32; 3 * SIDE * SIDE];
+    for row in 0..SIDE {
+        let top = area.y + row * area.height / SIDE;
+        let bottom = (area.y + (row + 1) * area.height / SIDE).max(top + 1);
+        for column in 0..SIDE {
+            let left = area.x + column * area.width / SIDE;
+            let right = (area.x + (column + 1) * area.width / SIDE).max(left + 1);
+            let mut sum = [0u32; 3];
+            for y in top..bottom {
+                for pixel in frame.rgb[(y * frame.width + left) * 3..(y * frame.width + right) * 3].chunks_exact(3) {
+                    for channel in 0..3 {
+                        sum[channel] += u32::from(pixel[channel]);
+                    }
+                }
+            }
+            let count = ((bottom - top) * (right - left)) as f32;
+            for channel in 0..3 {
+                input[channel * SIDE * SIDE + row * SIDE + column] = sum[channel] as f32 / count;
+            }
+        }
+    }
+    input
+}
+
+pub trait Judge {
+    fn adult_score(&mut self, frame: &Frame, area: Area) -> Result<f32, String>;
+}
+
+pub struct ModelJudge {
+    model: Arc<TypedRunnableModel>,
+}
+
+impl ModelJudge {
+    pub fn load() -> Result<Self, String> {
+        let model = tract_onnx::onnx()
+            .with_ignore_output_shapes(true)
+            .with_ignore_value_info(true)
+            .model_for_read(&mut std::io::Cursor::new(MODEL_BYTES))
+            .and_then(|model| model.with_input_fact(0, f32::fact([1, 3, SIDE, SIDE]).into()))
+            .and_then(|model| model.into_optimized())
+            .and_then(|model| model.into_runnable())
+            .map_err(|e| format!("{e:#}"))?;
+        Ok(Self { model })
+    }
+}
+
+impl Judge for ModelJudge {
+    fn adult_score(&mut self, frame: &Frame, area: Area) -> Result<f32, String> {
+        let input = Tensor::from_shape(&[1, 3, SIDE, SIDE], &model_input(frame, area)).map_err(|e| e.to_string())?;
+        let outputs = self.model.run(tvec!(input.into())).map_err(|e| e.to_string())?;
+        let scores = outputs[0].to_plain_array_view::<f32>().map_err(|e| e.to_string())?;
+        scores.iter().nth(NSFW_INDEX).copied().ok_or_else(|| "the model gave no score".to_string())
+    }
+}
+
+fn fingerprint(frames: &[Frame]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for frame in frames {
+        (frame.width, frame.height).hash(&mut hasher);
+        frame.rgb.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hit {
+    pub monitor: usize,
+    pub area: Area,
+}
+
+fn find_adult_content(judge: &mut dyn Judge, frames: &[Frame]) -> Result<Option<Hit>, String> {
+    for (monitor, frame) in frames.iter().enumerate() {
+        let mut whole = None;
+        let mut section: Option<(f32, Area)> = None;
+        for (index, area) in areas(frame.width, frame.height).into_iter().enumerate() {
+            let score = judge.adult_score(frame, area)?;
+            if score < THRESHOLD {
+                continue;
+            }
+            if index == 0 {
+                whole = Some(area);
+            } else if section.is_none_or(|(best, _)| score > best) {
+                section = Some((score, area));
+            }
+        }
+        if let Some(area) = section.map(|(_, area)| area).or(whole) {
+            return Ok(Some(Hit { monitor, area }));
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Default)]
+pub struct Watcher {
+    hits: u32,
+    clean: Option<u64>,
+}
+
+impl Watcher {
+    pub fn check(&mut self, judge: &mut dyn Judge, frames: &[Frame]) -> Result<Option<Hit>, String> {
+        let seen = fingerprint(frames);
+        if self.clean == Some(seen) {
+            return Ok(None);
+        }
+        let found = find_adult_content(judge, frames)?;
+        if found.is_some() {
+            self.hits += 1;
+            self.clean = None;
+        } else {
+            self.hits = 0;
+            self.clean = Some(seen);
+        }
+        Ok(found.filter(|_| self.hits >= HITS_NEEDED))
+    }
+
+    pub fn suspects(&self) -> bool {
+        self.hits > 0
+    }
+}
+
+#[cfg(windows)]
+pub mod desktop {
+    use super::{most_common, Area, Frame};
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT, RECT};
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, WindowFromPoint, GA_ROOT,
+    };
+    use windows::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
+        GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HDC,
+        HMONITOR, SRCCOPY,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+        VK_LWIN, VK_M,
+    };
+
+    unsafe extern "system" fn collect(_: HMONITOR, _: HDC, rect: *mut RECT, found: LPARAM) -> BOOL {
+        let found = &mut *(found.0 as *mut Vec<RECT>);
+        found.push(*rect);
+        true.into()
+    }
+
+    fn monitors() -> Vec<RECT> {
+        let mut found: Vec<RECT> = Vec::new();
+        unsafe {
+            let _ = EnumDisplayMonitors(HDC::default(), None, Some(collect), LPARAM(&mut found as *mut _ as isize));
+        }
+        found
+    }
+
+    fn capture(area: RECT) -> Result<Frame, String> {
+        let width = area.right - area.left;
+        let height = area.bottom - area.top;
+        if width <= 0 || height <= 0 {
+            return Err("empty monitor".to_string());
+        }
+        let mut bgra = vec![0u8; width as usize * height as usize * 4];
+        let copied = unsafe {
+            let screen = GetDC(None);
+            let memory = CreateCompatibleDC(screen);
+            let bitmap = CreateCompatibleBitmap(screen, width, height);
+            let previous = SelectObject(memory, bitmap);
+            let drawn = BitBlt(memory, 0, 0, width, height, screen, area.left, area.top, SRCCOPY | CAPTUREBLT);
+            SelectObject(memory, previous);
+            let mut info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let lines = GetDIBits(
+                memory,
+                bitmap,
+                0,
+                height as u32,
+                Some(bgra.as_mut_ptr().cast()),
+                &mut info,
+                DIB_RGB_COLORS,
+            );
+            let _ = DeleteObject(bitmap);
+            let _ = DeleteDC(memory);
+            ReleaseDC(None, screen);
+            drawn.is_ok() && lines == height
+        };
+        if !copied {
+            return Err("the screen could not be captured".to_string());
+        }
+        let rgb = bgra.chunks_exact(4).flat_map(|pixel| [pixel[2], pixel[1], pixel[0]]).collect();
+        Ok(Frame { left: area.left, top: area.top, width: width as usize, height: height as usize, rgb })
+    }
+
+    fn program_of(window: HWND) -> Option<String> {
+        let mut id = 0u32;
+        let mut path = [0u16; 1024];
+        let mut length = path.len() as u32;
+        unsafe {
+            GetWindowThreadProcessId(window, Some(&mut id));
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id).ok()?;
+            let named = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut length);
+            let _ = CloseHandle(process);
+            named.ok()?;
+        }
+        let path = String::from_utf16_lossy(&path[..length as usize]);
+        path.rsplit('\\').next().map(str::to_string)
+    }
+
+    fn active_program_on(frame: &Frame) -> Option<String> {
+        let mut rect = RECT::default();
+        let window = unsafe { GetForegroundWindow() };
+        unsafe { GetWindowRect(window, &mut rect) }.ok()?;
+        let x = (rect.left + rect.right) / 2 - frame.left;
+        let y = (rect.top + rect.bottom) / 2 - frame.top;
+        let on_monitor = (0..frame.width as i32).contains(&x) && (0..frame.height as i32).contains(&y);
+        on_monitor.then(|| program_of(window)).flatten()
+    }
+
+    pub fn program_showing(frame: &Frame, area: Area) -> Option<String> {
+        if area.width == frame.width && area.height == frame.height {
+            if let Some(active) = active_program_on(frame) {
+                return Some(active);
+            }
+        }
+        let mut names = Vec::new();
+        for row in 1..6 {
+            for column in 1..6 {
+                let point = POINT {
+                    x: frame.left + (area.x + area.width * column / 6) as i32,
+                    y: frame.top + (area.y + area.height * row / 6) as i32,
+                };
+                let window = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
+                names.extend(program_of(window));
+            }
+        }
+        most_common(&names)
+    }
+
+    pub fn frames() -> Vec<Frame> {
+        monitors().into_iter().filter_map(|area| capture(area).ok()).collect()
+    }
+
+    fn key(code: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: code, dwFlags: flags, ..Default::default() } },
+        }
+    }
+
+    pub fn minimize_all_windows() {
+        let presses = [
+            key(VK_LWIN, KEYBD_EVENT_FLAGS(0)),
+            key(VK_M, KEYBD_EVENT_FLAGS(0)),
+            key(VK_M, KEYEVENTF_KEYUP),
+            key(VK_LWIN, KEYEVENTF_KEYUP),
+        ];
+        unsafe {
+            SendInput(&presses, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FakeJudge {
+        score: f32,
+        calls: usize,
+    }
+
+    impl Judge for FakeJudge {
+        fn adult_score(&mut self, _: &Frame, _: Area) -> Result<f32, String> {
+            self.calls += 1;
+            Ok(self.score)
+        }
+    }
+
+    fn frame(width: usize, height: usize, shade: u8) -> Frame {
+        Frame { left: 0, top: 0, width, height, rgb: vec![shade; width * height * 3] }
+    }
+
+    struct SectionJudge;
+
+    impl Judge for SectionJudge {
+        fn adult_score(&mut self, frame: &Frame, area: Area) -> Result<f32, String> {
+            let corner = area.x + area.width == frame.width && area.y + area.height == frame.height;
+            Ok(if area.width == frame.width { 0.85 } else if corner { 0.99 } else { 0.1 })
+        }
+    }
+
+    #[test]
+    fn the_strongest_section_is_reported_over_the_whole_screen() {
+        let found = find_adult_content(&mut SectionJudge, &[frame(100, 100, 1)]).unwrap().unwrap();
+        assert_eq!(found, Hit { monitor: 0, area: Area { x: 40, y: 40, width: 60, height: 60 } });
+    }
+
+    #[test]
+    fn windows_parts_and_the_app_itself_are_never_closed() {
+        let own = "eagleblocker.exe";
+        assert_eq!(closable_app(Some("Chrome.exe".into()), own), "chrome.exe");
+        assert_eq!(closable_app(Some("Explorer.EXE".into()), own), "");
+        assert_eq!(closable_app(Some("EagleBlocker.exe".into()), own), "");
+        assert_eq!(closable_app(None, own), "");
+    }
+
+    #[test]
+    fn the_program_under_most_points_is_chosen() {
+        let names: Vec<String> = ["a.exe", "b.exe", "b.exe"].map(String::from).to_vec();
+        assert_eq!(most_common(&names), Some("b.exe".to_string()));
+        assert_eq!(most_common(&[]), None);
+    }
+
+    #[test]
+    fn the_areas_cover_the_whole_screen_and_stay_inside_it() {
+        let found = areas(1920, 1080);
+        assert_eq!(found[0], Area { x: 0, y: 0, width: 1920, height: 1080 });
+        assert!(found[1..].iter().all(|a| a.x + a.width <= 1920 && a.y + a.height <= 1080));
+        assert!(found[1..].iter().any(|a| a.x + a.width == 1920 && a.y + a.height == 1080));
+        assert_eq!(found.len(), 7);
+        assert!(areas(0, 1080).is_empty());
+    }
+
+    #[test]
+    fn shrinking_averages_the_pixels_and_keeps_channels_apart() {
+        let mut picture = frame(448, 448, 0);
+        for pixel in picture.rgb.chunks_exact_mut(3) {
+            pixel[0] = 200;
+            pixel[2] = 40;
+        }
+        let input = model_input(&picture, Area { x: 0, y: 0, width: 448, height: 448 });
+        assert_eq!(input[0], 200.0);
+        assert_eq!(input[SIDE * SIDE], 0.0);
+        assert_eq!(input[2 * SIDE * SIDE], 40.0);
+    }
+
+    #[test]
+    fn a_picture_smaller_than_the_model_input_is_stretched() {
+        let input = model_input(&frame(10, 10, 9), Area { x: 0, y: 0, width: 10, height: 10 });
+        assert!(input.iter().all(|value| *value == 9.0));
+    }
+
+    #[test]
+    fn content_is_flagged_only_after_it_is_seen_twice() {
+        let mut judge = FakeJudge { score: 0.95, calls: 0 };
+        let mut watcher = Watcher::default();
+        let screen = [frame(100, 100, 1)];
+        assert_eq!(watcher.check(&mut judge, &screen), Ok(None));
+        assert!(watcher.suspects());
+        assert!(watcher.check(&mut judge, &screen).unwrap().is_some());
+    }
+
+    #[test]
+    fn an_unchanged_clean_screen_is_not_scored_again() {
+        let mut judge = FakeJudge { score: 0.1, calls: 0 };
+        let mut watcher = Watcher::default();
+        let screen = [frame(100, 100, 1)];
+        assert_eq!(watcher.check(&mut judge, &screen), Ok(None));
+        let after_first = judge.calls;
+        assert_eq!(watcher.check(&mut judge, &screen), Ok(None));
+        assert_eq!(judge.calls, after_first);
+        assert_eq!(watcher.check(&mut judge, &[frame(100, 100, 2)]), Ok(None));
+        assert!(judge.calls > after_first);
+    }
+
+    #[test]
+    fn the_bundled_model_loads_and_passes_a_blank_screen() {
+        let mut judge = ModelJudge::load().unwrap();
+        let blank = frame(320, 240, 255);
+        let score = judge.adult_score(&blank, areas(320, 240)[0]).unwrap();
+        assert!((0.0..THRESHOLD).contains(&score), "score was {score}");
+    }
+}

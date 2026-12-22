@@ -175,6 +175,16 @@ function setUpAppInfo(){
                 "We noticed a supported browser with a vpn extension running. " +
                 "For your safety, please close the browser to allow this overlay to close automatically.";
     }
+    else if(code === "adult-content"){
+        const found = appInfo.processName;
+        paragraph.textContent = found
+                ? "We detected adult content on your screen in " + formatAppName('', found) + ". " +
+                  "Press the button to close it and this overlay."
+                : "We detected adult content on your screen. " +
+                  "Press the button to minimize your windows and close this overlay.";
+        const screenButton = document.getElementById('closeBtn');
+        if(screenButton) screenButton.textContent = found ? "Close App and Overlay" : "Hide Windows and Close Overlay";
+    }
 
     const isSystem = code === 'protected-system-app';
     console.log('overlay appInfo:', appInfo, { processFile, isSystem });
@@ -201,8 +211,8 @@ function initializeCloseButton(){
     }
 
     closeButton.addEventListener('click', () => {
-        const commandByCode = { 'system-proxy': 'remove_system_proxy', 'vpn-adapter': 'disconnect_vpn' };
-        const waitingByCode = { 'system-proxy': 'Removing...', 'vpn-adapter': 'Disconnecting...' };
+        const commandByCode = { 'system-proxy': 'remove_system_proxy', 'vpn-adapter': 'disconnect_vpn', 'adult-content': 'close_flagged_app' };
+        const waitingByCode = { 'system-proxy': 'Removing...', 'vpn-adapter': 'Disconnecting...', 'adult-content': 'Closing...' };
         const command = commandByCode[appInfo.code];
         if(command){
             invoke(command);
