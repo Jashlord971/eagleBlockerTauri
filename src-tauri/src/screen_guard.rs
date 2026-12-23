@@ -7,8 +7,9 @@ use tract_onnx::prelude::*;
 const MODEL_BYTES: &[u8] = include_bytes!("../models/image-safety.onnx");
 const SIDE: usize = 224;
 const NSFW_INDEX: usize = 1;
-const THRESHOLD: f32 = 0.9;
+const THRESHOLD: f32 = 0.95;
 const HITS_NEEDED: u32 = 2;
+const CLEARS_NEEDED: u32 = 3;
 const TILE_PERCENT: usize = 60;
 
 pub const OVERLAY_CODE: &str = "adult-content";
@@ -198,6 +199,7 @@ fn find_adult_content(judge: &mut dyn Judge, frames: &[Frame]) -> Result<Option<
 #[derive(Default)]
 pub struct Watcher {
     hits: u32,
+    clears: u32,
     clean: Option<u64>,
 }
 
@@ -218,6 +220,15 @@ impl Watcher {
         Ok(found.filter(|_| self.hits >= HITS_NEEDED))
     }
 
+    pub fn gone(&mut self, judge: &mut dyn Judge, frames: &[Frame]) -> Result<bool, String> {
+        if frames.is_empty() || find_adult_content(judge, frames)?.is_some() {
+            self.clears = 0;
+            return Ok(false);
+        }
+        self.clears += 1;
+        Ok(self.clears >= CLEARS_NEEDED)
+    }
+
     pub fn suspects(&self) -> bool {
         self.hits > 0
     }
@@ -232,7 +243,8 @@ pub mod desktop {
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetAncestor, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, WindowFromPoint, GA_ROOT,
+        GetAncestor, GetForegroundWindow, GetWindowDisplayAffinity, GetWindowRect, GetWindowThreadProcessId,
+        SetWindowDisplayAffinity, WindowFromPoint, GA_ROOT, WDA_EXCLUDEFROMCAPTURE,
     };
     use windows::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
@@ -348,6 +360,16 @@ pub mod desktop {
             }
         }
         most_common(&names)
+    }
+
+    pub fn hide_from_capture(window: isize) -> bool {
+        let window = HWND(window as *mut _);
+        let mut affinity = 0u32;
+        unsafe {
+            SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE).is_ok()
+                && GetWindowDisplayAffinity(window, &mut affinity).is_ok()
+                && affinity == WDA_EXCLUDEFROMCAPTURE.0
+        }
     }
 
     pub fn frames() -> Vec<Frame> {
@@ -475,6 +497,30 @@ mod tests {
         assert_eq!(judge.calls, after_first);
         assert_eq!(watcher.check(&mut judge, &[frame(100, 100, 2)]), Ok(None));
         assert!(judge.calls > after_first);
+    }
+
+    #[test]
+    fn a_flag_is_dropped_only_after_three_clean_looks_in_a_row() {
+        let mut judge = FakeJudge { score: 0.1, calls: 0 };
+        let mut watcher = Watcher::default();
+        let screen = [frame(100, 100, 1)];
+        assert_eq!(watcher.gone(&mut judge, &screen), Ok(false));
+        assert_eq!(watcher.gone(&mut judge, &screen), Ok(false));
+        judge.score = 0.99;
+        assert_eq!(watcher.gone(&mut judge, &screen), Ok(false));
+        judge.score = 0.1;
+        assert_eq!(watcher.gone(&mut judge, &screen), Ok(false));
+        assert_eq!(watcher.gone(&mut judge, &screen), Ok(false));
+        assert_eq!(watcher.gone(&mut judge, &screen), Ok(true));
+    }
+
+    #[test]
+    fn a_screen_that_cannot_be_captured_is_not_counted_as_clean() {
+        let mut judge = FakeJudge { score: 0.1, calls: 0 };
+        let mut watcher = Watcher::default();
+        for _ in 0..5 {
+            assert_eq!(watcher.gone(&mut judge, &[]), Ok(false));
+        }
     }
 
     #[test]

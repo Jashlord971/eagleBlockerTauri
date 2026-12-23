@@ -61,6 +61,7 @@ use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
 
 static OVERLAY_OPEN: Lazy<std::sync::atomic::AtomicBool> = Lazy::new(|| std::sync::atomic::AtomicBool::new(false));
+static SCREEN_CLOSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const OVERLAY_LABEL: &str = "overlay_window";
 const CONFIRM_DIALOG_LABEL: &str = "confirmDialog";
@@ -1954,6 +1955,15 @@ fn show_screen_overlay(app_handle: &tauri::AppHandle) {
         "code": screen_guard::OVERLAY_CODE
     });
     let _ = show_overlay(app_handle, arguments);
+    overlay_hidden_from_capture(app_handle);
+}
+
+fn overlay_hidden_from_capture(app_handle: &tauri::AppHandle) -> bool {
+    let overlays = overlay_windows(app_handle);
+    !overlays.is_empty()
+        && overlays
+            .iter()
+            .all(|overlay| overlay.hwnd().is_ok_and(|window| screen_guard::desktop::hide_from_capture(window.0 as isize)))
 }
 
 fn start_screen_guard(app_handle: tauri::AppHandle) {
@@ -1961,7 +1971,8 @@ fn start_screen_guard(app_handle: tauri::AppHandle) {
         let mut judge: Option<screen_guard::ModelJudge> = None;
         let mut watcher = screen_guard::Watcher::default();
         loop {
-            thread::sleep(if watcher.suspects() { SCREEN_RECHECK_INTERVAL } else { SCREEN_SCAN_INTERVAL });
+            let soon = watcher.suspects() || screen_guard::flagged();
+            thread::sleep(if soon { SCREEN_RECHECK_INTERVAL } else { SCREEN_SCAN_INTERVAL });
 
             if !read_preferences_for_key(&app_handle, SCREEN_KEY).unwrap_or(false) {
                 if screen_guard::flagged() {
@@ -1974,8 +1985,26 @@ fn start_screen_guard(app_handle: tauri::AppHandle) {
             }
 
             if screen_guard::flagged() {
+                if SCREEN_CLOSING.load(Ordering::SeqCst) {
+                    continue;
+                }
                 if !OVERLAY_OPEN.load(Ordering::SeqCst) {
                     show_screen_overlay(&app_handle);
+                    watcher = screen_guard::Watcher::default();
+                    continue;
+                }
+                if !overlay_hidden_from_capture(&app_handle) {
+                    continue;
+                }
+                let Some(judge) = judge.as_mut() else { continue };
+                match watcher.gone(judge, &screen_guard::desktop::frames()) {
+                    Ok(true) => {
+                        screen_guard::clear();
+                        close_overlay_window(app_handle.clone());
+                        watcher = screen_guard::Watcher::default();
+                    }
+                    Ok(false) => {}
+                    Err(e) => eprintln!("screen guard: recheck failed: {}", e),
                 }
                 continue;
             }
@@ -2009,6 +2038,7 @@ fn close_flagged_app(window: tauri::Window, app_handle: tauri::AppHandle) -> Res
         return Err("only the overlay can close the flagged app".to_string());
     }
     let target = screen_guard::offender().unwrap_or_default();
+    SCREEN_CLOSING.store(true, Ordering::SeqCst);
     thread::spawn(move || {
         let closed = !target.is_empty()
             && run_hidden_output("taskkill", &["/F", "/IM", &target]).is_ok_and(|output| output.status.success());
@@ -2019,6 +2049,7 @@ fn close_flagged_app(window: tauri::Window, app_handle: tauri::AppHandle) -> Res
         }
         thread::sleep(Duration::from_secs(1));
         screen_guard::clear();
+        SCREEN_CLOSING.store(false, Ordering::SeqCst);
     });
     Ok(())
 }
