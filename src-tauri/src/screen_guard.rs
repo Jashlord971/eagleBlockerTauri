@@ -7,7 +7,7 @@ use tract_onnx::prelude::*;
 const MODEL_BYTES: &[u8] = include_bytes!("../models/image-safety.onnx");
 const SIDE: usize = 224;
 const NSFW_INDEX: usize = 1;
-const THRESHOLD: f32 = 0.8;
+const THRESHOLD: f32 = 0.9;
 const HITS_NEEDED: u32 = 2;
 const TILE_PERCENT: usize = 60;
 
@@ -399,7 +399,7 @@ mod tests {
     impl Judge for SectionJudge {
         fn adult_score(&mut self, frame: &Frame, area: Area) -> Result<f32, String> {
             let corner = area.x + area.width == frame.width && area.y + area.height == frame.height;
-            Ok(if area.width == frame.width { 0.85 } else if corner { 0.99 } else { 0.1 })
+            Ok(if area.width == frame.width { 0.95 } else if corner { 0.99 } else { 0.1 })
         }
     }
 
