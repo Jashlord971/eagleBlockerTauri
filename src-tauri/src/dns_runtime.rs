@@ -28,6 +28,7 @@ pub struct Local {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
     sites: Vec<String>,
+    allowed: Vec<String>,
     safe_search: bool,
 }
 
@@ -35,8 +36,11 @@ pub fn snapshot(block_data: &Map<String, Value>, preferences: &Map<String, Value
     let mut sites = blocked_websites(block_data);
     sites.sort();
     sites.dedup();
+    let mut allowed = crate::site_rules::effective_whitelist(block_data);
+    allowed.sort();
+    allowed.dedup();
     let safe_search = preferences.get(SAFE_SEARCH_PREFERENCE).and_then(Value::as_bool).unwrap_or(false);
-    Snapshot { sites, safe_search }
+    Snapshot { sites, allowed, safe_search }
 }
 
 pub fn rules_for(snapshot: &Snapshot) -> Rules {
@@ -50,6 +54,9 @@ pub fn rules_for(snapshot: &Snapshot) -> Rules {
     }
     for site in &snapshot.sites {
         rules.block(site);
+    }
+    for site in &snapshot.allowed {
+        rules.allow(site);
     }
     if snapshot.safe_search {
         for (safe_host, domains) in crate::SAFE_SEARCH {
@@ -433,6 +440,38 @@ mod tests {
         for name in ["pornhub.com", "www.xvideos.com", "bet365.com", "www.draftkings.com", "pokerstars.com", "doubleclick.net", "adservice.google.com"] {
             assert_eq!(rules.verdict(name), Verdict::Block, "{name}");
         }
+    }
+
+    #[test]
+    fn a_whitelisted_site_is_forwarded_even_when_a_bundled_list_blocks_it() {
+        let rules = rules_for(&snapshot(&map(json!({ "whitelistedWebsites": ["reddit.com", "bet365.com"] })), &Map::new()));
+        for name in ["reddit.com", "www.reddit.com", "old.reddit.com", "bet365.com", "www.bet365.com"] {
+            assert_eq!(rules.verdict(name), Verdict::Forward, "{name}");
+        }
+        assert_eq!(rules.verdict("x.com"), Verdict::Block);
+        assert_eq!(rules.verdict("pornhub.com"), Verdict::Block);
+    }
+
+    #[test]
+    fn whitelisting_never_opens_the_tor_vpn_or_search_engine_blocks() {
+        let data = map(json!({ "whitelistedWebsites": ["torproject.org", "nordvpn.com", "yandex.com"] }));
+        let rules = rules_for(&snapshot(&data, &map(json!({ "enforceSafeSearch": true }))));
+        for name in ["torproject.org", "www.nordvpn.com", "yandex.com"] {
+            assert_eq!(rules.verdict(name), Verdict::Block, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_site_in_both_lists_by_hand_editing_stays_blocked() {
+        let rules = rules_for(&snapshot(&map(json!({ "whitelistedWebsites": ["mine.example"], "blockedWebsites": ["mine.example"] })), &Map::new()));
+        assert_eq!(rules.verdict("mine.example"), Verdict::Block);
+    }
+
+    #[test]
+    fn changing_only_the_whitelist_makes_a_different_snapshot() {
+        let without = snapshot(&map(json!({ "blockedWebsites": [] })), &Map::new());
+        let with = snapshot(&map(json!({ "whitelistedWebsites": ["reddit.com"] })), &Map::new());
+        assert_ne!(without, with);
     }
 
     #[test]

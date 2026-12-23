@@ -21,9 +21,19 @@ function parseDeleteTargetFromSettingId(rawSettingId) {
     return { kind, target };
 }
 
+function changeKind(rawSettingId) {
+    const scope = String(rawSettingId || '').split('-->')[0];
+    if (scope === 'whitelistedApps' || scope === 'whitelistedWebsites') return 'whitelist';
+    if (scope === 'allowedForRaiseLimitApps') return 'limit';
+    return 'delete';
+}
+
 function buildDeleteProgressTitle(rawSettingId, preferredName = '') {
     const { kind } = parseDeleteTargetFromSettingId(rawSettingId);
     const target = getPreferredTargetName(rawSettingId, preferredName);
+    const change = changeKind(rawSettingId);
+    if (change === 'whitelist') return `Delay change in progress to whitelist ${kind}: ${target}`;
+    if (change === 'limit') return `Delay change in progress to raise or remove the limit of ${kind}: ${target}`;
     return `Delay change in progress to delete ${kind}: ${target}`;
 }
 
@@ -41,6 +51,17 @@ function configureConfirmCopy(rawSettingId, preferredName = '') {
     if (isDeletionSettingId(rawSettingId)) {
         const { kind } = parseDeleteTargetFromSettingId(rawSettingId);
         const target = getPreferredTargetName(rawSettingId, preferredName);
+        const change = changeKind(rawSettingId);
+        if (change === 'whitelist') {
+            titleEl.textContent = `Confirm ${kind} whitelisting`;
+            bodyEl.textContent = `Are you sure you want to whitelist ${target}? If you confirm, it will be added to the whitelist once the delay timeout has passed.`;
+            return;
+        }
+        if (change === 'limit') {
+            titleEl.textContent = `Confirm limit change`;
+            bodyEl.textContent = `Are you sure you want to raise or remove the usage limit of ${target}? If you confirm, you will be able to do it once the delay timeout has passed.`;
+            return;
+        }
         titleEl.textContent = `Confirm ${kind} deletion`;
         bodyEl.textContent = `Are you sure you want to delete this ${kind} from the list: ${target}? If you confirm, it will move to Pending Deletion and will be removable after the delay timeout.`;
         return;

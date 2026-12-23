@@ -175,6 +175,11 @@ function setUpAppInfo(){
                 "We noticed a supported browser with a vpn extension running. " +
                 "For your safety, please close the browser to allow this overlay to close automatically.";
     }
+    else if(code === "app-limit-reached"){
+        paragraph.textContent =
+                "You have used all of today's time for " + (friendlyAppName || exactProcessName) + ". " +
+                "Press the button to close it and this overlay. It can be used again tomorrow.";
+    }
     else if(code === "adult-content"){
         const found = appInfo.processName;
         paragraph.textContent = found

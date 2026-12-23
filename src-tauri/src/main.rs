@@ -1,6 +1,8 @@
 // Prevents additional console window on Windows in release, DO NOT REMOVE!!
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod app_rules;
+mod site_rules;
 #[allow(dead_code)]
 mod block_page;
 mod bundled_lists;
@@ -44,7 +46,6 @@ use serde_json::json;
 use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 use winreg::RegKey;
 use std::collections::HashMap;
-use std::fs::File;
 use std::time::{SystemTime, UNIX_EPOCH};
 use once_cell::sync::Lazy;
 use std::collections::hash_map::DefaultHasher;
@@ -631,6 +632,68 @@ fn remove_blocked_app(process_name: String, app_handle: tauri::AppHandle) -> Res
 }
 
 #[tauri::command]
+fn add_whitelisted_apps(apps: Vec<Value>, app_handle: tauri::AppHandle) -> Result<(), String> {
+    let delay = get_delay_time_out(app_handle.clone())?;
+    change_block_data(&app_handle, |data| app_rules::whitelist_add(data, apps, delay))
+}
+
+#[tauri::command]
+fn remove_whitelisted_app(process_name: String, app_handle: tauri::AppHandle) -> Result<(), String> {
+    change_block_data(&app_handle, |data| {
+        app_rules::whitelist_remove(data, &process_name);
+        Ok(())
+    })
+}
+
+#[tauri::command]
+fn check_whitelist_website(site: String, app_handle: tauri::AppHandle) -> Result<String, String> {
+    let site = normalize_host(&site).ok_or("invalid website")?;
+    let data = read_json_map(&get_app_file_path(&app_handle, "blockData.json")?)?;
+    site_rules::may_whitelist(&data, &site)?;
+    Ok(site)
+}
+
+#[tauri::command]
+fn add_whitelisted_website(site: String, app_handle: tauri::AppHandle) -> Result<(), String> {
+    let site = normalize_host(&site).ok_or("invalid website")?;
+    let delay = get_delay_time_out(app_handle.clone())?;
+    change_block_data(&app_handle, |data| site_rules::whitelist_add(data, &site, delay).map(|_| ()))
+}
+
+#[tauri::command]
+fn remove_whitelisted_website(site: String, app_handle: tauri::AppHandle) -> Result<(), String> {
+    change_block_data(&app_handle, |data| {
+        site_rules::whitelist_remove(data, &site);
+        Ok(())
+    })
+}
+
+#[tauri::command]
+fn set_app_limit(process_name: String, display_name: String, minutes: u64, app_handle: tauri::AppHandle) -> Result<(), String> {
+    let delay = get_delay_time_out(app_handle.clone())?;
+    change_block_data(&app_handle, |data| app_rules::set_limit(data, &process_name, &display_name, minutes, delay))
+}
+
+#[tauri::command]
+fn remove_app_limit(process_name: String, app_handle: tauri::AppHandle) -> Result<(), String> {
+    let delay = get_delay_time_out(app_handle.clone())?;
+    change_block_data(&app_handle, |data| app_rules::remove_limit(data, &process_name, delay))
+}
+
+#[tauri::command]
+fn get_app_usage(app_handle: tauri::AppHandle) -> Result<Map<String, Value>, String> {
+    let path = get_app_file_path(&app_handle, "appUsage.json")?;
+    let usage = app_rules::Usage::from_map(&read_json_map(&path).unwrap_or_default());
+    let today = app_rules::today();
+    let seconds: Map<String, Value> = if usage.day == today {
+        usage.seconds.iter().map(|(name, used)| (name.clone(), json!(used))).collect()
+    } else {
+        Map::new()
+    };
+    Ok(Map::from_iter([("day".to_string(), json!(today)), ("seconds".to_string(), Value::Object(seconds))]))
+}
+
+#[tauri::command]
 fn revoke_instant_delete(list_key: String, name: String, app_handle: tauri::AppHandle) -> Result<(), String> {
     if !["allowedForUnblockApps", "allowedForUnblockWebsites"].contains(&list_key.as_str()) {
         return Err("unknown list".into());
@@ -953,39 +1016,6 @@ fn is_valid_hostname(host: &str) -> bool {
         label.len() >= 2 && (label.bytes().all(|b| b.is_ascii_alphabetic()) || label.starts_with("xn--"))
     };
     host.len() <= 253 && labels.len() >= 2 && labels.iter().all(is_label) && labels.last().is_some_and(is_top_level)
-}
-
-fn missing_host_entries(current: &str, site: &str) -> Vec<String> {
-    [format!("127.0.0.1 {}", site), format!("127.0.0.1 www.{}", site)]
-        .into_iter()
-        .filter(|entry| !current.lines().any(|line| line.trim() == entry))
-        .collect()
-}
-
-fn hosts_with_website(current: &str, site: &str) -> String {
-    let names = with_www(site);
-    let mut lines: Vec<String> = current
-        .lines()
-        .filter(|line| host_line(line).map_or(true, |(address, name)| address == "127.0.0.1" || !names.iter().any(|own| own == name)))
-        .map(str::to_string)
-        .collect();
-    let missing = missing_host_entries(&lines.join("\n"), site);
-    lines.extend(missing);
-    lines.join("\r\n") + "\r\n"
-}
-
-fn remove_host_entries(current: &str, site: &str) -> Result<String, String> {
-    let pattern = format!(r"(?m)^[ \t]*127\.0\.0\.1[ \t]+(www\.)?{}[ \t]*\r?(\n|$)", regex::escape(site));
-    let re = Regex::new(&pattern).map_err(|e| e.to_string())?;
-    Ok(re.replace_all(current, "").into_owned())
-}
-
-fn hosts_without_website(current: &str, site: &str, search_entries: Option<&[(String, String)]>) -> Result<String, String> {
-    let removed = remove_host_entries(current, site)?;
-    Ok(match search_entries {
-        Some(entries) => apply_search_hosts(&removed, entries),
-        None => removed,
-    })
 }
 
 fn command_script(cmd: &str, elevate: bool) -> String {
@@ -1451,6 +1481,29 @@ fn flag_blocked_apps(app_clone: tauri::AppHandle, running: HashSet<String>) -> R
     Ok(false)
 }
 
+fn flag_app_limit(app_handle: &tauri::AppHandle, reached: Option<app_rules::Limit>) -> bool {
+    let Some(limit) = reached else { return false };
+    println!("flag path: app-limit-reached (display='{}', process='{}')", limit.display, limit.process);
+    let arguments = serde_json::json!({
+        "displayName": limit.display,
+        "processName": limit.process,
+        "code" : "app-limit-reached"
+    });
+    let _ = show_overlay(app_handle, arguments);
+    true
+}
+
+fn save_app_usage(app_handle: &tauri::AppHandle, usage: &Map<String, Value>) {
+    match get_app_file_path(app_handle, "appUsage.json") {
+        Ok(path) => {
+            if let Err(e) = write_json_map(&path, usage) {
+                eprintln!("protection thread: saving app usage failed: {}", e);
+            }
+        }
+        Err(e) => eprintln!("protection thread: app usage path failed: {}", e),
+    }
+}
+
 fn flag_bypass_tools(app_clone: tauri::AppHandle, running: HashSet<String>) -> Result<bool, String> {
     if let Some((display_name, process_name)) = bypass_tools::find_bypass_tool(&running) {
         println!(
@@ -1829,6 +1882,11 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
         let mut title_flagged_snapshot = false;
         let mut block_unsupported_browsers = false;
         let mut protection_on = is_settings_protection_on;
+        let mut usage_tracker = get_app_file_path(&app_clone, "appUsage.json")
+            .and_then(|path| read_json_map(&path))
+            .map(|saved| app_rules::Tracker::new(app_rules::Usage::from_map(&saved)))
+            .unwrap_or_else(|_| app_rules::Tracker::new(app_rules::Usage::default()));
+        let mut last_usage_save = std::time::Instant::now();
 
         loop {
             let loop_start_time = std::time::Instant::now();
@@ -1877,7 +1935,21 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
             }
 
             let mut has_flagged = false;
-            
+
+            let block_data_snapshot = load_block_data(&app_clone).unwrap_or_default();
+            let unwhitelisted_snapshot = app_rules::without_whitelisted(&block_data_snapshot, &running_snapshot);
+            let reached_app_limit = if protection_on {
+                usage_tracker.tick(app_rules::today(), std::time::Instant::now(), &app_rules::limits(&block_data_snapshot), &running_snapshot)
+            } else {
+                None
+            };
+            if last_usage_save.elapsed() >= Duration::from_secs(20) {
+                if let Some(unsaved) = usage_tracker.take_unsaved() {
+                    save_app_usage(&app_clone, &unsaved);
+                }
+                last_usage_save = std::time::Instant::now();
+            }
+
             if title_flagged_snapshot {
                 println!("flag path: uninstaller-window-detected");
                 let arguments = serde_json::json!({
@@ -1891,7 +1963,7 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
 
             if !has_flagged {
                 if protection_on {
-                    has_flagged = keep_pinned_flag(&app_clone, &running_snapshot);
+                    has_flagged = keep_pinned_flag(&app_clone, &unwhitelisted_snapshot);
                 }
 
                 if !has_flagged && protection_on {
@@ -1903,7 +1975,11 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
                 }
 
                 if !has_flagged && protection_on {
-                    has_flagged = flag_bypass_tools(app_clone.clone(), running_snapshot.clone()).unwrap_or(false);
+                    has_flagged = flag_app_limit(&app_clone, reached_app_limit.clone());
+                }
+
+                if !has_flagged && protection_on {
+                    has_flagged = flag_bypass_tools(app_clone.clone(), unwhitelisted_snapshot.clone()).unwrap_or(false);
                 }
 
                 if !has_flagged && protection_on {
@@ -1919,7 +1995,7 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
                 }
 
                 if !has_flagged && block_unsupported_browsers {
-                    has_flagged = flag_proxies_and_dns_bypassers(app_clone.clone(), running_snapshot.clone()).unwrap_or(false);
+                    has_flagged = flag_proxies_and_dns_bypassers(app_clone.clone(), unwhitelisted_snapshot.clone()).unwrap_or(false);
                 }
 
                 if !has_flagged && protection_on && is_supported_browser_running(running_snapshot.clone()).unwrap_or(false) {
@@ -2526,12 +2602,18 @@ fn build_menu() -> Menu {
     let home = CustomMenuItem::new("menu-home".to_string(), "Home");
     let block_apps = CustomMenuItem::new("menu-block-apps".to_string(), "Block Apps");
     let block_websites = CustomMenuItem::new("menu-block-websites".to_string(), "Block Websites");
+    let whitelist_apps = CustomMenuItem::new("menu-whitelist-apps".to_string(), "Whitelist Apps");
+    let whitelist_websites = CustomMenuItem::new("menu-whitelist-websites".to_string(), "Whitelist Websites");
+    let app_limits = CustomMenuItem::new("menu-app-limits".to_string(), "App Limits");
     let settings = CustomMenuItem::new("menu-settings".to_string(), "Settings");
 
     Menu::new()
         .add_item(home)
         .add_item(block_apps)
         .add_item(block_websites)
+        .add_item(whitelist_apps)
+        .add_item(whitelist_websites)
+        .add_item(app_limits)
         .add_item(settings)
 }
 
@@ -2744,6 +2826,10 @@ fn handle_delay_changes(setting_id: String, value: Option<serde_json::Value>,app
 
             let path = get_app_file_path(&app_handle, "blockData.json")?;
             let mut block_data = read_json_map(&path)?;
+
+            if key_in_block_data == site_rules::WHITELIST {
+                site_rules::may_whitelist(&block_data, item)?;
+            }
 
             let arr_val = block_data
                 .entry(key_in_block_data.to_string())
@@ -3187,6 +3273,9 @@ fn menu_id_to_page(id: &str) -> Option<&'static str> {
       "menu-home" => Some("index.html"),
       "menu-block-apps" => Some("blockApps.html"),
       "menu-block-websites" => Some("blockWebsites.html"),
+      "menu-whitelist-apps" => Some("whitelistApps.html"),
+      "menu-whitelist-websites" => Some("whitelistWebsites.html"),
+      "menu-app-limits" => Some("appLimits.html"),
       "menu-settings" => Some("delaySettings.html"),
       _ => None,
     }
@@ -3211,38 +3300,11 @@ async fn add_block_website(site: String, app_handle: tauri::AppHandle) -> Result
     let site = normalize_host(&site).ok_or("invalid website")?;
     let site = site.as_str();
 
-    let current = std::fs::read_to_string(HOSTS_PATH).unwrap_or_default();
-    let updated = hosts_with_website(&current, site);
-
-    if !updated.lines().eq(current.lines()) {
-        let mut tmp_path = env::temp_dir();
-        let suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis().to_string())
-            .unwrap_or_else(|_| "tmp".into());
-        tmp_path.push(format!("eagleblocker_hosts_{}.tmp", suffix));
-        let tmp_path_str = tmp_path.to_string_lossy().into_owned();
-
-        println!("add_block_website: writing temp hosts to {}", tmp_path_str);
-
-        let mut f = File::create(&tmp_path).map_err(|e| format!("failed to create temp hosts file: {}", e))?;
-        f.write_all(updated.as_bytes()).map_err(|e| format!("failed to write hosts to temp file: {}", e))?;
-
-        let cmd = replace_file_command(&tmp_path_str, HOSTS_PATH);
-        println!("add_block_website: requesting elevation to run: {}", cmd);
-
-        let result = run_elevated_command(cmd).await;
-        let _ = std::fs::remove_file(&tmp_path);
-        result.map_err(|e| format!("elevated hosts update failed: {}", e))?;
-
-        println!("add_block_website: hosts updated successfully");
-    } else {
-        println!("add_block_website: hosts already contains entry for '{}'", site);
-    }
-
     let path = get_app_file_path(&app_handle, "blockData.json")?;
     let mut block_data = read_json_map(&path)?;
     let key = "blockedWebsites";
+
+    site_rules::may_block(&block_data, site)?;
 
     if add_to_block_list(&mut block_data, key, site) {
         write_json_map(&path, &block_data)?;
@@ -3272,35 +3334,6 @@ async fn remove_block_website(site: String, app_handle: tauri::AppHandle) -> Res
     }
 
     println!("remove_block_website: removing {}", site);
-
-    let current = std::fs::read_to_string(HOSTS_PATH).map_err(|e| format!("failed to read hosts file: {}", e))?;
-
-    let entries = if search_hosts_enforced(&current) { Some(search_hosts(safe_address)?) } else { None };
-    let new_content = hosts_without_website(&current, site, entries.as_deref())?;
-
-    if new_content.lines().eq(current.lines()) {
-        println!("remove_block_website: hosts had no entry for '{}', skipping hosts edit", site);
-    } 
-    else {
-        let mut tmp_path = env::temp_dir();
-        let suffix = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis().to_string()).unwrap_or_else(|_| "tmp".into());
-        tmp_path.push(format!("eagleblocker_hosts_rm_{}.tmp", suffix));
-        let tmp_path_str = tmp_path.to_string_lossy().into_owned();
-
-        std::fs::write(&tmp_path, new_content.as_bytes()).map_err(|e| format!("failed to write temp hosts file: {}", e))?;
-        let cmd = replace_file_command(&tmp_path_str, HOSTS_PATH);
-
-        let result = run_elevated_command(cmd).await;
-        let _ = std::fs::remove_file(&tmp_path);
-        result.map_err(|e| format!("elevated copy failed: {}", e))?;
-
-        let after = std::fs::read_to_string(HOSTS_PATH).map_err(|e| format!("failed to read hosts after elevation: {}", e))?;
-        if !after.lines().eq(new_content.lines()) {
-            return Err("hosts file was not updated after elevated update".into());
-        }
-
-        println!("remove_block_website: hosts updated successfully for '{}'", site);
-    }
 
     let path = get_app_file_path(&app_handle, "blockData.json")?;
     let mut block_data = read_json_map(&path)?;
@@ -3991,6 +4024,14 @@ fn main() {
             get_block_data,
             add_blocked_apps,
             remove_blocked_app,
+            add_whitelisted_apps,
+            remove_whitelisted_app,
+            check_whitelist_website,
+            add_whitelisted_website,
+            remove_whitelisted_website,
+            set_app_limit,
+            remove_app_limit,
+            get_app_usage,
             revoke_instant_delete,
             get_all_installed_apps,
             get_delay_time_out,
@@ -4708,6 +4749,12 @@ mod tests {
     }
 
     #[test]
+    fn the_app_limit_flag_is_never_pinned() {
+        let running = names(&["game.exe"]);
+        assert_eq!(pinned_flag_still_offending("app-limit-reached", "game.exe", &running, || false, || false), None);
+    }
+
+    #[test]
     fn the_proxy_and_adapter_flags_hold_while_they_are_still_on() {
         let running = names(&[]);
         assert_eq!(pinned_flag_still_offending("system-proxy", "", &running, || true, || false), Some(true));
@@ -4972,66 +5019,9 @@ mod tests {
     }
 
     #[test]
-    fn removing_a_website_keeps_safe_search_lines() {
-        let entries = search_hosts(|_| Some("10.0.0.1".parse().unwrap())).unwrap();
-        let own = "127.0.0.1 google.com\r\n127.0.0.1 www.google.com\r\n127.0.0.1 example.com\r\n";
-        let on = apply_search_hosts(own, &entries);
-
-        for site in ["google.com", "yandex.com", "example.com"] {
-            let after = hosts_without_website(&on, site, Some(&entries)).unwrap();
-            assert!(search_hosts_enforced(&after), "{site}");
-        }
-        let google = hosts_without_website(&on, "google.com", Some(&entries)).unwrap();
-        assert!(google.lines().any(|line| line == "10.0.0.1 google.com"));
-        assert!(!google.lines().any(|line| line == "127.0.0.1 google.com"));
-        let example = hosts_without_website(&on, "example.com", Some(&entries)).unwrap();
-        assert!(!example.contains("example.com"));
-        assert_eq!(hosts_without_website(own, "google.com", None).unwrap(), "127.0.0.1 example.com\r\n");
-    }
-
-    #[test]
-    fn removal_on_a_typical_hosts_file_keeps_the_rest_of_it() {
-        let entries = search_hosts(|_| Some("10.0.0.1".parse().unwrap())).unwrap();
-        let typical = "# Copyright (c) Microsoft Corp.\r\n#\r\n127.0.0.1 localhost\r\n::1 localhost\r\n192.168.1.5 nas.home\r\n";
-
-        for site in ["google.com", "yandex.com", "rehearsal-site.test"] {
-            let own = format!("{typical}\r\n127.0.0.1 {site}\r\n127.0.0.1 www.{site}\r\n");
-            let current = apply_search_hosts(&own, &entries);
-            let after = hosts_without_website(&current, site, Some(&entries)).unwrap();
-
-            assert!(search_hosts_enforced(&after), "{site}");
-            if site.ends_with(".test") {
-                assert!(!after.contains(site), "{site}");
-            }
-            for kept in typical.lines() {
-                assert!(after.lines().any(|line| line == kept), "{site}: {kept}");
-            }
-        }
-    }
-
-    #[test]
-    fn blocking_a_search_engine_replaces_its_safe_search_line() {
-        let entries = search_hosts(|_| Some("10.0.0.1".parse().unwrap())).unwrap();
-        let on = apply_search_hosts("127.0.0.1 example.com\r\n", &entries);
-
-        let blocked = hosts_with_website(&on, "google.com");
-
-        for name in ["google.com", "www.google.com"] {
-            let found: Vec<&str> = blocked.lines().filter_map(host_line).filter(|(_, n)| *n == name).map(|(a, _)| a).collect();
-            assert_eq!(found, ["127.0.0.1"], "{name}");
-        }
-        assert!(search_hosts_enforced(&blocked));
-        assert!(blocked.lines().any(|line| line == "10.0.0.1 bing.com"));
-        assert_eq!(hosts_with_website(&blocked, "google.com"), blocked);
-        let unblocked = hosts_without_website(&blocked, "google.com", Some(&entries)).unwrap();
-        assert!(unblocked.lines().any(|line| line == "10.0.0.1 google.com"));
-    }
-
-    #[test]
     fn a_site_safe_search_already_blocks_is_still_added_to_the_list() {
         let entries = search_hosts(|_| Some("10.0.0.1".parse().unwrap())).unwrap();
         let on = apply_search_hosts("", &entries);
-        assert_eq!(hosts_with_website(&on, "yandex.com"), on);
 
         let mut data = Map::new();
         assert!(add_to_block_list(&mut data, "blockedWebsites", "yandex.com"));
@@ -5080,28 +5070,6 @@ mod tests {
         ] {
             assert_eq!(normalize_host(input), None, "{input}");
         }
-    }
-
-    #[test]
-    fn blocking_a_site_covers_the_bare_and_www_names() {
-        assert_eq!(
-            missing_host_entries("", "example.com"),
-            ["127.0.0.1 example.com", "127.0.0.1 www.example.com"]
-        );
-        assert_eq!(
-            missing_host_entries("127.0.0.1 example.com\r\n", "example.com"),
-            ["127.0.0.1 www.example.com"]
-        );
-        assert_eq!(missing_host_entries("127.0.0.1 example.com.au", "example.com").len(), 2);
-    }
-
-    #[test]
-    fn unblocking_a_site_removes_only_that_site() {
-        let hosts = "127.0.0.1 example.com\r\n127.0.0.1 www.example.com\r\n127.0.0.1 example.com.au\r\n127.0.0.1 myexample.com";
-        assert_eq!(
-            remove_host_entries(hosts, "example.com").unwrap(),
-            "127.0.0.1 example.com.au\r\n127.0.0.1 myexample.com"
-        );
     }
 
     #[test]

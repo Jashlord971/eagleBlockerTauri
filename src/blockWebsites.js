@@ -310,7 +310,9 @@ async function addToBlockListsForWebsites(modal, domain) {
             console.error(error);
             alert(error === "invalid website"
                 ? "Please enter a valid website domain (e.g., example.com)."
-                : "Unable to block the given website.");
+                : String(error).includes("whitelist")
+                    ? String(error)
+                    : "Unable to block the given website.");
             return false;
         });
 }
