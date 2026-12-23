@@ -30,6 +30,7 @@
       "targets": ["msi"],
       "identifier": "com.eagleblocker.app",
       "publisher": "AvastSinTechnologies by Jashmond Asiamah",
+      "resources": ["models/*.txt"],
       "windows": {
         "wix": {
           "fragmentPaths": ["installer/forget_settings.wxs"],

@@ -1,0 +1,10 @@
+Screen detection model
+
+image-safety-classifier-s by Owen Elliott
+https://huggingface.co/OwenElliott/image-safety-classifier-s
+MIT License, see image-safety.LICENSE.txt
+
+It is a fine-tuned version of SwiftFormer-S (timm/swiftformer_s.dist_in1k)
+https://huggingface.co/timm/swiftformer_s.dist_in1k
+Apache License 2.0, see SwiftFormer.LICENSE.txt
+The base weights were modified by fine-tuning for image safety classification.
