@@ -5,6 +5,7 @@ let appInfo;
 document.addEventListener('DOMContentLoaded', async () => {
     initializeCloseButton();
     setUpAppInfo();
+    showFlaggedPicture();
     hideElement('hidden');
     await initializeRemoveExtensionsButton();
 });
@@ -60,6 +61,28 @@ async function initializeRemoveExtensionsButton(){
             }
         }
     });
+}
+
+async function showFlaggedPicture(){
+    if(appInfo.code !== 'adult-content'){
+        return;
+    }
+    let picture = null;
+    try{
+        picture = await invoke('get_flagged_picture');
+    }
+    catch(error){
+        return;
+    }
+    if(!picture){
+        return;
+    }
+    const image = document.createElement('img');
+    image.id = 'flaggedPicture';
+    image.src = picture;
+    image.style.cssText = 'display:block;margin:20px auto;max-width:480px;max-height:300px;border:2px solid white;';
+    const paragraph = document.getElementById('warning-paragraph');
+    paragraph.insertAdjacentElement('afterend', image);
 }
 
 function hideButton(){

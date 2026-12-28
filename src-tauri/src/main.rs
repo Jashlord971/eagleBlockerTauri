@@ -2082,6 +2082,7 @@ fn start_screen_guard(app_handle: tauri::AppHandle) {
             match watcher.check(judge, &frames) {
                 Ok(Some(hit)) => {
                     let found = screen_guard::desktop::program_showing(&frames[hit.monitor], hit.area);
+                    screen_guard::remember_picture(&frames[hit.monitor], hit.area);
                     screen_guard::flag(screen_guard::closable_app(found, &own_exe_name()));
                     watcher = screen_guard::Watcher::default();
                     show_screen_overlay(&app_handle);
@@ -2091,6 +2092,14 @@ fn start_screen_guard(app_handle: tauri::AppHandle) {
             }
         }
     });
+}
+
+#[tauri::command]
+fn get_flagged_picture(window: tauri::Window) -> Option<String> {
+    if !is_overlay_label(window.label()) {
+        return None;
+    }
+    screen_guard::picture()
 }
 
 #[tauri::command]
@@ -4032,6 +4041,7 @@ fn main() {
             get_block_data_for_block_websites,
             activate_app_and_settings_protection,
             close_flagged_app,
+            get_flagged_picture,
             turn_off_screen_protection
         ])
         .run(tauri::generate_context!())

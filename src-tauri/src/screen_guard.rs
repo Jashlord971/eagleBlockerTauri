@@ -27,6 +27,8 @@ const NEVER_CLOSED: [&str; 9] = [
 ];
 
 static FLAGGED: Mutex<Option<String>> = Mutex::new(None);
+static PICTURE: Mutex<Option<String>> = Mutex::new(None);
+const PICTURE_SIDE: usize = 480;
 
 pub fn flagged() -> bool {
     offender().is_some()
@@ -46,6 +48,69 @@ pub fn clear() {
     if let Ok(mut flagged) = FLAGGED.lock() {
         *flagged = None;
     }
+    if let Ok(mut picture) = PICTURE.lock() {
+        *picture = None;
+    }
+}
+
+pub fn remember_picture(frame: &Frame, area: Area) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    if let Ok(mut picture) = PICTURE.lock() {
+        *picture = Some(picture_data_url(frame, area));
+    }
+}
+
+pub fn picture() -> Option<String> {
+    PICTURE.lock().ok().and_then(|picture| picture.clone())
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let value = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        out.push(ALPHABET[(value >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(value >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { ALPHABET[(value >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { ALPHABET[value as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+fn picture_bmp(frame: &Frame, area: Area) -> Vec<u8> {
+    let scale = area.width.max(area.height).div_ceil(PICTURE_SIDE).max(1);
+    let width = (area.width / scale).max(1);
+    let height = (area.height / scale).max(1);
+    let padding = (4 - width * 3 % 4) % 4;
+    let size = 54 + (width * 3 + padding) * height;
+    let mut bmp = Vec::with_capacity(size);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&(size as u32).to_le_bytes());
+    bmp.extend_from_slice(&[0; 4]);
+    bmp.extend_from_slice(&54u32.to_le_bytes());
+    bmp.extend_from_slice(&40u32.to_le_bytes());
+    bmp.extend_from_slice(&(width as i32).to_le_bytes());
+    bmp.extend_from_slice(&(height as i32).to_le_bytes());
+    bmp.extend_from_slice(&1u16.to_le_bytes());
+    bmp.extend_from_slice(&24u16.to_le_bytes());
+    bmp.extend_from_slice(&[0; 24]);
+    for row in (0..height).rev() {
+        let y = area.y + row * scale;
+        for column in 0..width {
+            let at = (y * frame.width + area.x + column * scale) * 3;
+            bmp.extend_from_slice(&[frame.rgb[at + 2], frame.rgb[at + 1], frame.rgb[at]]);
+        }
+        bmp.resize(bmp.len() + padding, 0);
+    }
+    bmp
+}
+
+pub fn picture_data_url(frame: &Frame, area: Area) -> String {
+    format!("data:image/bmp;base64,{}", base64(&picture_bmp(frame, area)))
 }
 
 pub fn closable_app(found: Option<String>, own_exe: &str) -> String {
@@ -458,6 +523,48 @@ mod tests {
             let corner = area.x + area.width == frame.width && area.y + area.height == frame.height;
             Ok(if area.width == frame.width { 0.95 } else if corner { 0.99 } else { 0.1 })
         }
+    }
+
+    #[test]
+    fn base64_matches_the_standard_examples() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"M"), "TQ==");
+        assert_eq!(base64(b"Ma"), "TWE=");
+        assert_eq!(base64(b"Man"), "TWFu");
+        assert_eq!(base64(b"Many hands"), "TWFueSBoYW5kcw==");
+    }
+
+    #[test]
+    fn the_picture_is_a_bottom_up_bgr_bitmap_padded_to_four_bytes() {
+        let one = Frame { left: 0, top: 0, width: 1, height: 1, rgb: vec![10, 20, 30] };
+        let bmp = picture_bmp(&one, Area { x: 0, y: 0, width: 1, height: 1 });
+        assert_eq!(&bmp[0..2], b"BM");
+        assert_eq!(bmp.len(), 58);
+        assert_eq!(&bmp[54..58], &[30, 20, 10, 0]);
+        assert_eq!(u32::from_le_bytes(bmp[2..6].try_into().unwrap()) as usize, bmp.len());
+    }
+
+    #[test]
+    fn a_large_area_is_shrunk_to_fit_and_a_small_one_is_kept() {
+        let big = frame(1920, 1080, 90);
+        let shrunk = picture_bmp(&big, Area { x: 0, y: 0, width: 1920, height: 1080 });
+        assert_eq!(i32::from_le_bytes(shrunk[18..22].try_into().unwrap()), 480);
+        assert_eq!(i32::from_le_bytes(shrunk[22..26].try_into().unwrap()), 270);
+        let small = frame(100, 50, 90);
+        let kept = picture_bmp(&small, Area { x: 0, y: 0, width: 100, height: 50 });
+        assert_eq!(i32::from_le_bytes(kept[18..22].try_into().unwrap()), 100);
+        assert_eq!(i32::from_le_bytes(kept[22..26].try_into().unwrap()), 50);
+        assert_eq!(kept.len(), 54 + 300 * 50);
+    }
+
+    #[test]
+    fn only_the_flagged_area_is_cropped_into_the_picture() {
+        let mut screen = frame(4, 4, 0);
+        let at = (2 * 4 + 1) * 3;
+        screen.rgb[at..at + 3].copy_from_slice(&[200, 100, 50]);
+        let bmp = picture_bmp(&screen, Area { x: 1, y: 2, width: 1, height: 1 });
+        assert_eq!(&bmp[54..58], &[50, 100, 200, 0]);
+        assert!(picture_data_url(&screen, Area { x: 1, y: 2, width: 1, height: 1 }).starts_with("data:image/bmp;base64,Qk"));
     }
 
     #[test]
