@@ -257,6 +257,22 @@
         <div id="overlayTimeoutNotice" class="row-notice is-hidden"></div>
     </div>
 
+    <div class="pref-row">
+        <div class="label-text">
+            <span>Overlay message</span>
+        </div>
+        <div class="info-icon" data-description="The message shown on the warning overlay. Up to 250 characters. It has to be clean: clearly vulgar language is not accepted.">💡</div>
+        <textarea id="overlayMessage" maxlength="250" rows="3" style="grid-column: 1 / -1; width: 100%; box-sizing: border-box;"></textarea>
+        <div style="grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 12px;">
+            <span id="overlayMessageCount">0 / 250</span>
+            <span>
+                <button type="button" id="overlayMessageReset" class="row-button">Use default verse</button>
+                <button type="button" id="overlayMessageSave" class="row-button">Save</button>
+            </span>
+        </div>
+        <div id="overlayMessageNotice" class="row-notice is-hidden"></div>
+    </div>
+
 </div>
 
 <script src="mainConfig.js"></script>

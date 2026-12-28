@@ -72,6 +72,7 @@ function init(){
     initializeWatchdog();
     initializeScreenCaptureProtection();
     initializeOverlayTimeout();
+    initializeOverlayMessage();
     listenForRefresh();
     listenForTimerUpdate();
     initTooltips();
@@ -476,5 +477,53 @@ async function initializeOverlayTimeout(){
             console.log(error);
             say('That change could not be started.');
         }
+    });
+}
+
+
+async function initializeOverlayMessage(){
+    const box = document.getElementById('overlayMessage');
+    const count = document.getElementById('overlayMessageCount');
+    const notice = document.getElementById('overlayMessageNotice');
+    const save = document.getElementById('overlayMessageSave');
+    const reset = document.getElementById('overlayMessageReset');
+    if(!box || !save || !reset){
+        return;
+    }
+
+    const MAX = 250;
+    const say = (text, isError) => {
+        if(!notice) return;
+        notice.textContent = text || '';
+        notice.style.color = isError ? '#FFA500' : '#7CFC00';
+        notice.classList.toggle('is-hidden', !text);
+    };
+    const refreshCount = () => {
+        count.textContent = Array.from(box.value).length + ' / ' + MAX;
+    };
+
+    box.value = await invoke('get_overlay_message');
+    refreshCount();
+    box.addEventListener('input', () => {
+        say('');
+        refreshCount();
+    });
+
+    const store = async (text) => {
+        say('');
+        try{
+            box.value = await invoke('set_overlay_message', {message: text});
+            refreshCount();
+            say('Saved.', false);
+        }
+        catch(error){
+            say(String(error), true);
+        }
+    };
+
+    save.addEventListener('click', () => store(box.value));
+    reset.addEventListener('click', async () => {
+        const defaultText = await invoke('default_overlay_message');
+        await store(defaultText);
     });
 }
