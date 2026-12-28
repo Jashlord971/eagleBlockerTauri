@@ -15,6 +15,8 @@ mod cloud;
 mod live_sync;
 mod account_data;
 mod overview_cache;
+#[cfg(test)]
+mod client_keys;
 mod bypass_tools;
 mod system_proxy;
 mod vpn_adapters;
