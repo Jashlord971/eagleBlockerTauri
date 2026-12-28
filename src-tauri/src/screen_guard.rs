@@ -258,7 +258,7 @@ pub struct Hit {
     pub area: Area,
 }
 
-fn debug_note(message: String) {
+pub fn debug_note(message: String) {
     if cfg!(debug_assertions) {
         eprintln!("screen guard: {message}");
     }

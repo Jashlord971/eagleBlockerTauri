@@ -187,7 +187,7 @@ const WATCHDOG_KEY: &str = "watchdogService";
 const WATCHDOG_UNLOCKED: &str = "watchdogUnlocked";
 const SCREEN_KEY: &str = "screenCaptureProtection";
 const SCREEN_UNLOCKED: &str = "screenCaptureUnlocked";
-const SCREEN_SCAN_INTERVAL: Duration = Duration::from_secs(3);
+const SCREEN_SCAN_INTERVAL: Duration = Duration::from_millis(1500);
 const SCREEN_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
 const DNS_LENIENT_REQUEST: &str = "dnsLenient";
 const DNS_STRICT: &str = "dnsStrict";
@@ -2078,8 +2078,16 @@ fn start_screen_guard(app_handle: tauri::AppHandle) {
             }
             let Some(judge) = judge.as_mut() else { continue };
 
+            let started = std::time::Instant::now();
             let frames = screen_guard::desktop::frames();
-            match watcher.check(judge, &frames) {
+            let captured = started.elapsed();
+            let outcome = watcher.check(judge, &frames);
+            screen_guard::debug_note(format!(
+                "capture took {} ms, check took {} ms",
+                captured.as_millis(),
+                (started.elapsed() - captured).as_millis()
+            ));
+            match outcome {
                 Ok(Some(hit)) => {
                     let found = screen_guard::desktop::program_showing(&frames[hit.monitor], hit.area);
                     screen_guard::remember_picture(&frames[hit.monitor], hit.area);
