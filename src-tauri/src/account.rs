@@ -1,6 +1,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,7 @@ use sha2::{Digest, Sha256};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClassNameW, GetWindowTextW, PostMessageW, WM_CLOSE};
 
+use crate::account_data;
 use crate::approval;
 use crate::cloud::{self, Database,Device, Firebase, Paths, Session, Vault, WindowsVault};
 
@@ -139,8 +141,12 @@ fn finish_sign_in(
     paths: &Paths,
     device: &Device,
     signed_in: &SignedIn,
+    adopt: &dyn Fn(&serde_json::Value) -> Result<(), String>,
 ) -> Result<(), String> {
-    cloud::record_sign_in(database, &signed_in.uid, &signed_in.session.id_token, &signed_in.email, device)?;
+    let token = &signed_in.session.id_token;
+    if cloud::record_sign_in(database, &signed_in.uid, token, &signed_in.email, device)? {
+        adopt(&database.get(&format!("users/{}", signed_in.uid), token)?)?;
+    }
     cloud::save_session(files, vault, &paths.session, &signed_in.session.refresh_token)?;
     save(files, &paths.account, &signed_in.account)
 }
@@ -334,8 +340,30 @@ pub fn signed_in(app_handle: &tauri::AppHandle) -> bool {
     account_path(app_handle).ok().and_then(|path| load(&crate::RealMachine, &path)).is_some()
 }
 
-pub fn log_out(app_handle: &tauri::AppHandle) -> Result<(), String> {
+static LOGGING_OUT: AtomicBool = AtomicBool::new(false);
+
+fn clear_and_forget(app_handle: &tauri::AppHandle) -> Result<(), String> {
+    let _sync = crate::live_sync::lock();
+    account_data::wipe(&account_data::RealDevice { app_handle: app_handle.clone() })?;
+    let _guard = crate::accountability::lock()?;
     cloud::forget(&crate::RealMachine, &paths(app_handle)?)
+}
+
+pub fn log_out(app_handle: &tauri::AppHandle) {
+    if LOGGING_OUT.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app_handle = app_handle.clone();
+    thread::spawn(move || {
+        match clear_and_forget(&app_handle) {
+            Ok(()) => show_sign_in(&app_handle),
+            Err(e) => {
+                eprintln!("logout: {e}");
+                let _ = tauri::Manager::emit_all(&app_handle, "logout-failed", e);
+            }
+        }
+        LOGGING_OUT.store(false, Ordering::SeqCst);
+    });
 }
 
 pub fn show_sign_in(app_handle: &tauri::AppHandle) {
@@ -367,10 +395,13 @@ pub async fn sign_in_with_google(app_handle: tauri::AppHandle) -> Result<(), Str
     let device = this_device(&app_handle)?;
     let main_window = tauri::Manager::get_window(&app_handle, "main");
     let handle = app_handle.clone();
+    let local = account_data::RealDevice { app_handle: app_handle.clone() };
     tauri::async_runtime::spawn_blocking(move || {
         let signed_in = google_sign_in(&RealSignIn::new(app_handle)?, &Client { id, secret })?;
         let database = Firebase { api_key: FIREBASE_API_KEY };
-        finish_sign_in(&database, &crate::RealMachine, &WindowsVault, &paths, &device, &signed_in)?;
+        finish_sign_in(&database, &crate::RealMachine, &WindowsVault, &paths, &device, &signed_in, &|saved| {
+            account_data::adopt(&local, saved)
+        })?;
         close_sign_in_window(&RealDesktop);
         Ok::<(), String>(())
     })
@@ -397,27 +428,28 @@ fn this_device(app_handle: &tauri::AppHandle) -> Result<Device, String> {
     })
 }
 
+pub fn check_now(app_handle: &tauri::AppHandle) -> Result<(), String> {
+    let database = Firebase { api_key: FIREBASE_API_KEY };
+    let signed_out = paths(app_handle).and_then(|paths| {
+        let device = this_device(app_handle)?;
+        let report = crate::accountability::report(app_handle);
+        let _guard = crate::accountability::lock()?;
+        cloud::check_device(&database, &crate::RealMachine, &WindowsVault, &paths, &device, &report)
+    })?;
+    if signed_out {
+        show_sign_in(app_handle);
+    } else if load(&crate::RealMachine, &account_path(app_handle).unwrap_or_default())
+        .is_some_and(|account| account.uid.is_some())
+    {
+        crate::accountability::sync_now(app_handle)?;
+    }
+    Ok(())
+}
+
 pub fn watch_device(app_handle: tauri::AppHandle) {
     thread::spawn(move || loop {
-        let database = Firebase { api_key: FIREBASE_API_KEY };
-        let checked = paths(&app_handle).and_then(|paths| {
-            let device = this_device(&app_handle)?;
-            let report = crate::accountability::report(&app_handle);
-            let _guard = crate::accountability::lock()?;
-            cloud::check_device(&database, &crate::RealMachine, &WindowsVault, &paths, &device, &report)
-        });
-        match checked {
-            Ok(true) => show_sign_in(&app_handle),
-            Ok(false) => {
-                if load(&crate::RealMachine, &account_path(&app_handle).unwrap_or_default())
-                    .is_some_and(|account| account.uid.is_some())
-                {
-                    if let Err(e) = crate::accountability::sync_now(&app_handle) {
-                        eprintln!("accountability: {}", e);
-                    }
-                }
-            }
-            Err(e) => eprintln!("device check: {}", e),
+        if let Err(e) = check_now(&app_handle) {
+            eprintln!("device check: {}", e);
         }
         thread::sleep(DEVICE_CHECK_EVERY);
     });

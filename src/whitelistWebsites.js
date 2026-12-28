@@ -88,7 +88,7 @@ function whitelistSite(value) {
     return invoke('check_whitelist_website', { site: value }).then(site =>
         invoke('get_delay_time_out').then(timeout => {
             if (Number(timeout) > 0) {
-                showNotice(`Whitelisting ${site} has to wait for the delay. It is added when the timer ends.`);
+                showNotice(`Whitelisting ${site} has to be approved first. It is added when the delay ends or your partner approves.`);
                 return openConfirmationDialog(site);
             }
             return invoke('add_whitelisted_website', { site }).then(() => renderTable());

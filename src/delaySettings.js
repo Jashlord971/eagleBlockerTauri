@@ -100,12 +100,7 @@ function initializeConfirmButton(confirmBtn){
                         });
                 }
                 else {
-                    const payload = {
-                        settingId,
-                        targetTimeout: selectedValue
-                    };
-                    invoke('start_countdown_timer', payload)
-                        .then(() => showProgressBar(delayTimeoutValue, delayTimeoutValue))
+                    openDelayDialog(Math.round(selectedValue))
                         .catch(error => alert(String(error)));
                 }
             })
@@ -116,48 +111,8 @@ function initializeConfirmButton(confirmBtn){
     });
 }
 
-async function initializePartnerButton(confirmBtn){
-    if(!confirmBtn || !(await invoke('partner_email').catch(() => null))){
-        return;
-    }
-    const partnerBtn = document.createElement('button');
-    partnerBtn.textContent = 'Ask my partner';
-    partnerBtn.className = confirmBtn.className;
-    confirmBtn.after(partnerBtn);
-    partnerBtn.addEventListener('click', async () => {
-        const target = getSelectedValue(document.querySelector('input[name="delay"]:checked'));
-        if(!target || target >= await getCurrentDelayTimeout()){
-            alert('Choose a shorter delay to ask your partner about.');
-            return;
-        }
-        invoke('ask_partner', {settingId, target: Math.round(target)})
-            .then(() => alert('Request sent. The delay changes if your partner approves it.'))
-            .catch(error => alert(String(error)));
-    });
-}
-
-async function initializeApprovalMode(){
-    const message = document.getElementById('approvalMessage');
-    const options = document.querySelectorAll('input[name="approval"]');
-    const show = async () => {
-        const mode = await invoke('approval_mode');
-        options.forEach(option => option.checked = option.value === mode);
-    };
-    options.forEach(option => option.addEventListener('change', async () => {
-        message.textContent = '';
-        try {
-            if (option.value === 'partner') {
-                await invoke('use_partner_approval');
-            } else if (await invoke('approval_mode') === 'partner') {
-                await invoke('open_dialog', {kind: 'confirm', key: 'approvalMode', displayName: '', title: 'Go back to a time delay'});
-            }
-        } catch (error) {
-            message.textContent = String(error);
-        }
-        await show();
-    }));
-    window.__TAURI__.event.listen('preferences-updated', show);
-    await show();
+function openDelayDialog(target){
+    return invoke('open_dialog', {kind: 'confirm', key: settingId, displayName: '', title: 'Shorten the delay', target});
 }
 
 function setDelayTimeOut(selectedValue){
@@ -213,8 +168,7 @@ async function init(){
     const progressContainer = document.getElementById('progressContainer');
 
     initializeConfirmButton(confirmBtn);
-    void initializePartnerButton(confirmBtn);
-    void initializeApprovalMode();
+    window.__TAURI__.event.listen('timer-updated', () => window.location.reload());
     initializeCancelButton(confirmBtn, progressContainer, delayTimesDialog);
 
     const customDays = document.getElementById('customDays');
@@ -233,7 +187,12 @@ async function init(){
 
     invoke('get_delay_change_status')
         .then(status => {
-            if (status && status.isChanging) {
+            if (status && status.awaitingPartner) {
+                const waiting = document.getElementById('waitingButton');
+                waiting.hidden = false;
+                waiting.addEventListener('click', () => openDelayDialog(null));
+            }
+            else if (status && status.isChanging) {
                 showProgressBar(status.timeRemaining, status.delayTimeOutAtTimeOfChange);
             }
         })

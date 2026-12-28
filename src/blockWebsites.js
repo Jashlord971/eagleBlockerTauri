@@ -190,20 +190,7 @@ function createDeleteButton(item, index, isAllowedToDelete, isPreparingForDeleti
             return;
         }
 
-        const key = deletionKey || ("allowedForUnblockWebsites-->" + item);
-        invoke("get_change_status", {settingId: key})
-            .then(statusChange => {
-                if(statusChange.isChanging){
-                    openConfirmationDialog(key);
-                }
-                else{
-                    const payload = {
-                        itemType: "website",
-                        name: item
-                    }
-                    invoke("prime_for_deletion", payload).then(() => renderTable());
-                }
-            });
+        openConfirmationDialog(deletionKey || ("allowedForUnblockWebsites-->" + item));
     };
 
     actionContainer.appendChild(button);

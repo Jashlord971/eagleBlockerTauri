@@ -83,10 +83,11 @@ fn sign_in_changes(existing: &Value, email: &str, device: &Device) -> Value {
     Value::Object(changes)
 }
 
-pub fn record_sign_in(database: &dyn Database, uid: &str, id_token: &str, email: &str, device: &Device) -> Result<(), String> {
+pub fn record_sign_in(database: &dyn Database, uid: &str, id_token: &str, email: &str, device: &Device) -> Result<bool, String> {
     let path = format!("users/{uid}");
     let existing = database.get(&path, id_token)?;
-    database.update(&path, id_token, &sign_in_changes(&existing, email, device))
+    database.update(&path, id_token, &sign_in_changes(&existing, email, device))?;
+    Ok(existing.get("settings").is_some())
 }
 
 pub fn save_session(files: &dyn Files, vault: &dyn Vault, path: &PathBuf, refresh_token: &str) -> Result<(), String> {
@@ -300,7 +301,7 @@ mod tests {
     fn a_first_sign_in_writes_the_defaults_and_claims_the_device() {
         let database = FakeDatabase::default();
 
-        record_sign_in(&database, "u1", "id", "person@example.com", &this_pc()).unwrap();
+        assert!(!record_sign_in(&database, "u1", "id", "person@example.com", &this_pc()).unwrap());
 
         let updates = database.updates.borrow();
         let (path, changes) = &updates[0];
@@ -317,7 +318,7 @@ mod tests {
     fn a_later_sign_in_keeps_the_saved_settings_and_moves_the_device() {
         let database = FakeDatabase { stored: json!({ "settings": { "delayTimeOutMs": 9 } }), ..FakeDatabase::default() };
 
-        record_sign_in(&database, "u1", "id", "person@example.com", &this_pc()).unwrap();
+        assert!(record_sign_in(&database, "u1", "id", "person@example.com", &this_pc()).unwrap());
 
         let updates = database.updates.borrow();
         assert!(updates[0].1.get("settings").is_none());

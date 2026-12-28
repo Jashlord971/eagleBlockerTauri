@@ -7,6 +7,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use tauri::Manager;
 
 use crate::account::{self, Account, Files};
 use crate::approval;
@@ -21,8 +22,7 @@ pub const REMOTE_SWITCHES: [&str; 2] = ["blockSettingsSwitch", "screenCapturePro
 const RATE_LIMIT_MS: u64 = 6 * 60 * 60 * 1000;
 const STALE_AFTER_MS: u64 = 2 * 24 * 60 * 60 * 1000;
 const STATE_FILE: &str = "accountability.json";
-const SHARED_SETTINGS: [&str; 8] = [
-    "approvalMode",
+const SHARED_SETTINGS: [&str; 7] = [
     "delayTimeOut",
     "blockSettingsSwitch",
     "enableProtectiveDNS",
@@ -273,8 +273,13 @@ pub fn overview(database: &dyn Database, me: &Me, state: &State, now: u64) -> Re
             delete(database, me, &id)?;
             continue;
         }
+        let summary = crate::actions::of(text(&value, "settingId"), value.get("target").and_then(Value::as_u64))
+            .map(|action| action.describe());
         if let Some(entry) = value.as_object_mut() {
             entry.insert("id".to_string(), json!(id));
+            if let Some(summary) = summary {
+                entry.insert("summary".to_string(), json!(summary));
+            }
         }
         notifications.push(value);
     }
@@ -452,22 +457,62 @@ pub fn report(app_handle: &tauri::AppHandle) -> Value {
     approval::report(&preferences, &asked)
 }
 
-#[tauri::command]
-pub fn approval_mode(app_handle: tauri::AppHandle) -> Result<String, String> {
-    let partner = approval::partner_mode(&saved_preferences(&app_handle)?);
-    Ok(if partner { approval::PARTNER } else { approval::DELAY }.to_string())
+fn asked_about(state: &State, setting_id: &str) -> bool {
+    state.changes.values().any(|change| change.setting_id == setting_id)
+}
+
+fn take_requests(state: &mut State, setting_id: &str) -> Vec<String> {
+    let ids: Vec<String> = state
+        .changes
+        .iter()
+        .filter(|(_, change)| change.setting_id == setting_id)
+        .map(|(id, _)| id.clone())
+        .collect();
+    state.changes.retain(|id, _| !ids.contains(id));
+    ids
+}
+
+pub fn withdraw(database: &dyn Database, me: &Me, partner_uid: &str, ids: &[String]) -> Result<(), String> {
+    let changes: Map<String, Value> = ids.iter().map(|id| (id.clone(), Value::Null)).collect();
+    database.update(&format!("notifications/{partner_uid}"), &me.token, &Value::Object(changes))
+}
+
+pub fn waiting(app_handle: &tauri::AppHandle, setting_id: &str) -> bool {
+    current_uid(app_handle)
+        .ok()
+        .flatten()
+        .zip(crate::get_app_file_path(app_handle, STATE_FILE).ok())
+        .is_some_and(|(uid, path)| asked_about(&load_state(&crate::RealMachine, &path, &uid), setting_id))
+}
+
+pub fn forget(app_handle: &tauri::AppHandle, setting_id: &str) -> Result<Vec<String>, String> {
+    let Some(uid) = current_uid(app_handle)? else {
+        return Ok(Vec::new());
+    };
+    let _guard = lock()?;
+    let path = crate::get_app_file_path(app_handle, STATE_FILE)?;
+    let mut state = load_state(&crate::RealMachine, &path, &uid);
+    let ids = take_requests(&mut state, setting_id);
+    if !ids.is_empty() {
+        save_state(&crate::RealMachine, &path, &state)?;
+    }
+    Ok(ids)
 }
 
 #[tauri::command]
-pub async fn use_partner_approval(app_handle: tauri::AppHandle) -> Result<(), String> {
-    let handle = app_handle.clone();
-    let uid = in_background(app_handle, |database, me, _| {
-        partner_of(database, me, &me.uid)?.ok_or("Add an accountability partner first")?;
-        Ok(me.uid.clone())
+pub async fn cancel_request(app_handle: tauri::AppHandle, setting_id: String) -> Result<(), String> {
+    let ids = forget(&app_handle, &setting_id)?;
+    let _ = app_handle.emit_all("timer-updated", json!({}));
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let withdrawn = in_background(app_handle, move |database, me, state| match &state.partner {
+        Some(partner) => withdraw(database, me, &partner.uid, &ids),
+        None => Ok(()),
     })
-    .await?;
-    for (key, value) in [(approval::ACCOUNT_KEY, uid.as_str()), (approval::MODE_KEY, approval::PARTNER)] {
-        crate::store_preference(key.to_string(), json!(value), handle.clone())?;
+    .await;
+    if let Err(e) = withdrawn {
+        eprintln!("the request was cancelled here but not removed from the partner's list: {}", e);
     }
     Ok(())
 }
@@ -476,17 +521,15 @@ pub fn sync_now(app_handle: &tauri::AppHandle) -> Result<(), String> {
     let preferences = saved_preferences(app_handle)?;
     let blocks = crate::read_json_map(&crate::get_app_file_path(app_handle, "blockData.json")?)?;
     let shared = shared_view(&preferences, &blocks);
-    let (approved, switches, uid, has_partner) = with_cloud(app_handle, |database, me, state| {
+    let (approved, switches, answered) = with_cloud(app_handle, |database, me, state| {
+        let waiting = state.changes.len();
         let approved = sync(database, me, state, &shared)?;
         let switches = remote_switches(database, me, state)?;
-        Ok((approved, switches, me.uid.clone(), state.partner.is_some()))
+        Ok((approved, switches, state.changes.len() < waiting))
     })?;
-    if approval::lost_partner(&preferences, &uid, has_partner) {
-        for (key, step) in approval::delay_mode_steps() {
-            crate::store_preference(key.to_string(), step, app_handle.clone())?;
-        }
+    if answered {
+        let _ = app_handle.emit_all("timer-updated", json!({}));
     }
-    let approved = if approval::answers_to(&preferences, &uid) { approved } else { Vec::new() };
     for setting_id in switches {
         if let Err(e) = crate::apply_remote_switch(app_handle, &setting_id) {
             eprintln!("'{}' could not be turned on remotely: {}", setting_id, e);
@@ -522,16 +565,8 @@ pub async fn invite_partner(app_handle: tauri::AppHandle, email: String) -> Resu
     in_background(app_handle, move |database, me, state| invite(database, me, state, &email, &new_id()?, now_ms())).await
 }
 
-#[tauri::command]
-pub async fn ask_partner(app_handle: tauri::AppHandle, setting_id: String, target: Option<u64>) -> Result<(), String> {
-    if !crate::partner_may_approve(&setting_id, target) {
-        return Err("Your partner cannot approve this change".to_string());
-    }
+pub async fn ask(app_handle: tauri::AppHandle, setting_id: String, target: Option<u64>) -> Result<(), String> {
     let change = Change { setting_id, target };
-    let uid = current_uid(&app_handle)?.unwrap_or_default();
-    if !approval::answers_to(&saved_preferences(&app_handle)?, &uid) {
-        return Err("Sign in with the account you chose partner approval with".to_string());
-    }
     in_background(app_handle, move |database, me, state| request_change(database, me, state, change, &new_id()?)).await
 }
 
@@ -758,6 +793,46 @@ mod tests {
         let database = directory();
         assert!(request_change(&database, &me("sam"), &mut state("sam"), unblock(), "n1").is_err());
         assert_eq!(*database.writes.borrow(), 0);
+    }
+
+    #[test]
+    fn a_cancelled_request_is_forgotten_and_cannot_be_approved_later() {
+        let database = partnered();
+        let mut mine = state("sam");
+        request_change(&database, &me("sam"), &mut mine, unblock(), "n1").unwrap();
+        assert!(asked_about(&mine, &unblock().setting_id));
+        assert!(!asked_about(&mine, "logout"));
+        respond(&database, &me("pat"), "n1", true, "n2").unwrap();
+
+        let ids = take_requests(&mut mine, &unblock().setting_id);
+        withdraw(&database, &me("sam"), "pat", &ids).unwrap();
+
+        assert_eq!(ids, vec!["n1".to_string()]);
+        assert!(!asked_about(&mine, &unblock().setting_id));
+        assert_eq!(database.at("notifications/pat/n1"), Value::Null);
+        assert_eq!(sync(&database, &me("sam"), &mut mine, &json!({})).unwrap(), Vec::<Change>::new());
+    }
+
+    #[test]
+    fn a_declined_request_stops_waiting_and_changes_nothing() {
+        let database = partnered();
+        let mut mine = state("sam");
+        request_change(&database, &me("sam"), &mut mine, unblock(), "n1").unwrap();
+        respond(&database, &me("pat"), "n1", false, "n2").unwrap();
+
+        assert_eq!(sync(&database, &me("sam"), &mut mine, &json!({})).unwrap(), Vec::<Change>::new());
+        assert!(!asked_about(&mine, &unblock().setting_id));
+    }
+
+    #[test]
+    fn a_partner_sees_each_request_in_the_action_files_wording() {
+        let database = partnered();
+        let change = Change { setting_id: "overlayTimeout".to_string(), target: Some(30_000) };
+        request_change(&database, &me("sam"), &mut state("sam"), change, "n1").unwrap();
+
+        let seen = overview(&database, &me("pat"), &state("pat"), 0).unwrap();
+
+        assert_eq!(seen.notifications[0]["summary"], json!("shorten the overlay timeout to 30 seconds"));
     }
 
     #[test]

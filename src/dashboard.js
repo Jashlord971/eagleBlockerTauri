@@ -48,15 +48,7 @@ function duration(ms) {
 }
 
 function describeChange(note) {
-    const [list, item] = String(note.settingId || '').split('-->');
-    if (list === 'delayTimeOut') return `shorten the delay to ${duration(note.target)}`;
-    if (list === 'allowedForUnblockWebsites') return `unblock the website ${item}`;
-    if (list === 'allowedForUnblockApps') return `unblock the app ${item}`;
-    if (list === 'whitelistedWebsites') return `whitelist the website ${item}`;
-    if (list === 'allowedForRaiseLimitApps') return `raise or remove the limit on ${item}`;
-    if (list === 'logout') return 'log out';
-    if (list === 'approvalMode') return 'go back to a time delay';
-    return `turn off ${settingNames[list] || list}`;
+    return note.summary || 'make a change this version does not recognise';
 }
 
 function describe(note) {
@@ -136,7 +128,6 @@ function showMentee(person, account) {
         `Settings and App Protection: ${onOff(settings.watchdogService)}`,
         `Screen protection: ${onOff(settings.screenCaptureProtection)}`,
         `Delay: ${duration(settings.delayTimeOut ?? 180000)}`,
-        `Changes approved by: ${settings.approvalMode === 'partner' ? 'you' : 'time delay'}`,
     ]));
     ['blockSettingsSwitch', 'screenCaptureProtection']
         .filter(key => !settings[key] && (key !== 'blockSettingsSwitch' || settings.watchdogService))
@@ -245,6 +236,7 @@ async function init() {
         say('Your partner has been asked to approve this.');
     });
     wire('logoutButton', () => openDelayedAction('logout', 'Log out'));
+    window.__TAURI__.event.listen('logout-failed', event => say(`Still signed in: ${event.payload}`));
     wire('deleteButton', async () => say('Deleting your account is not available yet.'));
     wire('supportButton', () => window.__TAURI__.shell.open(`mailto:${supportAddress}?subject=Eagle%20Blocker%20support`));
     byId('supportAddress').textContent = supportAddress;
@@ -255,6 +247,8 @@ async function init() {
 
     const account = await invoke('get_account');
     signedIn = Boolean(account && account.uid);
+    const view = new URLSearchParams(window.location.search).get('view');
+    if (viewTitles[view]) await run(() => showView(view));
 }
 
 init();
