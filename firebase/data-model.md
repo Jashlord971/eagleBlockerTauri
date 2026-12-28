@@ -43,7 +43,7 @@ flowchart LR
 
 - One partner per person. A partnership is created only by the invited person, and removed only by the partner.
 - A change is applied only when the current partner approves exactly what this PC asked for.
-- A partner can turn settings protection and screen protection on, never off.
+- A partner can turn Content Protection and screen protection on, never off. Content Protection needs Settings and App Protection to be on already.
 - A partner reads `shared` and their own `notifications`, never `users`.
 - `shared` is uploaded only while there is a partner.
 - Unlock flags, running timers, previous DNS settings, autostart and raw usage counts stay on the PC.

@@ -1,12 +1,12 @@
 const { invoke } = window.__TAURI__.tauri;
 
 const settingNames = {
-    blockSettingsSwitch: 'settings protection',
+    blockSettingsSwitch: 'Content Protection',
     enableProtectiveDNS: 'Protective DNS',
     dnsStrict: 'strict DNS',
     dnsLenient: 'strict DNS',
     enforceSafeSearch: 'Safe Search',
-    watchdogService: 'the watchdog',
+    watchdogService: 'Settings and App Protection',
     screenCaptureProtection: 'screen protection',
 };
 
@@ -128,14 +128,16 @@ function showMentee(person, account) {
     const onOff = value => (value ? 'On' : 'Off');
     details.appendChild(element('p', `Last seen: ${new Date(account.lastSeenAt).toLocaleString()}`));
     details.appendChild(listBlock('Protection', [
-        `Settings protection: ${onOff(settings.blockSettingsSwitch)}`,
+        `Content Protection: ${onOff(settings.blockSettingsSwitch)}`,
         `Protective DNS: ${onOff(settings.enableProtectiveDNS)}`,
         `Safe Search: ${onOff(settings.enforceSafeSearch)}`,
-        `Watchdog: ${onOff(settings.watchdogService)}`,
+        `Settings and App Protection: ${onOff(settings.watchdogService)}`,
         `Screen protection: ${onOff(settings.screenCaptureProtection)}`,
         `Delay: ${duration(settings.delayTimeOut ?? 180000)}`,
     ]));
-    ['blockSettingsSwitch', 'screenCaptureProtection'].filter(key => !settings[key]).forEach(key => {
+    ['blockSettingsSwitch', 'screenCaptureProtection']
+        .filter(key => !settings[key] && (key !== 'blockSettingsSwitch' || settings.watchdogService))
+        .forEach(key => {
         details.appendChild(button(`Turn on ${settingNames[key]}`, async () => {
             await invoke('turn_on_for_mentee', { uid: person.uid, settingId: key });
             say('Sent. It turns on when their computer next checks, usually within a minute.');

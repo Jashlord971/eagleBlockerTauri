@@ -189,14 +189,29 @@
     <div class="pref-row">
         <div class="label-text" style="display: flex; align-items: center; justify-content: space-between; gap: 12px;">
             <span>Settings and App Protection</span>
+            <button type="button" id="watchdogButton" class="row-button is-hidden"></button>
+        </div>
+        <div class="timer-icon is-hidden" id="timer-watchdogService" data-description="Is undergoing a delay change. Tap switch to see details.">⏱️</div>
+        <div class="info-icon" data-description="Protects the app and its settings from being uninstalled, closed or edited. Includes the service watchdog: a background service that keeps a protected copy of your settings and restarts the app. Turning it on or off asks for administrator permission once. Only available in an installed copy of the app.">💡</div>
+        <label class="switch">
+            <input type="checkbox" id="watchdogService">
+            <span class="slider"></span>
+        </label>
+        <div id="watchdogNotice" class="row-notice is-hidden">Turn off Content Protection first.</div>
+    </div>
+
+    <div class="pref-row">
+        <div class="label-text" style="display: flex; align-items: center; justify-content: space-between; gap: 12px;">
+            <span>Content Protection</span>
             <button type="button" id="settingsButton" class="row-button is-hidden"></button>
         </div>
         <div class="timer-icon is-hidden" id="timer-blockSettingsSwitch" data-description="Is undergoing a delay change. Tap switch to see details.">⏱️</div>
-        <div class="info-icon" data-description="Allows the app to block sensitive system settings when enabled. This includes protections against having the app uninstalled">💡</div>
+        <div class="info-icon" data-description="Blocks the ways around your filter: VPNs and VPN extensions, Tor, proxies and similar tools. Also applies your blocked apps and app time limits. Needs Settings and App Protection to be on first.">💡</div>
         <label class="switch">
             <input type="checkbox" id="blockSettingsSwitch">
             <span class="slider"></span>
         </label>
+        <div id="contentNotice" class="row-notice is-hidden">Turn on Settings and App Protection first. Content Protection relies on its background service.</div>
     </div>
 
     <div class="pref-row">
@@ -205,25 +220,13 @@
             <button type="button" id="safeSearchButton" class="row-button is-hidden"></button>
         </div>
         <div class="timer-icon is-hidden" id="timer-enforceSafeSearch" data-description="Is undergoing a delay change. Tap switch to see details.">⏱️</div>
-        <div class="info-icon" data-description="Enforces safe search on Google, Bing, DuckDuckGo and Brave Search, and blocks other well-known search engines. While Settings and App Protection is on, it also blocks unsupported browsers. Only Chrome and Edge are supported.">💡</div>
+        <div class="info-icon" data-description="Enforces safe search on Google, Bing, DuckDuckGo and Brave Search, and blocks other well-known search engines. It also blocks unsupported browsers. Only Chrome, Edge and Brave are supported.">💡</div>
         <label class="switch">
             <input type="checkbox" id="enforceSafeSearch">
             <span class="slider"></span>
         </label>
     </div>
 
-    <div class="pref-row">
-        <div class="label-text" style="display: flex; align-items: center; justify-content: space-between; gap: 12px;">
-            <span>Service watchdog</span>
-            <button type="button" id="watchdogButton" class="row-button is-hidden"></button>
-        </div>
-        <div class="timer-icon is-hidden" id="timer-watchdogService" data-description="Is undergoing a delay change. Tap switch to see details.">⏱️</div>
-        <div class="info-icon" data-description="Runs a background service that keeps a protected copy of your settings, so they cannot be changed by editing files. Turning it on or off asks for administrator permission. Only available in an installed copy of the app.">💡</div>
-        <label class="switch">
-            <input type="checkbox" id="watchdogService">
-            <span class="slider"></span>
-        </label>
-    </div>
 
     <div class="pref-row">
         <div class="label-text" style="display: flex; align-items: center; justify-content: space-between; gap: 12px;">

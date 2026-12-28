@@ -12,6 +12,7 @@ pub fn browser_for_process(process: &str) -> Option<&'static str> {
     match process.to_ascii_lowercase().as_str() {
         "chrome.exe" => Some("Chrome"),
         "msedge.exe" => Some("Edge"),
+        "brave.exe" => Some("Brave"),
         _ => None,
     }
 }
@@ -20,6 +21,7 @@ pub fn policy_folder(browser: &str) -> Option<&'static str> {
     match browser {
         "Chrome" => Some(r"Google\Chrome"),
         "Edge" => Some(r"Microsoft\Edge"),
+        "Brave" => Some(r"BraveSoftware\Brave"),
         _ => None,
     }
 }
@@ -160,11 +162,12 @@ mod tests {
     }
 
     #[test]
-    fn only_chrome_and_edge_map_to_a_browser() {
+    fn only_chrome_edge_and_brave_map_to_a_browser() {
         assert_eq!(browser_for_process("msedge.exe"), Some("Edge"));
         assert_eq!(browser_for_process("MSEdge.EXE"), Some("Edge"));
         assert_eq!(browser_for_process("chrome.exe"), Some("Chrome"));
-        assert_eq!(browser_for_process("brave.exe"), None);
+        assert_eq!(browser_for_process("brave.exe"), Some("Brave"));
+        assert_eq!(browser_for_process("BRAVE.exe"), Some("Brave"));
         assert_eq!(browser_for_process("firefox.exe"), None);
     }
 
@@ -172,7 +175,8 @@ mod tests {
     fn each_browser_has_its_own_policy_folder() {
         assert_eq!(policy_folder("Edge"), Some(r"Microsoft\Edge"));
         assert_eq!(policy_folder("Chrome"), Some(r"Google\Chrome"));
-        assert_eq!(policy_folder("Brave"), None);
+        assert_eq!(policy_folder("Brave"), Some(r"BraveSoftware\Brave"));
+        assert_eq!(policy_folder("Firefox"), None);
     }
 
     #[test]
@@ -309,7 +313,7 @@ mod tests {
 
     #[test]
     fn a_plan_for_an_unsupported_browser_is_refused() {
-        assert!(plan_removal(&[], "Brave", &FakeSettings(None)).is_err());
+        assert!(plan_removal(&[], "Firefox", &FakeSettings(None)).is_err());
     }
 
     #[test]
@@ -323,6 +327,20 @@ mod tests {
         let standard = "\"Everyone\",\"Well-known group\",\"S-1-1-0\",\"Mandatory group\"\r\n\"BUILTIN\\Users\",\"Alias\",\"S-1-5-32-545\",\"Mandatory group\"\r\n\"BUILTIN\\Administrators\",\"Alias\",\"S-1-5-32-5440\",\"Mandatory group\"\r\n";
         assert!(!groups_include_administrators(standard));
         assert!(!groups_include_administrators(""));
+    }
+
+    #[test]
+    fn a_brave_vpn_extension_is_removed_through_the_brave_policy_and_not_the_other_browsers() {
+        let extensions = vec![
+            extension("Brave", EDGE_VPN, true, true),
+            extension("Chrome", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", true, true),
+        ];
+        let plan = plan_removal(&extensions, "Brave", &FakeSettings(None)).unwrap();
+        assert_eq!(plan.extensions, 1);
+        let command = plan.command.expect("a command to write the policy");
+        assert!(command.contains(r"HKLM\SOFTWARE\Policies\BraveSoftware\Brave"));
+        assert!(command.contains(EDGE_VPN));
+        assert!(!command.contains("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
     }
 
     #[test]
