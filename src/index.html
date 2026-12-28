@@ -241,38 +241,6 @@
         </label>
     </div>
 
-    <div class="pref-row">
-        <div class="label-text">
-            <span>Overlay timeout</span>
-        </div>
-        <div class="timer-icon is-hidden" id="timer-overlayTimeout" data-description="Is undergoing a delay change. Tap the setting to see details.">⏱️</div>
-        <div class="info-icon" data-description="How long you must wait on a warning overlay before its buttons appear. Making it shorter goes through the delay, or a request to your accountability partner. Making it longer applies right away.">💡</div>
-        <select id="overlayTimeout">
-            <option value="0">0 seconds</option>
-            <option value="7000">7 seconds</option>
-            <option value="30000">30 seconds</option>
-            <option value="60000">1 minute</option>
-            <option value="300000">5 minutes</option>
-        </select>
-        <div id="overlayTimeoutNotice" class="row-notice is-hidden"></div>
-    </div>
-
-    <div class="pref-row">
-        <div class="label-text">
-            <span>Overlay message</span>
-        </div>
-        <div class="info-icon" data-description="The message shown on the warning overlay. Up to 250 characters. It has to be clean: clearly vulgar language is not accepted.">💡</div>
-        <textarea id="overlayMessage" maxlength="250" rows="3" style="grid-column: 1 / -1; width: 100%; box-sizing: border-box;"></textarea>
-        <div style="grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 12px;">
-            <span id="overlayMessageCount">0 / 250</span>
-            <span>
-                <button type="button" id="overlayMessageReset" class="row-button">Use default verse</button>
-                <button type="button" id="overlayMessageSave" class="row-button">Save</button>
-            </span>
-        </div>
-        <div id="overlayMessageNotice" class="row-notice is-hidden"></div>
-    </div>
-
 </div>
 
 <script src="mainConfig.js"></script>

@@ -204,6 +204,125 @@ function showProgressBar(timeRemaining, currentTimeout){
     const interval = setInterval(updateProgress, 1000);
 }
 
+async function initializeOverlayTimeout(){
+    const key = 'overlayTimeout';
+    const select = document.getElementById(key);
+    const notice = document.getElementById('overlayTimeoutNotice');
+    if(!select){
+        return;
+    }
+
+    let current = await invoke('get_overlay_timeout');
+    select.value = String(current);
+
+    const say = text => {
+        notice.textContent = text || '';
+        notice.hidden = !text;
+    };
+
+    const refresh = async () => {
+        current = await invoke('get_overlay_timeout');
+        select.value = String(current);
+        const status = await invoke('get_change_status', {settingId: key}).catch(() => null);
+        if(status && status.isChanging){
+            say('A change to this setting is waiting on its delay or approval. Pick a value to see its status.');
+        }
+    };
+
+    const openStatus = () => invoke('open_dialog', {kind: 'confirm', key, displayName: '', title: 'Delay Status'})
+        .catch(error => console.error('open status failed', error));
+
+    await refresh();
+    window.__TAURI__.event.listen('preferences-updated', refresh);
+
+    select.addEventListener('change', async () => {
+        const target = Number(select.value);
+        say('');
+        if(target === current){
+            return;
+        }
+        const status = await invoke('get_change_status', {settingId: key}).catch(() => null);
+        if(status && status.isChanging){
+            select.value = String(current);
+            openStatus();
+            return;
+        }
+        if(target > current){
+            try{
+                await invoke('save_preference', {key, value: target});
+                current = target;
+            }
+            catch(error){
+                console.log(error);
+                select.value = String(current);
+                say('That change could not be saved.');
+            }
+            return;
+        }
+        select.value = String(current);
+        try{
+            const mode = await invoke('approval_mode').catch(() => 'delay');
+            if(mode === 'partner'){
+                await invoke('ask_partner', {settingId: key, target});
+                say('Request sent. The timeout changes if your partner approves it.');
+                return;
+            }
+            await invoke('start_countdown_timer', {settingId: key, targetTimeout: target});
+            openStatus();
+        }
+        catch(error){
+            console.log(error);
+            say('That change could not be started.');
+        }
+    });
+}
+
+async function initializeOverlayMessage(){
+    const box = document.getElementById('overlayMessage');
+    const count = document.getElementById('overlayMessageCount');
+    const notice = document.getElementById('overlayMessageNotice');
+    const save = document.getElementById('overlayMessageSave');
+    const reset = document.getElementById('overlayMessageReset');
+    if(!box || !save || !reset){
+        return;
+    }
+
+    const MAX = 250;
+    const say = (text, isError) => {
+        notice.textContent = text || '';
+        notice.style.color = isError ? '#FFA500' : '#7CFC00';
+        notice.hidden = !text;
+    };
+    const refreshCount = () => {
+        count.textContent = Array.from(box.value).length + ' / ' + MAX;
+    };
+
+    box.value = await invoke('get_overlay_message');
+    refreshCount();
+    box.addEventListener('input', () => {
+        say('');
+        refreshCount();
+    });
+
+    const store = async (text) => {
+        say('');
+        try{
+            box.value = await invoke('set_overlay_message', {message: text});
+            refreshCount();
+            say('Saved.', false);
+        }
+        catch(error){
+            say(String(error), true);
+        }
+    };
+
+    save.addEventListener('click', () => store(box.value));
+    reset.addEventListener('click', async () => {
+        const defaultText = await invoke('default_overlay_message');
+        await store(defaultText);
+    });
+}
+
 async function init(){
     const customRadio = document.getElementById('customRadio');
     const customInput = document.getElementById('customInput');
@@ -215,6 +334,8 @@ async function init(){
     initializeConfirmButton(confirmBtn);
     void initializePartnerButton(confirmBtn);
     void initializeApprovalMode();
+    void initializeOverlayTimeout();
+    void initializeOverlayMessage();
     initializeCancelButton(confirmBtn, progressContainer, delayTimesDialog);
 
     const customDays = document.getElementById('customDays');
