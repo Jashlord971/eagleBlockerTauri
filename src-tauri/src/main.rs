@@ -912,6 +912,29 @@ fn recorded_servers(before: Option<&Value>, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn tor_off_command(policies: &str) -> String {
+    format!(r"reg add {policies}\BraveSoftware\Brave /v TorDisabled /t REG_DWORD /d 1 /f")
+}
+
+fn tor_restore_command(policies: &str) -> String {
+    format!(r"(reg delete {policies}\BraveSoftware\Brave /v TorDisabled /f & ver >nul)")
+}
+
+fn tor_policy_is_set() -> bool {
+    RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SOFTWARE\Policies\BraveSoftware\Brave")
+        .and_then(|key| key.get_value::<u32, _>("TorDisabled"))
+        .is_ok_and(|value| value == 1)
+}
+
+fn protection_off_command(cleanup: Option<String>, tor_policy_set: bool) -> Option<String> {
+    let restore = tor_policy_set.then(|| tor_restore_command(r"HKLM\SOFTWARE\Policies"));
+    match (cleanup, restore) {
+        (Some(cleanup), Some(restore)) => Some(format!("{cleanup} && {restore}")),
+        (cleanup, restore) => cleanup.or(restore),
+    }
+}
+
 fn secure_dns_restore_command(policies: &str) -> String {
     let mut commands: Vec<String> = [r"Google\Chrome", r"Microsoft\Edge", r"BraveSoftware\Brave"]
         .iter()
@@ -2351,7 +2374,8 @@ async fn stop_settings_and_app_protection(app_handle: tauri::AppHandle) -> Resul
     if !read_preference(SETTINGS_UNLOCKED.to_string(), app_handle.clone())? {
         return Err("settings and app protection is locked".into());
     }
-    if let Some(command) = startup_cleanup_command(has_all_users_startup_entry(), has_logon_task()) {
+    let cleanup = startup_cleanup_command(has_all_users_startup_entry(), has_logon_task());
+    if let Some(command) = protection_off_command(cleanup, tor_policy_is_set()) {
         run_elevated_command(command).await?;
     }
     store_preference("blockSettingsSwitch".to_string(), Value::Bool(false), app_handle.clone())?;
@@ -3509,10 +3533,11 @@ async fn activate_app_and_settings_protection(app_handle: tauri::AppHandle) -> R
     );
 
     let combined = format!(
-        r#"{schtasks} && {reg} && icacls "{hosts}" /reset"#,
+        r#"{schtasks} && {reg} && icacls "{hosts}" /reset && {tor}"#,
         schtasks = schtasks_cmd,
         reg = reg_cmd,
-        hosts = HOSTS_PATH
+        hosts = HOSTS_PATH,
+        tor = tor_off_command(r"HKLM\SOFTWARE\Policies")
     );
 
     if let Err(e) = run_elevated_command(combined).await {
@@ -5001,6 +5026,49 @@ mod tests {
         assert_eq!(policy(&registry, r"Google\Chrome", "DnsOverHttpsMode"), None);
         assert!(registry.is_empty());
         assert!(fake_cmd(&secure_dns_restore_command(root), &mut registry));
+    }
+
+    #[test]
+    fn tor_is_turned_off_in_the_brave_policy_and_nothing_else_is_touched() {
+        let mut registry = FakeRegistry::new();
+        registry.insert(
+            (r"HKCU\Fake\BraveSoftware\Brave".to_string(), "ExtensionSettings".to_string()),
+            "REG_SZ:{}".to_string(),
+        );
+        assert!(fake_cmd(&tor_off_command(r"HKCU\Fake"), &mut registry));
+        assert_eq!(policy(&registry, r"BraveSoftware\Brave", "TorDisabled").as_deref(), Some("REG_DWORD:1"));
+        assert_eq!(policy(&registry, r"BraveSoftware\Brave", "ExtensionSettings").as_deref(), Some("REG_SZ:{}"));
+        assert_eq!(registry.len(), 2);
+        assert_eq!(policy(&registry, r"Google\Chrome", "TorDisabled"), None);
+    }
+
+    #[test]
+    fn the_tor_policy_is_removed_and_a_second_removal_is_harmless() {
+        let mut registry = FakeRegistry::new();
+        registry.insert(
+            (r"HKCU\Fake\BraveSoftware\Brave".to_string(), "ExtensionSettings".to_string()),
+            "REG_SZ:{}".to_string(),
+        );
+        assert!(fake_cmd(&tor_off_command(r"HKCU\Fake"), &mut registry));
+        assert!(fake_cmd(&tor_restore_command(r"HKCU\Fake"), &mut registry));
+        assert_eq!(policy(&registry, r"BraveSoftware\Brave", "TorDisabled"), None);
+        assert_eq!(policy(&registry, r"BraveSoftware\Brave", "ExtensionSettings").as_deref(), Some("REG_SZ:{}"));
+        assert!(fake_cmd(&tor_restore_command(r"HKCU\Fake"), &mut registry));
+        assert_eq!(registry.len(), 1);
+    }
+
+    #[test]
+    fn turning_protection_off_only_asks_for_permission_when_there_is_something_to_undo() {
+        assert_eq!(protection_off_command(None, false), None);
+
+        let only_tor = protection_off_command(None, true).unwrap();
+        assert!(only_tor.contains("reg delete") && only_tor.contains("TorDisabled"));
+
+        let only_startup = protection_off_command(Some("schtasks /Delete".to_string()), false).unwrap();
+        assert_eq!(only_startup, "schtasks /Delete");
+
+        let both = protection_off_command(Some("schtasks /Delete".to_string()), true).unwrap();
+        assert!(both.starts_with("schtasks /Delete && ") && both.contains("TorDisabled"));
     }
 
     #[test]
