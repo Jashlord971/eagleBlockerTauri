@@ -1,5 +1,6 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tract_onnx::prelude::*;
@@ -28,6 +29,8 @@ const NEVER_CLOSED: [&str; 9] = [
 
 static FLAGGED: Mutex<Option<String>> = Mutex::new(None);
 static PICTURE: Mutex<Option<String>> = Mutex::new(None);
+static TAB_WINDOW: AtomicIsize = AtomicIsize::new(0);
+const TAB_BROWSERS: [&str; 7] = ["chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "opera.exe", "vivaldi.exe", "opera_gx.exe"];
 const PICTURE_SIDE: usize = 480;
 
 pub fn flagged() -> bool {
@@ -51,6 +54,22 @@ pub fn clear() {
     if let Ok(mut picture) = PICTURE.lock() {
         *picture = None;
     }
+    TAB_WINDOW.store(0, Ordering::SeqCst);
+}
+
+pub fn remember_window(window: Option<isize>) {
+    TAB_WINDOW.store(window.unwrap_or(0), Ordering::SeqCst);
+}
+
+pub fn window() -> Option<isize> {
+    match TAB_WINDOW.load(Ordering::SeqCst) {
+        0 => None,
+        window => Some(window),
+    }
+}
+
+pub fn supports_tab_close(program: &str) -> bool {
+    TAB_BROWSERS.iter().any(|browser| browser.eq_ignore_ascii_case(program.trim()))
 }
 
 pub fn remember_picture(frame: &Frame, area: Area) {
@@ -344,7 +363,7 @@ pub mod desktop {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         GetAncestor, GetForegroundWindow, GetWindowDisplayAffinity, GetWindowRect, GetWindowThreadProcessId,
-        SetWindowDisplayAffinity, WindowFromPoint, GA_ROOT, WDA_EXCLUDEFROMCAPTURE,
+        SetForegroundWindow, SetWindowDisplayAffinity, WindowFromPoint, GA_ROOT, WDA_EXCLUDEFROMCAPTURE,
     };
     use windows::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
@@ -353,7 +372,7 @@ pub mod desktop {
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VIRTUAL_KEY,
-        VK_LWIN, VK_M,
+        VK_CONTROL, VK_LWIN, VK_M, VK_W,
     };
 
     unsafe extern "system" fn collect(_: HMONITOR, _: HDC, rect: *mut RECT, found: LPARAM) -> BOOL {
@@ -432,14 +451,61 @@ pub mod desktop {
         path.rsplit('\\').next().map(str::to_string)
     }
 
-    fn active_program_on(frame: &Frame) -> Option<String> {
+    fn active_window_on(frame: &Frame) -> Option<HWND> {
         let mut rect = RECT::default();
         let window = unsafe { GetForegroundWindow() };
         unsafe { GetWindowRect(window, &mut rect) }.ok()?;
         let x = (rect.left + rect.right) / 2 - frame.left;
         let y = (rect.top + rect.bottom) / 2 - frame.top;
         let on_monitor = (0..frame.width as i32).contains(&x) && (0..frame.height as i32).contains(&y);
-        on_monitor.then(|| program_of(window)).flatten()
+        on_monitor.then_some(window)
+    }
+
+    fn active_program_on(frame: &Frame) -> Option<String> {
+        active_window_on(frame).and_then(program_of)
+    }
+
+    pub fn window_showing(frame: &Frame, area: Area) -> Option<isize> {
+        if area.width == frame.width && area.height == frame.height {
+            if let Some(active) = active_window_on(frame) {
+                return Some(active.0 as isize);
+            }
+        }
+        let mut handles = Vec::new();
+        for row in 1..6 {
+            for column in 1..6 {
+                let point = POINT {
+                    x: frame.left + (area.x + area.width * column / 6) as i32,
+                    y: frame.top + (area.y + area.height * row / 6) as i32,
+                };
+                let window = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
+                if !window.0.is_null() {
+                    handles.push((window.0 as isize).to_string());
+                }
+            }
+        }
+        most_common(&handles)?.parse().ok()
+    }
+
+    pub fn close_tab_in(window: isize) -> bool {
+        let window = HWND(window as *mut _);
+        if !unsafe { SetForegroundWindow(window) }.as_bool() {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        if unsafe { GetForegroundWindow() } != window {
+            return false;
+        }
+        let presses = [
+            key(VK_CONTROL, KEYBD_EVENT_FLAGS(0)),
+            key(VK_W, KEYBD_EVENT_FLAGS(0)),
+            key(VK_W, KEYEVENTF_KEYUP),
+            key(VK_CONTROL, KEYEVENTF_KEYUP),
+        ];
+        unsafe {
+            SendInput(&presses, std::mem::size_of::<INPUT>() as i32);
+        }
+        true
     }
 
     pub fn program_showing(frame: &Frame, area: Area) -> Option<String> {
@@ -522,6 +588,16 @@ mod tests {
         fn adult_score(&mut self, frame: &Frame, area: Area) -> Result<f32, String> {
             let corner = area.x + area.width == frame.width && area.y + area.height == frame.height;
             Ok(if area.width == frame.width { 0.95 } else if corner { 0.99 } else { 0.1 })
+        }
+    }
+
+    #[test]
+    fn only_browsers_get_a_tab_closed_and_the_name_is_matched_loosely() {
+        for program in ["chrome.exe", "Brave.EXE", " msedge.exe ", "firefox.exe", "vivaldi.exe"] {
+            assert!(supports_tab_close(program), "{program}");
+        }
+        for program in ["", "winword.exe", "explorer.exe", "notepad.exe", "brave", "mybrave.exe"] {
+            assert!(!supports_tab_close(program), "{program}");
         }
     }
 

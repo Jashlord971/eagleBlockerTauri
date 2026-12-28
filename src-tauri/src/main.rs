@@ -2083,6 +2083,7 @@ fn start_screen_guard(app_handle: tauri::AppHandle) {
                 Ok(Some(hit)) => {
                     let found = screen_guard::desktop::program_showing(&frames[hit.monitor], hit.area);
                     screen_guard::remember_picture(&frames[hit.monitor], hit.area);
+                    screen_guard::remember_window(screen_guard::desktop::window_showing(&frames[hit.monitor], hit.area));
                     screen_guard::flag(screen_guard::closable_app(found, &own_exe_name()));
                     watcher = screen_guard::Watcher::default();
                     show_screen_overlay(&app_handle);
@@ -2108,10 +2109,12 @@ fn close_flagged_app(window: tauri::Window, app_handle: tauri::AppHandle) -> Res
         return Err("only the overlay can close the flagged app".to_string());
     }
     let target = screen_guard::offender().unwrap_or_default();
+    let tab_window = if cfg!(debug_assertions) && screen_guard::supports_tab_close(&target) { screen_guard::window() } else { None };
     SCREEN_CLOSING.store(true, Ordering::SeqCst);
     thread::spawn(move || {
-        let closed = !target.is_empty()
-            && run_hidden_output("taskkill", &["/F", "/IM", &target]).is_ok_and(|output| output.status.success());
+        let closed = tab_window.is_some_and(screen_guard::desktop::close_tab_in)
+            || (!target.is_empty()
+                && run_hidden_output("taskkill", &["/F", "/IM", &target]).is_ok_and(|output| output.status.success()));
         close_overlay_window(app_handle);
         thread::sleep(Duration::from_millis(500));
         if !closed {
