@@ -23,7 +23,7 @@ function parseDeleteTargetFromSettingId(rawSettingId) {
 
 function changeKind(rawSettingId) {
     const scope = String(rawSettingId || '').split('-->')[0];
-    if (scope === 'whitelistedApps' || scope === 'whitelistedWebsites') return 'whitelist';
+    if (scope === 'whitelistedWebsites') return 'whitelist';
     if (scope === 'allowedForRaiseLimitApps') return 'limit';
     return 'delete';
 }

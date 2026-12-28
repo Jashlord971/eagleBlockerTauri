@@ -2,7 +2,6 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
 
-pub const WHITELIST: &str = "whitelistedApps";
 pub const LIMITS: &str = "appUsageLimits";
 pub const RAISE_ALLOWED: &str = "allowedForRaiseLimitApps";
 const LONGEST_COUNTED_GAP_SECONDS: u64 = 15;
@@ -14,34 +13,6 @@ fn plain_name(name: &str) -> String {
 
 fn entries<'a>(data: &'a Map<String, Value>, key: &str) -> &'a [Value] {
     data.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
-}
-
-pub fn is_whitelisted(data: &Map<String, Value>, process: &str) -> bool {
-    let name = plain_name(process);
-    !name.is_empty() && entries(data, WHITELIST).iter().any(|entry| plain_name(&crate::process_key(entry)) == name)
-}
-
-pub fn without_whitelisted(data: &Map<String, Value>, running: &HashSet<String>) -> HashSet<String> {
-    running.iter().filter(|process| !is_whitelisted(data, process)).cloned().collect()
-}
-
-pub fn whitelist_add(data: &mut Map<String, Value>, apps: Vec<Value>, delay: u64) -> Result<(), String> {
-    if delay > 0 {
-        return Err("adding a whitelisted app has to wait for the delay".into());
-    }
-    for app in apps {
-        let name = plain_name(&crate::process_key(&app));
-        if name.is_empty() || is_whitelisted(data, &name) {
-            continue;
-        }
-        crate::list_mut(data, WHITELIST).push(app);
-    }
-    Ok(())
-}
-
-pub fn whitelist_remove(data: &mut Map<String, Value>, process: &str) {
-    let name = plain_name(process);
-    crate::list_mut(data, WHITELIST).retain(|entry| plain_name(&crate::process_key(entry)) != name);
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -220,43 +191,6 @@ mod tests {
 
     fn game(minutes: u64) -> Limit {
         Limit { process: "Game.exe".into(), display: "Game".into(), minutes }
-    }
-
-    #[test]
-    fn a_whitelisted_app_is_matched_with_or_without_exe_and_in_any_case() {
-        let data = data(json!({ "whitelistedApps": ["Tor Browser.exe", { "processName": "psiphon3.exe", "displayName": "Psiphon" }] }));
-        for name in ["tor browser.exe", "TOR BROWSER", "psiphon3", "Psiphon3.EXE"] {
-            assert!(is_whitelisted(&data, name), "{name}");
-        }
-        for name in ["", "  ", "openvpn.exe"] {
-            assert!(!is_whitelisted(&data, name), "{name}");
-        }
-        assert!(!is_whitelisted(&Map::new(), "tor browser.exe"));
-    }
-
-    #[test]
-    fn whitelisted_apps_are_taken_out_of_the_running_set() {
-        let data = data(json!({ "whitelistedApps": ["psiphon3.exe"] }));
-        let left = without_whitelisted(&data, &running(&["psiphon3.exe", "openvpn.exe", "explorer.exe"]));
-        assert_eq!(left, running(&["openvpn.exe", "explorer.exe"]));
-    }
-
-    #[test]
-    fn adding_to_the_whitelist_is_instant_only_without_a_delay() {
-        let mut data = Map::new();
-        let apps = vec![json!({ "processName": "a.exe", "displayName": "A" }), json!({ "processName": "A.EXE" }), json!({ "processName": " " })];
-        assert!(whitelist_add(&mut data, apps.clone(), 5_000).is_err());
-        assert!(data.get(WHITELIST).is_none());
-        whitelist_add(&mut data, apps, 0).unwrap();
-        assert_eq!(data[WHITELIST], json!([{ "processName": "a.exe", "displayName": "A" }]));
-    }
-
-    #[test]
-    fn removing_from_the_whitelist_is_always_allowed() {
-        let mut data = data(json!({ "whitelistedApps": ["a.exe", { "processName": "b.exe" }, "c.exe"] }));
-        whitelist_remove(&mut data, "A");
-        whitelist_remove(&mut data, "b.EXE");
-        assert_eq!(data[WHITELIST], json!(["c.exe"]));
     }
 
     #[test]

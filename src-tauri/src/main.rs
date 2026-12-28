@@ -632,20 +632,6 @@ fn remove_blocked_app(process_name: String, app_handle: tauri::AppHandle) -> Res
 }
 
 #[tauri::command]
-fn add_whitelisted_apps(apps: Vec<Value>, app_handle: tauri::AppHandle) -> Result<(), String> {
-    let delay = get_delay_time_out(app_handle.clone())?;
-    change_block_data(&app_handle, |data| app_rules::whitelist_add(data, apps, delay))
-}
-
-#[tauri::command]
-fn remove_whitelisted_app(process_name: String, app_handle: tauri::AppHandle) -> Result<(), String> {
-    change_block_data(&app_handle, |data| {
-        app_rules::whitelist_remove(data, &process_name);
-        Ok(())
-    })
-}
-
-#[tauri::command]
 fn check_whitelist_website(site: String, app_handle: tauri::AppHandle) -> Result<String, String> {
     let site = normalize_host(&site).ok_or("invalid website")?;
     let data = read_json_map(&get_app_file_path(&app_handle, "blockData.json")?)?;
@@ -1937,7 +1923,6 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
             let mut has_flagged = false;
 
             let block_data_snapshot = load_block_data(&app_clone).unwrap_or_default();
-            let unwhitelisted_snapshot = app_rules::without_whitelisted(&block_data_snapshot, &running_snapshot);
             let reached_app_limit = if protection_on {
                 usage_tracker.tick(app_rules::today(), std::time::Instant::now(), &app_rules::limits(&block_data_snapshot), &running_snapshot)
             } else {
@@ -1963,7 +1948,7 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
 
             if !has_flagged {
                 if protection_on {
-                    has_flagged = keep_pinned_flag(&app_clone, &unwhitelisted_snapshot);
+                    has_flagged = keep_pinned_flag(&app_clone, &running_snapshot);
                 }
 
                 if !has_flagged && protection_on {
@@ -1979,7 +1964,7 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
                 }
 
                 if !has_flagged && protection_on {
-                    has_flagged = flag_bypass_tools(app_clone.clone(), unwhitelisted_snapshot.clone()).unwrap_or(false);
+                    has_flagged = flag_bypass_tools(app_clone.clone(), running_snapshot.clone()).unwrap_or(false);
                 }
 
                 if !has_flagged && protection_on {
@@ -1995,7 +1980,7 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
                 }
 
                 if !has_flagged && block_unsupported_browsers {
-                    has_flagged = flag_proxies_and_dns_bypassers(app_clone.clone(), unwhitelisted_snapshot.clone()).unwrap_or(false);
+                    has_flagged = flag_proxies_and_dns_bypassers(app_clone.clone(), running_snapshot.clone()).unwrap_or(false);
                 }
 
                 if !has_flagged && protection_on && is_supported_browser_running(running_snapshot.clone()).unwrap_or(false) {
@@ -2602,7 +2587,6 @@ fn build_menu() -> Menu {
     let home = CustomMenuItem::new("menu-home".to_string(), "Home");
     let block_apps = CustomMenuItem::new("menu-block-apps".to_string(), "Block Apps");
     let block_websites = CustomMenuItem::new("menu-block-websites".to_string(), "Block Websites");
-    let whitelist_apps = CustomMenuItem::new("menu-whitelist-apps".to_string(), "Whitelist Apps");
     let whitelist_websites = CustomMenuItem::new("menu-whitelist-websites".to_string(), "Whitelist Websites");
     let app_limits = CustomMenuItem::new("menu-app-limits".to_string(), "App Limits");
     let settings = CustomMenuItem::new("menu-settings".to_string(), "Settings");
@@ -2611,7 +2595,6 @@ fn build_menu() -> Menu {
         .add_item(home)
         .add_item(block_apps)
         .add_item(block_websites)
-        .add_item(whitelist_apps)
         .add_item(whitelist_websites)
         .add_item(app_limits)
         .add_item(settings)
@@ -3273,7 +3256,6 @@ fn menu_id_to_page(id: &str) -> Option<&'static str> {
       "menu-home" => Some("index.html"),
       "menu-block-apps" => Some("blockApps.html"),
       "menu-block-websites" => Some("blockWebsites.html"),
-      "menu-whitelist-apps" => Some("whitelistApps.html"),
       "menu-whitelist-websites" => Some("whitelistWebsites.html"),
       "menu-app-limits" => Some("appLimits.html"),
       "menu-settings" => Some("delaySettings.html"),
@@ -4024,8 +4006,6 @@ fn main() {
             get_block_data,
             add_blocked_apps,
             remove_blocked_app,
-            add_whitelisted_apps,
-            remove_whitelisted_app,
             check_whitelist_website,
             add_whitelisted_website,
             remove_whitelisted_website,
