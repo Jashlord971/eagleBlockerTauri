@@ -120,8 +120,8 @@ fn picture_bmp(frame: &Frame, area: Area) -> Vec<u8> {
     for row in (0..height).rev() {
         let y = area.y + row * scale;
         for column in 0..width {
-            let at = (y * frame.width + area.x + column * scale) * 3;
-            bmp.extend_from_slice(&[frame.rgb[at + 2], frame.rgb[at + 1], frame.rgb[at]]);
+            let at = (y * frame.width + area.x + column * scale) * 4;
+            bmp.extend_from_slice(&frame.bgra[at..at + 3]);
         }
         bmp.resize(bmp.len() + padding, 0);
     }
@@ -152,7 +152,7 @@ pub struct Frame {
     pub top: i32,
     pub width: usize,
     pub height: usize,
-    pub rgb: Vec<u8>,
+    pub bgra: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -197,10 +197,10 @@ pub fn model_input(frame: &Frame, area: Area) -> Vec<f32> {
             let right = (area.x + (column + 1) * area.width / SIDE).max(left + 1);
             let mut sum = [0u32; 3];
             for y in top..bottom {
-                for pixel in frame.rgb[(y * frame.width + left) * 3..(y * frame.width + right) * 3].chunks_exact(3) {
-                    for channel in 0..3 {
-                        sum[channel] += u32::from(pixel[channel]);
-                    }
+                for pixel in frame.bgra[(y * frame.width + left) * 4..(y * frame.width + right) * 4].chunks_exact(4) {
+                    sum[0] += u32::from(pixel[2]);
+                    sum[1] += u32::from(pixel[1]);
+                    sum[2] += u32::from(pixel[0]);
                 }
             }
             let count = ((bottom - top) * (right - left)) as f32;
@@ -247,7 +247,7 @@ fn fingerprint(frames: &[Frame]) -> u64 {
     let mut hasher = DefaultHasher::new();
     for frame in frames {
         (frame.width, frame.height).hash(&mut hasher);
-        frame.rgb.hash(&mut hasher);
+        frame.bgra.hash(&mut hasher);
     }
     hasher.finish()
 }
@@ -265,11 +265,12 @@ pub fn debug_note(message: String) {
 }
 
 pub fn mean_brightness(frame: &Frame) -> f32 {
-    let samples: Vec<u8> = frame.rgb.iter().step_by(97).copied().collect();
+    let samples: Vec<&[u8]> = frame.bgra.chunks_exact(4).step_by(32).collect();
     if samples.is_empty() {
         return 0.0;
     }
-    samples.iter().map(|value| f32::from(*value)).sum::<f32>() / samples.len() as f32
+    let total: f32 = samples.iter().map(|pixel| f32::from(pixel[0]) + f32::from(pixel[1]) + f32::from(pixel[2])).sum();
+    total / (samples.len() * 3) as f32
 }
 
 fn find_adult_content(judge: &mut dyn Judge, frames: &[Frame]) -> Result<Option<Hit>, String> {
@@ -432,8 +433,10 @@ pub mod desktop {
         if !copied {
             return Err("the screen could not be captured".to_string());
         }
-        let rgb = bgra.chunks_exact(4).flat_map(|pixel| [pixel[2], pixel[1], pixel[0]]).collect();
-        Ok(Frame { left: area.left, top: area.top, width: width as usize, height: height as usize, rgb })
+        for pixel in bgra.chunks_exact_mut(4) {
+            pixel[3] = 255;
+        }
+        Ok(Frame { left: area.left, top: area.top, width: width as usize, height: height as usize, bgra })
     }
 
     fn program_of(window: HWND) -> Option<String> {
@@ -579,7 +582,7 @@ mod tests {
     }
 
     fn frame(width: usize, height: usize, shade: u8) -> Frame {
-        Frame { left: 0, top: 0, width, height, rgb: vec![shade; width * height * 3] }
+        Frame { left: 0, top: 0, width, height, bgra: vec![shade; width * height * 4] }
     }
 
     struct SectionJudge;
@@ -612,7 +615,7 @@ mod tests {
 
     #[test]
     fn the_picture_is_a_bottom_up_bgr_bitmap_padded_to_four_bytes() {
-        let one = Frame { left: 0, top: 0, width: 1, height: 1, rgb: vec![10, 20, 30] };
+        let one = Frame { left: 0, top: 0, width: 1, height: 1, bgra: vec![30, 20, 10, 255] };
         let bmp = picture_bmp(&one, Area { x: 0, y: 0, width: 1, height: 1 });
         assert_eq!(&bmp[0..2], b"BM");
         assert_eq!(bmp.len(), 58);
@@ -636,8 +639,8 @@ mod tests {
     #[test]
     fn only_the_flagged_area_is_cropped_into_the_picture() {
         let mut screen = frame(4, 4, 0);
-        let at = (2 * 4 + 1) * 3;
-        screen.rgb[at..at + 3].copy_from_slice(&[200, 100, 50]);
+        let at = (2 * 4 + 1) * 4;
+        screen.bgra[at..at + 4].copy_from_slice(&[50, 100, 200, 255]);
         let bmp = picture_bmp(&screen, Area { x: 1, y: 2, width: 1, height: 1 });
         assert_eq!(&bmp[54..58], &[50, 100, 200, 0]);
         assert!(picture_data_url(&screen, Area { x: 1, y: 2, width: 1, height: 1 }).starts_with("data:image/bmp;base64,Qk"));
@@ -647,7 +650,7 @@ mod tests {
     fn brightness_is_the_average_shade_and_a_black_frame_is_zero() {
         assert_eq!(mean_brightness(&frame(40, 40, 0)), 0.0);
         assert_eq!(mean_brightness(&frame(40, 40, 200)), 200.0);
-        assert_eq!(mean_brightness(&Frame { left: 0, top: 0, width: 0, height: 0, rgb: Vec::new() }), 0.0);
+        assert_eq!(mean_brightness(&Frame { left: 0, top: 0, width: 0, height: 0, bgra: Vec::new() }), 0.0);
     }
 
     #[test]
@@ -685,9 +688,9 @@ mod tests {
     #[test]
     fn shrinking_averages_the_pixels_and_keeps_channels_apart() {
         let mut picture = frame(448, 448, 0);
-        for pixel in picture.rgb.chunks_exact_mut(3) {
-            pixel[0] = 200;
-            pixel[2] = 40;
+        for pixel in picture.bgra.chunks_exact_mut(4) {
+            pixel[2] = 200;
+            pixel[0] = 40;
         }
         let input = model_input(&picture, Area { x: 0, y: 0, width: 448, height: 448 });
         assert_eq!(input[0], 200.0);
