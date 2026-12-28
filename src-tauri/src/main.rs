@@ -187,8 +187,8 @@ const WATCHDOG_KEY: &str = "watchdogService";
 const WATCHDOG_UNLOCKED: &str = "watchdogUnlocked";
 const SCREEN_KEY: &str = "screenCaptureProtection";
 const SCREEN_UNLOCKED: &str = "screenCaptureUnlocked";
-const SCREEN_SCAN_INTERVAL: Duration = Duration::from_secs(3);
-const SCREEN_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
+const SCREEN_SCAN_INTERVAL: Duration = Duration::ZERO;
+const SCREEN_RECHECK_INTERVAL: Duration = Duration::ZERO;
 const DNS_LENIENT_REQUEST: &str = "dnsLenient";
 const DNS_STRICT: &str = "dnsStrict";
 const DNS_BEFORE: &str = "dnsBefore";
@@ -2103,6 +2103,7 @@ fn start_screen_guard(app_handle: tauri::AppHandle) {
     thread::spawn(move || {
         let mut judge: Option<screen_guard::ModelJudge> = None;
         let mut watcher = screen_guard::Watcher::default();
+        let mut frames: Vec<screen_guard::Frame> = Vec::new();
         loop {
             let soon = watcher.suspects() || screen_guard::flagged();
             thread::sleep(if soon { SCREEN_RECHECK_INTERVAL } else { SCREEN_SCAN_INTERVAL });
@@ -2114,6 +2115,7 @@ fn start_screen_guard(app_handle: tauri::AppHandle) {
                 }
                 judge = None;
                 watcher = screen_guard::Watcher::default();
+                frames = Vec::new();
                 continue;
             }
 
@@ -2130,7 +2132,8 @@ fn start_screen_guard(app_handle: tauri::AppHandle) {
                     continue;
                 }
                 let Some(judge) = judge.as_mut() else { continue };
-                match watcher.gone(judge, &screen_guard::desktop::frames()) {
+                screen_guard::desktop::refresh(&mut frames);
+                match watcher.gone(judge, &frames) {
                     Ok(true) => {
                         screen_guard::clear();
                         close_overlay_window(app_handle.clone());
@@ -2150,10 +2153,20 @@ fn start_screen_guard(app_handle: tauri::AppHandle) {
             }
             let Some(judge) = judge.as_mut() else { continue };
 
-            let frames = screen_guard::desktop::frames();
-            match watcher.check(judge, &frames) {
+            let started = std::time::Instant::now();
+            screen_guard::desktop::refresh(&mut frames);
+            let captured = started.elapsed();
+            let outcome = watcher.check(judge, &frames);
+            screen_guard::debug_note(format!(
+                "capture took {} ms, check took {} ms",
+                captured.as_millis(),
+                (started.elapsed() - captured).as_millis()
+            ));
+            match outcome {
                 Ok(Some(hit)) => {
                     let found = screen_guard::desktop::program_showing(&frames[hit.monitor], hit.area);
+                    screen_guard::remember_picture(&frames[hit.monitor], hit.area);
+                    screen_guard::remember_window(screen_guard::desktop::window_showing(&frames[hit.monitor], hit.area));
                     screen_guard::flag(screen_guard::closable_app(found, &own_exe_name()));
                     watcher = screen_guard::Watcher::default();
                     show_screen_overlay(&app_handle);
@@ -2166,15 +2179,25 @@ fn start_screen_guard(app_handle: tauri::AppHandle) {
 }
 
 #[tauri::command]
+fn get_flagged_picture(window: tauri::Window) -> Option<String> {
+    if !is_overlay_label(window.label()) {
+        return None;
+    }
+    screen_guard::picture()
+}
+
+#[tauri::command]
 fn close_flagged_app(window: tauri::Window, app_handle: tauri::AppHandle) -> Result<(), String> {
     if !is_overlay_label(window.label()) {
         return Err("only the overlay can close the flagged app".to_string());
     }
     let target = screen_guard::offender().unwrap_or_default();
+    let tab_window = if screen_guard::supports_tab_close(&target) { screen_guard::window() } else { None };
     SCREEN_CLOSING.store(true, Ordering::SeqCst);
     thread::spawn(move || {
-        let closed = !target.is_empty()
-            && run_hidden_output("taskkill", &["/F", "/IM", &target]).is_ok_and(|output| output.status.success());
+        let closed = tab_window.is_some_and(screen_guard::desktop::close_tab_in)
+            || (!target.is_empty()
+                && run_hidden_output("taskkill", &["/F", "/IM", &target]).is_ok_and(|output| output.status.success()));
         close_overlay_window(app_handle);
         thread::sleep(Duration::from_millis(500));
         if !closed {
@@ -4098,6 +4121,7 @@ fn main() {
             get_block_data_for_block_websites,
             activate_app_and_settings_protection,
             close_flagged_app,
+            get_flagged_picture,
             turn_off_screen_protection
         ])
         .run(tauri::generate_context!())

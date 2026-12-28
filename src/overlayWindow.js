@@ -5,6 +5,7 @@ let appInfo;
 document.addEventListener('DOMContentLoaded', async () => {
     initializeCloseButton();
     setUpAppInfo();
+    showFlaggedPicture();
     hideElement('hidden');
     await initializeRemoveExtensionsButton();
 });
@@ -60,6 +61,28 @@ async function initializeRemoveExtensionsButton(){
             }
         }
     });
+}
+
+async function showFlaggedPicture(){
+    if(appInfo.code !== 'adult-content'){
+        return;
+    }
+    let picture = null;
+    try{
+        picture = await invoke('get_flagged_picture');
+    }
+    catch(error){
+        return;
+    }
+    if(!picture){
+        return;
+    }
+    const image = document.createElement('img');
+    image.id = 'flaggedPicture';
+    image.src = picture;
+    image.style.cssText = 'display:block;margin:20px auto;max-width:480px;max-height:300px;border:2px solid white;';
+    const paragraph = document.getElementById('warning-paragraph');
+    paragraph.insertAdjacentElement('afterend', image);
 }
 
 function hideButton(){
@@ -182,13 +205,21 @@ function setUpAppInfo(){
     }
     else if(code === "adult-content"){
         const found = appInfo.processName;
-        paragraph.textContent = found
-                ? "We detected adult content on your screen in " + formatAppName('', found) + ". " +
-                  "Press the button to close it and this overlay."
-                : "We detected adult content on your screen. " +
-                  "Press the button to minimize your windows and close this overlay.";
+        const tabBrowsers = ['chrome.exe', 'msedge.exe', 'brave.exe', 'firefox.exe', 'opera.exe', 'opera_gx.exe', 'vivaldi.exe'];
+        const inBrowser = tabBrowsers.includes((found || '').trim().toLowerCase());
+        if(inBrowser){
+            paragraph.textContent = "We detected adult content on your screen in " + formatAppName('', found) + ". " +
+                    "Press the button to close the tab and this overlay. If the tab cannot be closed, the whole browser is closed instead.";
+        }
+        else{
+            paragraph.textContent = found
+                    ? "We detected adult content on your screen in " + formatAppName('', found) + ". " +
+                      "Press the button to close it and this overlay."
+                    : "We detected adult content on your screen. " +
+                      "Press the button to minimize your windows and close this overlay.";
+        }
         const screenButton = document.getElementById('closeBtn');
-        if(screenButton) screenButton.textContent = found ? "Close App and Overlay" : "Hide Windows and Close Overlay";
+        if(screenButton) screenButton.textContent = inBrowser ? "Close Tab and Overlay" : (found ? "Close App and Overlay" : "Hide Windows and Close Overlay");
     }
 
     const isSystem = code === 'protected-system-app';
