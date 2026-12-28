@@ -2,7 +2,7 @@ const { invoke, appWindow } = window.__TAURI__.tauri;
 const {emit, listen} = window.__TAURI__.event;
 
 let settingId;
-let remainingTime;
+let target = null;
 let preferredDisplayName = '';
 
 function getPreferredTargetName(rawSettingId, preferredName) {
@@ -33,7 +33,7 @@ function buildDeleteProgressTitle(rawSettingId, preferredName = '') {
     const target = getPreferredTargetName(rawSettingId, preferredName);
     const change = changeKind(rawSettingId);
     if (change === 'whitelist') return `Delay change in progress to whitelist ${kind}: ${target}`;
-    if (change === 'limit') return `Delay change in progress to raise or remove the limit of ${kind}: ${target}`;
+    if (change === 'limit') return `Delay change in progress to loosen or remove the limit of ${kind}: ${target}`;
     return `Delay change in progress to delete ${kind}: ${target}`;
 }
 
@@ -59,7 +59,7 @@ function configureConfirmCopy(rawSettingId, preferredName = '') {
         }
         if (change === 'limit') {
             titleEl.textContent = `Confirm limit change`;
-            bodyEl.textContent = `Are you sure you want to raise or remove the usage limit of ${target}? If you confirm, you will be able to do it once the delay timeout has passed.`;
+            bodyEl.textContent = `Are you sure you want to loosen or remove the usage limit of ${target}? If you confirm, you will be able to do it once the delay timeout has passed.`;
             return;
         }
         titleEl.textContent = `Confirm ${kind} deletion`;
@@ -67,18 +67,14 @@ function configureConfirmCopy(rawSettingId, preferredName = '') {
         return;
     }
 
-    const accountActions = {
+    const namedChanges = {
         logout: ['Log out', 'You will be signed out once the delay has passed. Protection stays on.'],
-        approvalMode: ['Go back to a time delay', 'Changes will wait for the time delay instead of your partner.'],
+        delayTimeOut: ['Shorten the delay', 'The shorter delay starts once the current delay has passed.'],
+        overlayTimeout: ['Shorten the overlay timeout', 'The shorter timeout starts once the delay has passed.'],
+        dnsLenient: ['Request less strict DNS', 'Once the delay has passed you will be able to switch to the less strict level. Your DNS stays strict until then.'],
     };
-    if (accountActions[rawSettingId]) {
-        [titleEl.textContent, bodyEl.textContent] = accountActions[rawSettingId];
-        return;
-    }
-
-    if (rawSettingId === 'dnsLenient') {
-        titleEl.textContent = 'Request less strict DNS';
-        bodyEl.textContent = 'Once the delay has passed you will be able to switch to the less strict level. Your DNS stays strict until then.';
+    if (namedChanges[rawSettingId]) {
+        [titleEl.textContent, bodyEl.textContent] = namedChanges[rawSettingId];
         return;
     }
 
@@ -86,82 +82,88 @@ function configureConfirmCopy(rawSettingId, preferredName = '') {
     bodyEl.textContent = 'Are you sure you would like to disable this configuration? Clicking yes will set a timer and the setting will only be disabled once the delay timeout at the time of prompting has passed.';
 }
 
-async function init(){
-    const modal = document.querySelector('.modal-content');
-    const cancelBtn = document.getElementById('cancelBtn');
-    const confirmBtn = document.getElementById('confirmBtn');
+function byId(id) {
+    return document.getElementById(id);
+}
 
+function request(method) {
+    return invoke('request_change', {settingId, target, method});
+}
+
+async function init(){
     const params = new URLSearchParams(window.location.search);
     settingId = params.get('key');
+    target = params.has('target') ? Number(params.get('target')) : null;
     preferredDisplayName = (params.get('displayName') || '').trim();
     document.title = isDeletionSettingId(settingId)
         ? buildDeleteProgressTitle(settingId, preferredDisplayName)
         : 'Delay Status';
     configureConfirmCopy(settingId, preferredDisplayName);
+    byId('cancelBtn').addEventListener('click', closeModal);
 
-    invoke('get_change_status', { settingId })
-        .then(statusChange => {
-            if(!statusChange.isChanging){
+    const status = await invoke('get_change_status', { settingId });
+    if(status.awaitingPartner){
+        showWaiting();
+        return;
+    }
+    if(status.isChanging){
+        const delayTime = status.delayTimeOutAtTimeOfChange || status.currentTimeout || 180000;
+        showProgressBar(status.timeRemaining, delayTime);
+        return;
+    }
+
+    const account = await invoke('get_account').catch(() => null);
+    offerChoices(Boolean(account && account.uid));
+}
+
+function offerChoices(signedIn){
+    const confirmBtn = byId('confirmBtn');
+    const partnerBtn = byId('partnerBtn');
+    const body = byId('confirmBody');
+
+    const choose = async method => {
+        confirmBtn.disabled = true;
+        partnerBtn.disabled = true;
+        try {
+            const outcome = await request(method);
+            if(outcome === 'sent'){
+                body.textContent = 'Request sent. The change happens if your partner approves it.';
+                setTimeout(closeModal, 2500);
                 return;
             }
-            const delayTime = statusChange.delayTimeOutAtTimeOfChange || statusChange.currentTimeout || 180000;
-            showProgressBar(statusChange.timeRemaining, delayTime);
-        });
-
-
-    if(cancelBtn){
-        cancelBtn.addEventListener('click', () => {
-            if(modal && modal.style && modal.style.display){
-                modal.style.display = 'none';
-            }
             closeModal();
-        });
+        } catch (error) {
+            body.textContent = method === 'partner'
+                ? `${error} You can still use the time delay.`
+                : String(error);
+            confirmBtn.disabled = false;
+            partnerBtn.disabled = false;
+        }
+    };
+
+    if(signedIn){
+        body.textContent = `${byId('confirmTitle').textContent}: do you want to wait for the time delay, or ask your accountability partner?`;
+        confirmBtn.textContent = 'Time delay';
+        partnerBtn.style.display = '';
+        partnerBtn.addEventListener('click', () => choose('partner'));
     }
+    confirmBtn.addEventListener('click', () => choose('delay'));
+}
 
-    offerPartner(document.getElementById('partnerBtn'));
-
-    if (confirmBtn && await invoke('approval_mode').catch(() => 'delay') === 'partner') {
-        confirmBtn.style.display = 'none';
-        document.getElementById('confirmBody').textContent =
-            'Your accountability partner has to approve this. Nothing changes until they do.';
-    }
-
-    if(confirmBtn){
-        confirmBtn.addEventListener('click', () => {
-            if(modal){
-                modal.style.display = 'none';
-            }
-
-            invoke('start_countdown_timer', {settingId})
-                .then(() => {
-                    closeModal();
-                });
-        });
-    }
-
+function showWaiting(){
+    byId('confirmTitle').textContent = 'Waiting for your partner';
+    byId('confirmBody').textContent = 'Your accountability partner has not answered yet. Nothing changes until they approve.';
+    byId('cancelBtn').textContent = 'Close';
+    const confirmBtn = byId('confirmBtn');
+    confirmBtn.textContent = 'Cancel request';
+    confirmBtn.addEventListener('click', async () => {
+        confirmBtn.disabled = true;
+        await invoke('cancel_request', { settingId });
+        closeModal();
+    });
 }
 
 init();
-
-async function offerPartner(partnerBtn){
-    if(!partnerBtn || !(await invoke('partner_email').catch(() => null))){
-        return;
-    }
-    partnerBtn.style.display = '';
-    partnerBtn.addEventListener('click', () => {
-        partnerBtn.disabled = true;
-        const body = document.getElementById('confirmBody');
-        invoke('ask_partner', {settingId})
-            .then(() => {
-                body.textContent = 'Request sent. The change happens if your partner approves it.';
-                setTimeout(closeModal, 2500);
-            })
-            .catch(error => {
-                body.textContent = String(error);
-                partnerBtn.disabled = false;
-            });
-    });
-}
 
 function closeModal(){
     invoke('close_invoking_window');

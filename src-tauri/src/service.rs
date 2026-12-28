@@ -75,10 +75,6 @@ pub fn rejects_weakening(old: &Map<String, Value>, new: &Map<String, Value>) -> 
     if crate::overlay_guard::shortened_without_unlock(old, new) {
         return Some("the overlay timeout cannot be shortened before the countdown has finished");
     }
-    let partner_approves = |map: &Map<String, Value>| map.get("approvalMode").and_then(Value::as_str) == Some("partner");
-    if partner_approves(old) && !partner_approves(new) && !flag(old, "approvalUnlocked") {
-        return Some("partner approval cannot be switched off without the partner");
-    }
     None
 }
 
@@ -1006,17 +1002,6 @@ mod tests {
         assert!(rejects_weakening(&prefs(false, false), &prefs(false, false)).is_none());
         assert!(rejects_weakening(&prefs(false, false), &prefs(true, false)).is_none());
         assert!(rejects_weakening(&prefs(true, false), &Map::new()).is_some());
-    }
-
-    #[test]
-    fn partner_approval_is_only_switched_off_with_the_unlock() {
-        let mode = |mode: &str, unlocked: bool| {
-            json!({ "approvalMode": mode, "approvalUnlocked": unlocked }).as_object().cloned().unwrap()
-        };
-        assert!(rejects_weakening(&mode("partner", false), &mode("delay", false)).is_some());
-        assert!(rejects_weakening(&mode("partner", false), &Map::new()).is_some());
-        assert!(rejects_weakening(&mode("partner", true), &mode("delay", false)).is_none());
-        assert!(rejects_weakening(&mode("delay", false), &mode("partner", false)).is_none());
     }
 
     #[test]

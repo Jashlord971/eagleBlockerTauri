@@ -415,4 +415,3 @@ function listenForRefresh(){
 function listenForTimerUpdate(){
     return listen("timer-updated", () => window.location.reload());
 }
-

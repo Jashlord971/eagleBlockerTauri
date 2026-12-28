@@ -5,6 +5,75 @@ function normalize(value) {
     return String(value || '').trim().toLowerCase().replace(/\.exe$/, '');
 }
 
+const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const ALL_DAYS = 'TTTTTTT';
+
+function dayNames(days) {
+    if (days === ALL_DAYS) return 'Daily';
+    return DAY_NAMES.filter((name, index) => days[index] === 'T').join(', ');
+}
+
+function duration(minutes) {
+    const hours = Math.floor(minutes / 60);
+    const rest = Math.floor(minutes % 60);
+    if (!hours) return rest + ' min';
+    return rest ? `${hours} h ${rest} min` : `${hours} h`;
+}
+
+function labelledBox(container, text) {
+    const label = document.createElement('label');
+    label.style.display = 'block';
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    label.appendChild(box);
+    label.appendChild(document.createTextNode(' ' + text));
+    container.appendChild(label);
+    return box;
+}
+
+function limitFields(container, minutes, days) {
+    container.textContent = '';
+    const caption = document.createElement('label');
+    caption.textContent = 'Max hours of usage per day: ';
+    const hours = document.createElement('input');
+    hours.type = 'number';
+    hours.min = '0';
+    hours.max = '24';
+    hours.step = 'any';
+    hours.value = String(Math.round(minutes / 60 * 100) / 100);
+    hours.style.width = '90px';
+    caption.appendChild(hours);
+    container.appendChild(caption);
+
+    const daily = labelledBox(container, 'Daily (all days)');
+    const boxes = DAY_NAMES.map(name => labelledBox(container, name));
+    daily.checked = days === ALL_DAYS;
+    boxes.forEach((box, index) => {
+        box.checked = days[index] === 'T';
+        box.disabled = daily.checked;
+        box.onchange = () => { if (boxes.every(other => other.checked)) { daily.checked = true; daily.onchange(); } };
+    });
+    daily.onchange = () => boxes.forEach(box => {
+        box.checked = daily.checked;
+        box.disabled = daily.checked;
+    });
+
+    return () => {
+        const value = Math.round(Number(hours.value) * 60);
+        const chosen = daily.checked ? ALL_DAYS : boxes.map(box => box.checked ? 'T' : 'F').join('');
+        if (!(value >= 1 && value <= 24 * 60)) {
+            showNotice('Enter a number of hours between 0 and 24.');
+            return null;
+        }
+        if (!chosen.includes('T')) {
+            showNotice('Select at least one day.');
+            return null;
+        }
+        showNotice('');
+        return { minutes: value, days: chosen };
+    };
+}
+
 function showNotice(message) {
     const notice = document.getElementById('notice');
     if (notice) notice.textContent = message || '';
@@ -23,6 +92,7 @@ function readLimits() {
                 processName: String(entry.processName).trim(),
                 displayName: String(entry.displayName || entry.processName).trim(),
                 minutes: Number(entry.minutes),
+                days: /^[TF]{7}$/.test(entry.days) && entry.days.includes('T') ? entry.days : ALL_DAYS,
                 usedSeconds: Number(seconds[normalize(entry.processName)] || 0),
                 delayFinished: ready.has(normalize(entry.processName))
             }));
@@ -72,27 +142,8 @@ function actionCell(item) {
     cell.style.gap = '8px';
     cell.style.alignItems = 'center';
 
-    const input = document.createElement('input');
-    input.type = 'number';
-    input.min = '1';
-    input.step = '1';
-    input.value = String(item.minutes);
-    input.style.width = '80px';
-
-    const save = styledButton('Set Limit', '#2E8B57');
-    save.onclick = () => {
-        const minutes = Math.floor(Number(input.value));
-        if (!(minutes >= 1)) {
-            showNotice('A limit has to be at least one minute.');
-            return;
-        }
-        showNotice('');
-        applyChange(
-            item,
-            () => invoke('set_app_limit', { processName: item.processName, displayName: item.displayName, minutes }),
-            minutes > item.minutes
-        );
-    };
+    const edit = styledButton('Edit', '#2E8B57');
+    edit.onclick = () => openEditor(item);
 
     const remove = styledButton(item.delayFinished ? 'Remove Now' : 'Remove', '#FF5555');
     remove.onclick = () => {
@@ -100,16 +151,35 @@ function actionCell(item) {
         applyChange(item, () => invoke('remove_app_limit', { processName: item.processName }), true);
     };
 
-    cell.appendChild(input);
-    cell.appendChild(save);
+    cell.appendChild(edit);
     cell.appendChild(remove);
     if (item.delayFinished) {
         const ready = document.createElement('span');
-        ready.textContent = 'Delay finished: you can raise or remove this limit now.';
+        ready.textContent = 'Delay finished: you can loosen or remove this limit now.';
         ready.style.fontSize = '12px';
         cell.appendChild(ready);
     }
     return cell;
+}
+
+function openEditor(item) {
+    const modal = document.getElementById('limitModal');
+    const close = () => { modal.style.display = 'none'; };
+    document.getElementById('limitTitle').textContent = `Edit daily limit: ${item.displayName}`;
+    const read = limitFields(document.getElementById('limitFields'), item.minutes, item.days);
+    modal.style.display = 'block';
+    document.getElementById('limitCancel').onclick = close;
+    document.getElementById('limitSave').onclick = () => {
+        const next = read();
+        if (!next) return;
+        close();
+        const loosens = next.minutes > item.minutes || [...item.days].some((day, index) => day === 'T' && next.days[index] === 'F');
+        applyChange(
+            item,
+            () => invoke('set_app_limit', { processName: item.processName, displayName: item.displayName, ...next }),
+            loosens
+        );
+    };
 }
 
 function textCell(text) {
@@ -135,8 +205,14 @@ function renderRows(list) {
         const row = document.createElement('tr');
         const used = Math.floor(item.usedSeconds / 60);
         row.appendChild(textCell(item.displayName));
-        row.appendChild(textCell(item.minutes + ' min'));
-        row.appendChild(textCell(used + ' min' + (item.usedSeconds >= item.minutes * 60 ? ' (limit reached)' : '')));
+        row.appendChild(textCell(`${duration(item.minutes)} · ${dayNames(item.days)}`));
+        const percent = Math.min(100, Math.round(used / item.minutes * 100));
+        const today = item.days[new Date().getDay()] === 'T';
+        const usedCell = textCell(today
+            ? `${duration(used)} / ${duration(item.minutes)} (${percent}%)${percent >= 100 ? ' · limit reached' : ''}`
+            : `${duration(used)} · no limit today`);
+        if (today && percent >= 80) usedCell.style.color = percent >= 100 ? '#FF8080' : '#FFA500';
+        row.appendChild(usedCell);
         row.appendChild(actionCell(item));
         tbody.appendChild(row);
     });
@@ -146,9 +222,9 @@ function renderTable() {
     return readLimits().then(renderRows).catch(error => console.error('Failed to render limits:', error));
 }
 
-function limitSelected(selected, minutes) {
+function limitSelected(selected, limit) {
     return selected.reduce(
-        (done, app) => done.then(() => invoke('set_app_limit', { processName: app.processName, displayName: app.displayName, minutes })),
+        (done, app) => done.then(() => invoke('set_app_limit', { processName: app.processName, displayName: app.displayName, ...limit })),
         Promise.resolve()
     ).then(() => renderTable());
 }
@@ -158,7 +234,7 @@ function openAppPicker() {
     const tbody = document.getElementById('appList');
     const searchInput = document.getElementById('appSearchInput');
     const addButton = document.getElementById('blockSelectedBtn');
-    const minutesInput = document.getElementById('limitMinutesInput');
+    const read = limitFields(document.getElementById('newLimitFields'), 60, ALL_DAYS);
     const close = () => { modal.style.display = 'none'; };
 
     tbody.innerHTML = '<tr><td colspan="2" style="text-align: center; padding: 20px;">Loading apps...</td></tr>';
@@ -202,14 +278,11 @@ function openAppPicker() {
         };
 
         addButton.onclick = () => {
-            const minutes = Math.floor(Number(minutesInput.value));
-            if (!(minutes >= 1)) {
-                showNotice('A limit has to be at least one minute.');
-                return;
-            }
+            const limit = read();
+            if (!limit) return;
             const selected = Array.from(tbody.querySelectorAll('input[type="checkbox"]:checked'))
                 .map(box => ({ processName: box.dataset.processName, displayName: box.dataset.displayName }));
-            limitSelected(selected, minutes)
+            limitSelected(selected, limit)
                 .then(close)
                 .catch(error => showNotice(String(error)));
         };

@@ -7,9 +7,11 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use tauri::Manager;
 
 use crate::account::{self, Account, Files};
 use crate::approval;
+use crate::overview_cache;
 use crate::cloud::{self, Database, Firebase, Paths, Vault, WindowsVault};
 
 const ADD_PARTNER: &str = "add_partner";
@@ -21,8 +23,7 @@ pub const REMOTE_SWITCHES: [&str; 2] = ["blockSettingsSwitch", "screenCapturePro
 const RATE_LIMIT_MS: u64 = 6 * 60 * 60 * 1000;
 const STALE_AFTER_MS: u64 = 2 * 24 * 60 * 60 * 1000;
 const STATE_FILE: &str = "accountability.json";
-const SHARED_SETTINGS: [&str; 8] = [
-    "approvalMode",
+const SHARED_SETTINGS: [&str; 7] = [
     "delayTimeOut",
     "blockSettingsSwitch",
     "enableProtectiveDNS",
@@ -253,6 +254,12 @@ pub fn delete(database: &dyn Database, me: &Me, id: &str) -> Result<(), String> 
     database.update(&format!("notifications/{}", me.uid), &me.token, &Value::Object(changes))
 }
 
+fn expired(value: &Value, state: &State, now: u64) -> bool {
+    let settled = !flag(value, "isRequest") || flag(value, "handled") || flag(value, "read");
+    let old = value.get("at").and_then(Value::as_u64).is_some_and(|at| now.saturating_sub(at) > STALE_AFTER_MS);
+    settled && old && !state.changes.contains_key(text(value, "requestId"))
+}
+
 pub fn overview(database: &dyn Database, me: &Me, state: &State, now: u64) -> Result<Overview, String> {
     let partner = partner_of(database, me, &me.uid)?;
     let listed = database.get(&format!("mentees/{}", me.uid), &me.token)?;
@@ -267,14 +274,17 @@ pub fn overview(database: &dyn Database, me: &Me, state: &State, now: u64) -> Re
         .unwrap_or_default();
     let mut notifications = Vec::new();
     for (id, mut value) in inbox(database, me)? {
-        let settled = !flag(&value, "isRequest") || flag(&value, "handled") || flag(&value, "read");
-        let old = value.get("at").and_then(Value::as_u64).is_some_and(|at| now.saturating_sub(at) > STALE_AFTER_MS);
-        if settled && old && !state.changes.contains_key(text(&value, "requestId")) {
+        if expired(&value, state, now) {
             delete(database, me, &id)?;
             continue;
         }
+        let summary = crate::actions::of(text(&value, "settingId"), value.get("target").and_then(Value::as_u64))
+            .map(|action| action.describe());
         if let Some(entry) = value.as_object_mut() {
             entry.insert("id".to_string(), json!(id));
+            if let Some(summary) = summary {
+                entry.insert("summary".to_string(), json!(summary));
+            }
         }
         notifications.push(value);
     }
@@ -319,6 +329,10 @@ pub fn sync(database: &dyn Database, me: &Me, state: &mut State, shared: &Value)
 
     let mut approved = Vec::new();
     for (id, value) in inbox(database, me)? {
+        if expired(&value, state, now_ms()) {
+            delete(database, me, &id)?;
+            continue;
+        }
         if flag(&value, "isRequest") || flag(&value, "handled") || text(&value, "action") != CHANGE {
             continue;
         }
@@ -452,22 +466,62 @@ pub fn report(app_handle: &tauri::AppHandle) -> Value {
     approval::report(&preferences, &asked)
 }
 
-#[tauri::command]
-pub fn approval_mode(app_handle: tauri::AppHandle) -> Result<String, String> {
-    let partner = approval::partner_mode(&saved_preferences(&app_handle)?);
-    Ok(if partner { approval::PARTNER } else { approval::DELAY }.to_string())
+fn asked_about(state: &State, setting_id: &str) -> bool {
+    state.changes.values().any(|change| change.setting_id == setting_id)
+}
+
+fn take_requests(state: &mut State, setting_id: &str) -> Vec<String> {
+    let ids: Vec<String> = state
+        .changes
+        .iter()
+        .filter(|(_, change)| change.setting_id == setting_id)
+        .map(|(id, _)| id.clone())
+        .collect();
+    state.changes.retain(|id, _| !ids.contains(id));
+    ids
+}
+
+pub fn withdraw(database: &dyn Database, me: &Me, partner_uid: &str, ids: &[String]) -> Result<(), String> {
+    let changes: Map<String, Value> = ids.iter().map(|id| (id.clone(), Value::Null)).collect();
+    database.update(&format!("notifications/{partner_uid}"), &me.token, &Value::Object(changes))
+}
+
+pub fn waiting(app_handle: &tauri::AppHandle, setting_id: &str) -> bool {
+    current_uid(app_handle)
+        .ok()
+        .flatten()
+        .zip(crate::get_app_file_path(app_handle, STATE_FILE).ok())
+        .is_some_and(|(uid, path)| asked_about(&load_state(&crate::RealMachine, &path, &uid), setting_id))
+}
+
+pub fn forget(app_handle: &tauri::AppHandle, setting_id: &str) -> Result<Vec<String>, String> {
+    let Some(uid) = current_uid(app_handle)? else {
+        return Ok(Vec::new());
+    };
+    let _guard = lock()?;
+    let path = crate::get_app_file_path(app_handle, STATE_FILE)?;
+    let mut state = load_state(&crate::RealMachine, &path, &uid);
+    let ids = take_requests(&mut state, setting_id);
+    if !ids.is_empty() {
+        save_state(&crate::RealMachine, &path, &state)?;
+    }
+    Ok(ids)
 }
 
 #[tauri::command]
-pub async fn use_partner_approval(app_handle: tauri::AppHandle) -> Result<(), String> {
-    let handle = app_handle.clone();
-    let uid = in_background(app_handle, |database, me, _| {
-        partner_of(database, me, &me.uid)?.ok_or("Add an accountability partner first")?;
-        Ok(me.uid.clone())
+pub async fn cancel_request(app_handle: tauri::AppHandle, setting_id: String) -> Result<(), String> {
+    let ids = forget(&app_handle, &setting_id)?;
+    let _ = app_handle.emit_all("timer-updated", json!({}));
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let withdrawn = in_background(app_handle, move |database, me, state| match &state.partner {
+        Some(partner) => withdraw(database, me, &partner.uid, &ids),
+        None => Ok(()),
     })
-    .await?;
-    for (key, value) in [(approval::ACCOUNT_KEY, uid.as_str()), (approval::MODE_KEY, approval::PARTNER)] {
-        crate::store_preference(key.to_string(), json!(value), handle.clone())?;
+    .await;
+    if let Err(e) = withdrawn {
+        eprintln!("the request was cancelled here but not removed from the partner's list: {}", e);
     }
     Ok(())
 }
@@ -476,17 +530,15 @@ pub fn sync_now(app_handle: &tauri::AppHandle) -> Result<(), String> {
     let preferences = saved_preferences(app_handle)?;
     let blocks = crate::read_json_map(&crate::get_app_file_path(app_handle, "blockData.json")?)?;
     let shared = shared_view(&preferences, &blocks);
-    let (approved, switches, uid, has_partner) = with_cloud(app_handle, |database, me, state| {
+    let (approved, switches, answered) = with_cloud(app_handle, |database, me, state| {
+        let waiting = state.changes.len();
         let approved = sync(database, me, state, &shared)?;
         let switches = remote_switches(database, me, state)?;
-        Ok((approved, switches, me.uid.clone(), state.partner.is_some()))
+        Ok((approved, switches, state.changes.len() < waiting))
     })?;
-    if approval::lost_partner(&preferences, &uid, has_partner) {
-        for (key, step) in approval::delay_mode_steps() {
-            crate::store_preference(key.to_string(), step, app_handle.clone())?;
-        }
+    if answered {
+        let _ = app_handle.emit_all("timer-updated", json!({}));
     }
-    let approved = if approval::answers_to(&preferences, &uid) { approved } else { Vec::new() };
     for setting_id in switches {
         if let Err(e) = crate::apply_remote_switch(app_handle, &setting_id) {
             eprintln!("'{}' could not be turned on remotely: {}", setting_id, e);
@@ -500,8 +552,31 @@ pub fn sync_now(app_handle: &tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+pub fn remember(app_handle: &tauri::AppHandle, uid: &str, root: &str, tree: &Value) -> Result<(), String> {
+    let path = crate::get_app_file_path(app_handle, overview_cache::FILE)?;
+    overview_cache::store(&crate::RealMachine, &path, uid, root, tree, now_ms())
+}
+
+fn cached_overview(files: &dyn Files, cache: &PathBuf, state: &PathBuf, account: &Account, now: u64) -> Result<Option<Overview>, String> {
+    let (Some(uid), Some(email)) = (account.uid.clone(), account.email.clone()) else {
+        return Ok(None);
+    };
+    let Some(database) = overview_cache::fresh(files, cache, &uid, now) else {
+        return Ok(None);
+    };
+    let state = load_state(files, state, &uid);
+    overview(&database, &Me { uid, email, token: String::new() }, &state, now).map(Some)
+}
+
 #[tauri::command]
 pub async fn accountability_overview(app_handle: tauri::AppHandle) -> Result<Overview, String> {
+    if let Some(account) = account::load(&crate::RealMachine, &account::paths(&app_handle)?.account) {
+        let cache = crate::get_app_file_path(&app_handle, overview_cache::FILE)?;
+        let state = crate::get_app_file_path(&app_handle, STATE_FILE)?;
+        if let Some(found) = cached_overview(&crate::RealMachine, &cache, &state, &account, now_ms())? {
+            return Ok(found);
+        }
+    }
     let handle = app_handle.clone();
     tauri::async_runtime::spawn_blocking(move || sync_now(&handle)).await.map_err(|e| e.to_string())??;
     in_background(app_handle, |database, me, state| overview(database, me, state, now_ms())).await
@@ -522,16 +597,8 @@ pub async fn invite_partner(app_handle: tauri::AppHandle, email: String) -> Resu
     in_background(app_handle, move |database, me, state| invite(database, me, state, &email, &new_id()?, now_ms())).await
 }
 
-#[tauri::command]
-pub async fn ask_partner(app_handle: tauri::AppHandle, setting_id: String, target: Option<u64>) -> Result<(), String> {
-    if !crate::partner_may_approve(&setting_id, target) {
-        return Err("Your partner cannot approve this change".to_string());
-    }
+pub async fn ask(app_handle: tauri::AppHandle, setting_id: String, target: Option<u64>) -> Result<(), String> {
     let change = Change { setting_id, target };
-    let uid = current_uid(&app_handle)?.unwrap_or_default();
-    if !approval::answers_to(&saved_preferences(&app_handle)?, &uid) {
-        return Err("Sign in with the account you chose partner approval with".to_string());
-    }
     in_background(app_handle, move |database, me, state| request_change(database, me, state, change, &new_id()?)).await
 }
 
@@ -761,6 +828,46 @@ mod tests {
     }
 
     #[test]
+    fn a_cancelled_request_is_forgotten_and_cannot_be_approved_later() {
+        let database = partnered();
+        let mut mine = state("sam");
+        request_change(&database, &me("sam"), &mut mine, unblock(), "n1").unwrap();
+        assert!(asked_about(&mine, &unblock().setting_id));
+        assert!(!asked_about(&mine, "logout"));
+        respond(&database, &me("pat"), "n1", true, "n2").unwrap();
+
+        let ids = take_requests(&mut mine, &unblock().setting_id);
+        withdraw(&database, &me("sam"), "pat", &ids).unwrap();
+
+        assert_eq!(ids, vec!["n1".to_string()]);
+        assert!(!asked_about(&mine, &unblock().setting_id));
+        assert_eq!(database.at("notifications/pat/n1"), Value::Null);
+        assert_eq!(sync(&database, &me("sam"), &mut mine, &json!({})).unwrap(), Vec::<Change>::new());
+    }
+
+    #[test]
+    fn a_declined_request_stops_waiting_and_changes_nothing() {
+        let database = partnered();
+        let mut mine = state("sam");
+        request_change(&database, &me("sam"), &mut mine, unblock(), "n1").unwrap();
+        respond(&database, &me("pat"), "n1", false, "n2").unwrap();
+
+        assert_eq!(sync(&database, &me("sam"), &mut mine, &json!({})).unwrap(), Vec::<Change>::new());
+        assert!(!asked_about(&mine, &unblock().setting_id));
+    }
+
+    #[test]
+    fn a_partner_sees_each_request_in_the_action_files_wording() {
+        let database = partnered();
+        let change = Change { setting_id: "overlayTimeout".to_string(), target: Some(30_000) };
+        request_change(&database, &me("sam"), &mut state("sam"), change, "n1").unwrap();
+
+        let seen = overview(&database, &me("pat"), &state("pat"), 0).unwrap();
+
+        assert_eq!(seen.notifications[0]["summary"], json!("shorten the overlay timeout to 30 seconds"));
+    }
+
+    #[test]
     fn leaving_a_partner_needs_their_approval() {
         for approve in [false, true] {
             let database = partnered();
@@ -849,5 +956,50 @@ mod tests {
         save_state(&files, &path, &mine).unwrap();
         assert_eq!(load_state(&files, &path, "sam"), mine);
         assert_eq!(load_state(&files, &path, "pat"), state("pat"));
+    }
+
+    #[derive(Default)]
+    struct CacheFiles(RefCell<BTreeMap<PathBuf, String>>);
+
+    impl Files for CacheFiles {
+        fn read(&self, path: &PathBuf) -> Option<String> {
+            self.0.borrow().get(path).cloned()
+        }
+
+        fn write(&self, path: &PathBuf, content: &str) -> Result<(), String> {
+            self.0.borrow_mut().insert(path.clone(), content.to_string());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_screens_are_filled_from_the_cache_without_the_database() {
+        let files = CacheFiles::default();
+        let (cache, saved) = (PathBuf::from("cache"), PathBuf::from("state"));
+        let account: Account = serde_json::from_value(json!({ "method": "google", "uid": "sam", "email": "sam@example.com" })).unwrap();
+        assert!(cached_overview(&files, &cache, &saved, &account, 10).unwrap().is_none());
+
+        for (root, tree) in [
+            ("partnerships", json!({ "partnerUid": "pat", "partnerEmail": "pat@example.com" })),
+            ("mentees", json!({ "kim": "kim@example.com" })),
+            ("notifications", Value::Null),
+        ] {
+            overview_cache::store(&files, &cache, "sam", root, &tree, 10).unwrap();
+        }
+
+        let found = cached_overview(&files, &cache, &saved, &account, 10).unwrap().unwrap();
+        assert_eq!(found.partner.unwrap().email, "pat@example.com");
+        assert_eq!(found.mentees[0].uid, "kim");
+        assert!(found.notifications.is_empty());
+    }
+
+    #[test]
+    fn syncing_clears_old_handled_notifications() {
+        let database = partnered();
+        database.update("notifications/sam", "token", &json!({ "old": { "at": 1, "handled": true } })).unwrap();
+
+        sync(&database, &me("sam"), &mut state("sam"), &json!({})).unwrap();
+
+        assert!(database.at("notifications/sam/old").is_null());
     }
 }

@@ -52,7 +52,7 @@
       "$recipientUid": {
         ".read": "auth != null && auth.uid === $recipientUid",
         "$id": {
-          ".write": "auth != null && ((!data.exists() && auth.uid !== $recipientUid && newData.child('fromUid').val() === auth.uid && (root.child('invites').child($recipientUid).child(auth.uid).exists() || newData.parent().parent().parent().child('invites').child(auth.uid).child($recipientUid).exists() || root.child('partnerships').child(auth.uid).child('partnerUid').val() === $recipientUid || root.child('partnerships').child($recipientUid).child('partnerUid').val() === auth.uid)) || (auth.uid === $recipientUid && data.exists() && !newData.exists()))",
+          ".write": "auth != null && ((!data.exists() && auth.uid !== $recipientUid && newData.child('fromUid').val() === auth.uid && (root.child('invites').child($recipientUid).child(auth.uid).exists() || newData.parent().parent().parent().child('invites').child(auth.uid).child($recipientUid).exists() || root.child('partnerships').child(auth.uid).child('partnerUid').val() === $recipientUid || root.child('partnerships').child($recipientUid).child('partnerUid').val() === auth.uid)) || (auth.uid === $recipientUid && data.exists() && !newData.exists()) || (data.child('fromUid').val() === auth.uid && data.child('isRequest').val() === true && !newData.exists()))",
           ".validate": "newData.hasChildren(['fromUid', 'fromEmail', 'action', 'isRequest', 'at'])",
           "fromUid": { ".validate": "newData.val() === auth.uid" },
           "fromEmail": { ".validate": "newData.val() === auth.token.email" },

@@ -3,6 +3,8 @@
 
 mod account;
 mod accountability;
+mod actions;
+use actions::unlock_flag;
 mod app_rules;
 mod approval;
 mod site_rules;
@@ -10,6 +12,12 @@ mod site_rules;
 mod block_page;
 mod bundled_lists;
 mod cloud;
+mod live_sync;
+mod account_data;
+mod overview_cache;
+mod dpapi;
+#[cfg(test)]
+mod client_keys;
 mod bypass_tools;
 mod system_proxy;
 mod vpn_adapters;
@@ -419,7 +427,6 @@ fn settings_while_service_is_down(path: &PathBuf, mut local: Map<String, Value>)
         local.insert("blockSettingsSwitch".to_string(), Value::Bool(true));
         local.insert(WATCHDOG_KEY.to_string(), Value::Bool(true));
         local.insert(DELAY_UNLOCKED.to_string(), Value::Bool(false));
-        local.insert(approval::UNLOCKED_KEY.to_string(), Value::Bool(false));
         for key in ["enforceSafeSearch", "enableProtectiveDNS", DNS_LENIENT_REQUEST, "blockSettingsSwitch", WATCHDOG_KEY, SCREEN_KEY] {
             if let Some(flag) = unlock_flag(key) {
                 local.insert(flag.to_string(), Value::Bool(false));
@@ -717,9 +724,9 @@ fn remove_whitelisted_website(site: String, app_handle: tauri::AppHandle) -> Res
 }
 
 #[tauri::command]
-fn set_app_limit(process_name: String, display_name: String, minutes: u64, app_handle: tauri::AppHandle) -> Result<(), String> {
+fn set_app_limit(process_name: String, display_name: String, minutes: u64, days: String, app_handle: tauri::AppHandle) -> Result<(), String> {
     let delay = get_delay_time_out(app_handle.clone())?;
-    change_block_data(&app_handle, |data| app_rules::set_limit(data, &process_name, &display_name, minutes, delay))
+    change_block_data(&app_handle, |data| app_rules::set_limit(data, &process_name, &display_name, minutes, &days, delay))
 }
 
 #[tauri::command]
@@ -2060,7 +2067,7 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
 
             let block_data_snapshot = load_block_data(&app_clone).unwrap_or_default();
             let reached_app_limit = if content_on {
-                usage_tracker.tick(app_rules::today(), std::time::Instant::now(), &app_rules::limits(&block_data_snapshot), &running_snapshot)
+                usage_tracker.tick(app_rules::today(), std::time::Instant::now(), &app_rules::limits(&block_data_snapshot), &running_snapshot, &app_rules::front_app())
             } else {
                 None
             };
@@ -2628,13 +2635,21 @@ fn is_dialog_label(label: &str) -> bool {
     label.starts_with(CONFIRM_DIALOG_LABEL) || label.starts_with(DNS_DIALOG_LABEL)
 }
 
-fn dialog_page(kind: &str, key: Option<&str>, display_name: Option<&str>) -> Result<(String, &'static str), String> {
+fn dialog_page(
+    kind: &str,
+    key: Option<&str>,
+    display_name: Option<&str>,
+    target: Option<u64>,
+) -> Result<(String, &'static str), String> {
     match kind {
         "confirm" => {
             let key = key.map(str::trim).filter(|k| !k.is_empty()).ok_or("a confirm dialog needs a setting key")?;
             let mut query = url::form_urlencoded::Serializer::new(String::new());
             query.append_pair("key", key);
             query.append_pair("displayName", display_name.unwrap_or("").trim());
+            if let Some(target) = target {
+                query.append_pair("target", &target.to_string());
+            }
             Ok((format!("confirmDialog.html?{}", query.finish()), CONFIRM_DIALOG_LABEL))
         }
         "dns" => Ok(("dnsConfirmationModal.html".to_string(), DNS_DIALOG_LABEL)),
@@ -2658,12 +2673,13 @@ async fn open_dialog(
     key: Option<String>,
     display_name: Option<String>,
     title: String,
+    target: Option<u64>,
 ) -> Result<(), String> {
     if window.label().starts_with(OVERLAY_LABEL) || is_dialog_label(window.label()) {
         return Err("dialogs cannot be opened from here".to_string());
     }
 
-    let (url, prefix) = dialog_page(&kind, key.as_deref(), display_name.as_deref())?;
+    let (url, prefix) = dialog_page(&kind, key.as_deref(), display_name.as_deref(), target)?;
     close_dialogs(&app_handle);
 
     let label = format!("{}-{}", prefix, DIALOG_SEQUENCE.fetch_add(1, Ordering::SeqCst));
@@ -2791,92 +2807,11 @@ fn delay_change_steps(target: Value) -> [(&'static str, Value); 3] {
 fn handle_delay_changes(setting_id: String, value: Option<serde_json::Value>,app_handle: tauri::AppHandle) -> Result<(), String> {
     println!("handle_delay_changes: setting_id='{}', value={:?}", setting_id, value);
 
-    if setting_id == DELAY_SETTINGS {
-        let v = value.unwrap_or(serde_json::Value::Null);
-        println!("handle_delay_changes: saving delayTimeOut = {}", v);
-        for (key, step) in delay_change_steps(v) {
-            if let Err(e) = store_preference(key.to_string(), step, app_handle.clone()) {
-                let _ = store_preference(DELAY_UNLOCKED.to_string(), Value::Bool(false), app_handle.clone());
-                return Err(e);
-            }
-        }
-    }
-    else if setting_id == overlay_guard::KEY {
-        let v = value.unwrap_or(serde_json::Value::Null);
-        if overlay_guard::option_of(&v).is_none() {
-            return Err("that overlay timeout is not one of the allowed options".to_string());
-        }
-        for (key, step) in overlay_guard::change_steps(v) {
-            if let Err(e) = store_preference(key.to_string(), step, app_handle.clone()) {
-                let _ = store_preference(overlay_guard::UNLOCKED_KEY.to_string(), Value::Bool(false), app_handle.clone());
-                return Err(e);
-            }
-        }
-    }
-    else if setting_id.contains("-->") {
-        let parts: Vec<&str> = setting_id.splitn(2, "-->").collect();
-        if parts.len() == 2 {
-            let key_in_block_data = parts[0];
-            let item = parts[1];
-
-            let path = get_app_file_path(&app_handle, "blockData.json")?;
-            let mut block_data = read_json_map(&path)?;
-
-            if key_in_block_data == site_rules::WHITELIST {
-                site_rules::may_whitelist(&block_data, item)?;
-            }
-
-            let arr_val = block_data
-                .entry(key_in_block_data.to_string())
-                .or_insert(serde_json::Value::Array(Vec::new()));
-
-            if let serde_json::Value::Array(ref mut arr) = arr_val {
-                let exists = arr.iter().any(|v| v.as_str().map(|s| s == item).unwrap_or(false));
-                if !exists {
-                    arr.push(serde_json::Value::String(item.to_string()));
-                    write_json_map(&path, &block_data)?;
-                    println!("handle_delay_changes: appended '{}' to {}", item, key_in_block_data);
-                } else {
-                    println!("handle_delay_changes: '{}' already present in {}", item, key_in_block_data);
-                }
-            } 
-            else {
-                block_data.insert(
-                    key_in_block_data.to_string(),
-                    serde_json::Value::Array(vec![serde_json::Value::String(item.to_string())]),
-                );
-                write_json_map(&path, &block_data)?;
-                println!("handle_delay_changes: created {} with '{}'", key_in_block_data, item);
-            }
-
-            let _ = tauri::Manager::emit_all(
-                &app_handle,
-                "block-data-updated",
-                serde_json::json!({}),
-            );
-
-        } else {
-            eprintln!("handle_delay_changes: malformed setting_id with delimiter: {}", setting_id);
-        }
-    }
-    else if setting_id == approval::LOGOUT {
-        account::log_out(&app_handle)?;
-        account::show_sign_in(&app_handle);
-    }
-    else if setting_id == approval::MODE_KEY {
-        for (key, step) in approval::delay_mode_steps() {
-            store_preference(key.to_string(), step, app_handle.clone())?;
-        }
+    let target = value.as_ref().and_then(Value::as_u64);
+    let action = actions::of(&setting_id, target).ok_or("that change is not one that can be asked for")?;
+    actions::perform(&action, &mut AppEffects { app_handle: &app_handle })?;
+    if matches!(action, actions::Action::Unlock { .. } | actions::Action::TurnOffOverlay) {
         let _ = app_handle.emit_all("preferences-updated", json!({}));
-    }
-    else {
-        println!("handle_delay_changes: setting '{}' -> saving false", setting_id);
-        if let Some(flag) = unlock_flag(&setting_id) {
-            store_preference(flag.to_string(), Value::Bool(true), app_handle.clone())?;
-            let _ = app_handle.emit_all("preferences-updated", json!({}));
-        } else {
-            store_preference(setting_id.clone(), serde_json::Value::Bool(false), app_handle.clone())?;
-        }
     }
 
     let _ = tauri::Manager::emit_all(
@@ -2888,36 +2823,36 @@ fn handle_delay_changes(setting_id: String, value: Option<serde_json::Value>,app
     Ok(())
 }
 
-fn unlock_flag(setting_id: &str) -> Option<&'static str> {
-    match setting_id {
-        "enforceSafeSearch" => Some(SAFE_SEARCH_UNLOCKED),
-        "enableProtectiveDNS" => Some(DNS_UNLOCKED),
-        DNS_LENIENT_REQUEST => Some(DNS_LENIENT_UNLOCKED),
-        "blockSettingsSwitch" => Some(SETTINGS_UNLOCKED),
-        WATCHDOG_KEY => Some(WATCHDOG_UNLOCKED),
-        SCREEN_KEY => Some(SCREEN_UNLOCKED),
-        _ => None,
-    }
+struct AppEffects<'a> {
+    app_handle: &'a tauri::AppHandle,
 }
 
-fn partner_may_approve(setting_id: &str, target: Option<u64>) -> bool {
-    if setting_id == DELAY_SETTINGS {
-        return target.is_some();
+impl actions::Effects for AppEffects<'_> {
+    fn preference(&mut self, key: &str, value: Value) -> Result<(), String> {
+        store_preference(key.to_string(), value, self.app_handle.clone())
     }
-    if setting_id == overlay_guard::KEY {
-        return target.is_some_and(|ms| overlay_guard::option_of(&Value::from(ms)).is_some());
+
+    fn allow(&mut self, list: &str, item: &str) -> Result<(), String> {
+        let path = get_app_file_path(self.app_handle, "blockData.json")?;
+        let mut block_data = read_json_map(&path)?;
+        if list == site_rules::WHITELIST {
+            site_rules::may_whitelist(&block_data, item)?;
+        }
+        if add_to_block_list(&mut block_data, list, item) {
+            write_json_map(&path, &block_data)?;
+        }
+        let _ = self.app_handle.emit_all("block-data-updated", json!({}));
+        Ok(())
     }
-    if target.is_some() {
-        return false;
+
+    fn sign_out(&mut self) -> Result<(), String> {
+        account::log_out(self.app_handle);
+        Ok(())
     }
-    let lists = ["allowedForUnblockWebsites", "allowedForUnblockApps", site_rules::WHITELIST, app_rules::RAISE_ALLOWED];
-    unlock_flag(setting_id).is_some()
-        || [approval::LOGOUT, approval::MODE_KEY].contains(&setting_id)
-        || setting_id.split_once("-->").is_some_and(|(list, item)| lists.contains(&list) && !item.is_empty())
 }
 
 fn apply_approved_change(app_handle: &tauri::AppHandle, change: &accountability::Change) -> Result<(), String> {
-    if !partner_may_approve(&change.setting_id, change.target) {
+    if actions::of(&change.setting_id, change.target).is_none() {
         return Err("this change cannot be approved by a partner".to_string());
     }
     cancel_countdown_timer(change.setting_id.clone(), app_handle.clone())?;
@@ -2940,6 +2875,7 @@ fn apply_remote_switch(app_handle: &tauri::AppHandle, setting_id: &str) -> Resul
     let prefs = get_preferences_path(app_handle).and_then(|path| read_preferences_file(&path)).unwrap_or_default();
     remote_switch_allowed(setting_id, &prefs, cfg!(debug_assertions))?;
     cancel_countdown_timer(setting_id.to_string(), app_handle.clone())?;
+    accountability::forget(app_handle, setting_id)?;
     store_preference(setting_id.to_string(), Value::Bool(true), app_handle.clone())?;
     if setting_id == "blockSettingsSwitch" {
         turn_on_settings_and_app_protection(app_handle.clone())?;
@@ -2988,10 +2924,63 @@ fn stop_timer(setting_id: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn show_page(app_handle: &tauri::AppHandle, page: &str) {
+    match app_handle.get_window("main") {
+        Some(main_win) => {
+            let safe_page = page.replace('"', "%22");
+            let _ = main_win.eval(&format!("window.location.href = \"{}\";", safe_page));
+            let _ = main_win.set_focus();
+        }
+        None => eprintln!("main window not found, cannot open '{}'", page),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Route {
+    Timer,
+    AskPartner,
+    NeedsPartner,
+}
+
+fn route_request(method: &str, waiting: bool, has_partner: bool) -> Result<Route, String> {
+    if waiting {
+        return Err("This change is already waiting".to_string());
+    }
+    match method {
+        "delay" => Ok(Route::Timer),
+        "partner" if has_partner => Ok(Route::AskPartner),
+        "partner" => Ok(Route::NeedsPartner),
+        _ => Err("Choose a time delay or your accountability partner".to_string()),
+    }
+}
+
 #[tauri::command]
-fn start_countdown_timer(setting_id: String, target_timeout: Option<u64>, app_handle: tauri::AppHandle) -> Result<(), String> {
-    approval::timer_allowed(&read_json_map(&get_app_file_path(&app_handle, "savedPreferences.json")?)?)?;
-    start_timer(setting_id, None, target_timeout, app_handle)
+async fn request_change(
+    setting_id: String,
+    target: Option<u64>,
+    method: String,
+    app_handle: tauri::AppHandle,
+) -> Result<&'static str, String> {
+    actions::of(&setting_id, target).ok_or("that change is not one that can be asked for")?;
+    let status = get_change_status(setting_id.clone(), app_handle.clone())?;
+    let waiting = status.get("isChanging").and_then(Value::as_bool).unwrap_or(false);
+    let has_partner = accountability::partner_email(app_handle.clone())?.is_some();
+    match route_request(&method, waiting, has_partner)? {
+        Route::Timer => {
+            start_timer(setting_id, None, target, app_handle)?;
+            Ok("timer")
+        }
+        Route::AskPartner => {
+            accountability::ask(app_handle.clone(), setting_id, target).await?;
+            let _ = app_handle.emit_all("timer-updated", json!({}));
+            Ok("sent")
+        }
+        Route::NeedsPartner => {
+            show_page(&app_handle, "dashboard.html?view=partner");
+            close_dialogs(&app_handle);
+            Ok("needs_partner")
+        }
+    }
 }
 
 fn start_timer(setting_id: String, remaining_time: Option<u64>, target_timeout: Option<u64>, app_handle: tauri::AppHandle) -> Result<(), String> {
@@ -3192,6 +3181,9 @@ fn cancel_countdown_timer(setting_id: String, app_handle: tauri::AppHandle) -> R
 #[tauri::command]
 fn get_change_status(setting_id: String, app_handle: tauri::AppHandle) -> Result<serde_json::Value, String> {
     let current_timeout = get_delay_time_out(app_handle.clone())?;
+    if accountability::waiting(&app_handle, &setting_id) {
+        return Ok(json!({ "currentTimeout": current_timeout, "isChanging": true, "awaitingPartner": true }));
+    }
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -3425,23 +3417,6 @@ async fn remove_block_website(site: String, app_handle: tauri::AppHandle) -> Res
             serde_json::json!({ "key": "blockedWebsites", "item": site }),
         );
     }
-
-    Ok(true)
-}
-
-#[tauri::command]
-fn prime_for_deletion(item_type: String, name: String, app_handle: tauri::AppHandle) -> Result<bool, String> {
-    let kind = item_type.to_lowercase();
-    let key = if kind == "website" { "allowedForUnblockWebsites" } else { "allowedForUnblockApps" };
-
-    let setting_id = format!("{}-->{}", key, name);
-
-    println!("prime_for_deletion: priming '{}' for deletion (setting_id='{}')", name, setting_id);
-
-    approval::timer_allowed(&read_json_map(&get_app_file_path(&app_handle, "savedPreferences.json")?)?)?;
-
-    start_timer(setting_id.clone(), None, None, app_handle.clone())
-        .map_err(|e| format!("prime_for_deletion: failed to start timer: {}", e))?;
 
     Ok(true)
 }
@@ -4007,6 +3982,7 @@ fn main() {
             start_local_dns_if_on(app_handle.clone());
             start_screen_guard(app_handle.clone());
             account::watch_device(app_handle.clone());
+            live_sync::start(app_handle.clone());
             if let Err(e) = turn_on_settings_and_app_protection(app_handle.clone()) {
                 eprintln!("protection could not be started during setup: {}", e);
             }
@@ -4085,7 +4061,8 @@ fn main() {
             revoke_instant_delete,
             get_all_installed_apps,
             get_delay_time_out,
-            start_countdown_timer,
+            request_change,
+            accountability::cancel_request,
             cancel_countdown_timer,
             get_delay_change_status,
             stop_settings_and_app_protection,
@@ -4093,7 +4070,6 @@ fn main() {
             stop_watchdog,
             add_block_website,
             get_change_status,
-            prime_for_deletion,
             remove_block_website,
             show_delay_for_priming_deletion,
             close_invoking_window,
@@ -4115,16 +4091,13 @@ fn main() {
             accountability::accountability_overview,
             accountability::partner_email,
             accountability::invite_partner,
-            accountability::ask_partner,
             accountability::ask_to_remove_partner,
             accountability::answer_request,
             accountability::read_notification,
             accountability::delete_notification,
             accountability::mentee_account,
             accountability::stop_mentoring,
-            accountability::turn_on_for_mentee,
-            accountability::use_partner_approval,
-            accountability::approval_mode
+            accountability::turn_on_for_mentee
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -4480,17 +4453,6 @@ mod tests {
         assert_eq!(prefs.get(DELAY_SETTINGS), Some(&json!(1000)));
         assert_eq!(prefs.get(DELAY_UNLOCKED), Some(&json!(false)));
         assert!(!ui_may_save(1000, DELAY_UNLOCKED, &json!(true)));
-    }
-
-    #[test]
-    fn a_partner_can_approve_a_shorter_overlay_timeout_only_with_a_valid_target() {
-        assert!(partner_may_approve("overlayTimeout", Some(0)));
-        assert!(partner_may_approve("overlayTimeout", Some(30_000)));
-        assert!(!partner_may_approve("overlayTimeout", None));
-        assert!(!partner_may_approve("overlayTimeout", Some(1)));
-        assert!(!partner_may_approve("overlayTimeout", Some(9_999_999)));
-        assert!(!partner_may_approve("overlayUnlocked", Some(0)));
-        assert!(!partner_may_approve("overlayUnlocked", None));
     }
 
     #[test]
@@ -4919,17 +4881,31 @@ mod tests {
 
     #[test]
     fn dialogs_are_built_from_a_fixed_list_of_pages() {
-        let (url, label) = dialog_page("confirm", Some("allowedForUnblockWebsites-->a b&c.com"), Some("A&B")).unwrap();
+        let (url, label) = dialog_page("confirm", Some("allowedForUnblockWebsites-->a b&c.com"), Some("A&B"), None).unwrap();
         assert_eq!(label, CONFIRM_DIALOG_LABEL);
         assert_eq!(url, "confirmDialog.html?key=allowedForUnblockWebsites--%3Ea+b%26c.com&displayName=A%26B");
 
-        let (url, label) = dialog_page("dns", None, None).unwrap();
+        let (url, _) = dialog_page("confirm", Some("overlayTimeout"), None, Some(30_000)).unwrap();
+        assert_eq!(url, "confirmDialog.html?key=overlayTimeout&displayName=&target=30000");
+
+        let (url, label) = dialog_page("dns", None, None, None).unwrap();
         assert_eq!((url.as_str(), label), ("dnsConfirmationModal.html", DNS_DIALOG_LABEL));
 
-        assert!(dialog_page("confirm", None, None).is_err());
-        assert!(dialog_page("confirm", Some("  "), None).is_err());
-        assert!(dialog_page("overlay_window", Some("x"), None).is_err());
-        assert!(dialog_page("https://example.com", Some("x"), None).is_err());
+        assert!(dialog_page("confirm", None, None, None).is_err());
+        assert!(dialog_page("confirm", Some("  "), None, None).is_err());
+        assert!(dialog_page("overlay_window", Some("x"), None, None).is_err());
+        assert!(dialog_page("https://example.com", Some("x"), None, None).is_err());
+    }
+
+    #[test]
+    fn a_request_goes_to_the_timer_the_partner_or_the_add_partner_page() {
+        assert_eq!(route_request("delay", false, false), Ok(Route::Timer));
+        assert_eq!(route_request("delay", false, true), Ok(Route::Timer));
+        assert_eq!(route_request("partner", false, true), Ok(Route::AskPartner));
+        assert_eq!(route_request("partner", false, false), Ok(Route::NeedsPartner));
+        assert!(route_request("delay", true, true).is_err());
+        assert!(route_request("partner", true, true).is_err());
+        assert!(route_request("now", false, true).is_err());
     }
 
     #[test]
@@ -5258,19 +5234,8 @@ mod tests {
     }
 
     #[test]
-    fn a_partner_can_only_approve_the_changes_a_delay_would_unlock() {
-        for id in ["enforceSafeSearch", "blockSettingsSwitch", "allowedForUnblockWebsites-->a.com", "allowedForUnblockApps-->game.exe"] {
-            assert!(partner_may_approve(id, None), "{id}");
-            assert!(!partner_may_approve(id, Some(1)), "{id}");
-        }
-        assert!(partner_may_approve(DELAY_SETTINGS, Some(1000)));
-        for id in [DELAY_SETTINGS, DELAY_UNLOCKED, "autoStart", "blockedWebsites-->a.com", "allowedForUnblockApps-->"] {
-            assert!(!partner_may_approve(id, None), "{id}");
-        }
+    fn the_dashboard_has_its_own_menu_page() {
         assert_eq!(menu_id_to_page("menu-dashboard"), Some("dashboard.html"));
-        for id in [approval::LOGOUT, approval::MODE_KEY] {
-            assert!(partner_may_approve(id, None), "{id}");
-        }
     }
 
     #[test]
