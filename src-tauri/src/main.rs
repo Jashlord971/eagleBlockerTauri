@@ -322,6 +322,12 @@ fn ui_may_save(current_delay: u64, key: &str, value: &Value) -> bool {
 
 #[tauri::command]
 fn save_preference(key: String, value: serde_json::Value, app_handle: tauri::AppHandle) -> Result<(), String> {
+    if key == overlay_guard::KEY {
+        if !overlay_guard::may_raise(overlay_timeout_now(&app_handle), &value) {
+            return Err("the overlay timeout cannot be shortened without waiting for the delay".to_string());
+        }
+        return store_preference(key, value, app_handle);
+    }
     if !ui_may_save(get_delay_time_out(app_handle.clone())?, &key, &value) {
         return Err(format!("'{}' cannot be changed without waiting for the delay", key));
     }
@@ -2774,6 +2780,18 @@ fn handle_delay_changes(setting_id: String, value: Option<serde_json::Value>,app
             }
         }
     }
+    else if setting_id == overlay_guard::KEY {
+        let v = value.unwrap_or(serde_json::Value::Null);
+        if overlay_guard::option_of(&v).is_none() {
+            return Err("that overlay timeout is not one of the allowed options".to_string());
+        }
+        for (key, step) in overlay_guard::change_steps(v) {
+            if let Err(e) = store_preference(key.to_string(), step, app_handle.clone()) {
+                let _ = store_preference(overlay_guard::UNLOCKED_KEY.to_string(), Value::Bool(false), app_handle.clone());
+                return Err(e);
+            }
+        }
+    }
     else if setting_id.contains("-->") {
         let parts: Vec<&str> = setting_id.splitn(2, "-->").collect();
         if parts.len() == 2 {
@@ -2864,6 +2882,9 @@ fn unlock_flag(setting_id: &str) -> Option<&'static str> {
 fn partner_may_approve(setting_id: &str, target: Option<u64>) -> bool {
     if setting_id == DELAY_SETTINGS {
         return target.is_some();
+    }
+    if setting_id == overlay_guard::KEY {
+        return target.is_some_and(|ms| overlay_guard::option_of(&Value::from(ms)).is_some());
     }
     if target.is_some() {
         return false;
@@ -4435,6 +4456,38 @@ mod tests {
         assert_eq!(prefs.get(DELAY_SETTINGS), Some(&json!(1000)));
         assert_eq!(prefs.get(DELAY_UNLOCKED), Some(&json!(false)));
         assert!(!ui_may_save(1000, DELAY_UNLOCKED, &json!(true)));
+    }
+
+    #[test]
+    fn a_partner_can_approve_a_shorter_overlay_timeout_only_with_a_valid_target() {
+        assert!(partner_may_approve("overlayTimeout", Some(0)));
+        assert!(partner_may_approve("overlayTimeout", Some(30_000)));
+        assert!(!partner_may_approve("overlayTimeout", None));
+        assert!(!partner_may_approve("overlayTimeout", Some(1)));
+        assert!(!partner_may_approve("overlayTimeout", Some(9_999_999)));
+        assert!(!partner_may_approve("overlayUnlocked", Some(0)));
+        assert!(!partner_may_approve("overlayUnlocked", None));
+    }
+
+    #[test]
+    fn the_app_shortens_the_overlay_timeout_in_steps_the_service_accepts() {
+        let mut prefs = Map::new();
+        prefs.insert("overlayTimeout".to_string(), json!(300_000));
+        prefs.insert("overlayUnlocked".to_string(), json!(false));
+
+        let mut one_step = prefs.clone();
+        one_step.insert("overlayTimeout".to_string(), json!(0));
+        assert!(service::rejects_weakening(&prefs, &one_step).is_some());
+
+        for (key, value) in overlay_guard::change_steps(json!(0)) {
+            let before = prefs.clone();
+            apply_preference(&mut prefs, key, value);
+            assert_eq!(service::rejects_weakening(&before, &prefs), None, "{key}");
+        }
+        assert_eq!(prefs.get("overlayTimeout"), Some(&json!(0)));
+        assert_eq!(prefs.get("overlayUnlocked"), Some(&json!(false)));
+        assert!(!ui_may_save(180_000, "overlayUnlocked", &json!(true)));
+        assert!(!ui_may_save(180_000, "overlayTimeout", &json!(0)));
     }
 
     #[test]

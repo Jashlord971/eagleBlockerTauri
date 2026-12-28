@@ -462,6 +462,12 @@ async function initializeOverlayTimeout(){
         }
         select.value = String(current);
         try{
+            const mode = await invoke('approval_mode').catch(() => 'delay');
+            if(mode === 'partner'){
+                await invoke('ask_partner', {settingId: key, target});
+                say('Request sent. The timeout changes if your partner approves it.');
+                return;
+            }
             await invoke('start_countdown_timer', {settingId: key, targetTimeout: target});
             showElement('timer-' + key);
             openConfirmationDialog(key);
