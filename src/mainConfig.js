@@ -71,6 +71,7 @@ function init(){
     initializeSafeSearchProtection();
     initializeWatchdog();
     initializeScreenCaptureProtection();
+    initializeOverlayTimeout();
     listenForRefresh();
     listenForTimerUpdate();
     initTooltips();
@@ -414,4 +415,60 @@ function listenForRefresh(){
 
 function listenForTimerUpdate(){
     return listen("timer-updated", () => window.location.reload());
+}
+
+async function initializeOverlayTimeout(){
+    const key = 'overlayTimeout';
+    const select = document.getElementById(key);
+    const notice = document.getElementById('overlayTimeoutNotice');
+    if(!select){
+        return;
+    }
+
+    let current = await invoke('get_overlay_timeout');
+    select.value = String(current);
+
+    const say = text => {
+        if(!notice) return;
+        notice.textContent = text || '';
+        notice.classList.toggle('is-hidden', !text);
+    };
+
+    showTimerIcon(key);
+
+    select.addEventListener('change', async () => {
+        const target = Number(select.value);
+        say('');
+        if(target === current){
+            return;
+        }
+        const status = await invoke('get_change_status', {settingId: key}).catch(() => null);
+        if(status && status.isChanging){
+            select.value = String(current);
+            openConfirmationDialog(key);
+            return;
+        }
+        if(target > current){
+            try{
+                await saveSharedPreference(key, target);
+                current = target;
+            }
+            catch(error){
+                console.log(error);
+                select.value = String(current);
+                say('That change could not be saved.');
+            }
+            return;
+        }
+        select.value = String(current);
+        try{
+            await invoke('start_countdown_timer', {settingId: key, targetTimeout: target});
+            showElement('timer-' + key);
+            openConfirmationDialog(key);
+        }
+        catch(error){
+            console.log(error);
+            say('That change could not be started.');
+        }
+    });
 }

@@ -8,7 +8,68 @@ document.addEventListener('DOMContentLoaded', async () => {
     showFlaggedPicture();
     hideElement('hidden');
     await initializeRemoveExtensionsButton();
+    await startActionCountdown();
 });
+
+function hasVisibleAction(){
+    return ['closeBtn', 'removeExtBtn', 'altButton'].some(id => {
+        const el = document.getElementById(id);
+        return el && el.style.display !== 'none';
+    });
+}
+
+function formatWait(ms){
+    const seconds = Math.ceil(ms / 1000);
+    if(seconds < 60) return seconds + 's';
+    const minutes = Math.floor(seconds / 60);
+    const rest = seconds % 60;
+    return rest ? minutes + 'm ' + rest + 's' : minutes + 'm';
+}
+
+async function startActionCountdown(){
+    const notice = document.getElementById('waitNotice');
+    const reveal = () => document.body.classList.remove('overlay-waiting');
+    if(!notice || !hasVisibleAction()){
+        reveal();
+        return;
+    }
+
+    let left = 0;
+    try{
+        left = await invoke('overlay_wait_left');
+    }
+    catch(error){
+        left = 0;
+    }
+    if(!left){
+        reveal();
+        return;
+    }
+
+    const finishAt = Date.now() + left;
+    const tick = async () => {
+        const remaining = finishAt - Date.now();
+        if(remaining > 0){
+            notice.textContent = "You can act on this in " + formatWait(remaining);
+            setTimeout(tick, 250);
+            return;
+        }
+        let stillLeft = 0;
+        try{
+            stillLeft = await invoke('overlay_wait_left');
+        }
+        catch(error){
+            stillLeft = 0;
+        }
+        if(stillLeft > 0){
+            notice.textContent = "You can act on this in " + formatWait(stillLeft);
+            setTimeout(tick, Math.min(stillLeft, 1000));
+            return;
+        }
+        reveal();
+    };
+    tick();
+}
 
 async function initializeRemoveExtensionsButton(){
     const removeButton = document.getElementById('removeExtBtn');
