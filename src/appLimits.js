@@ -184,7 +184,8 @@ function openAppPicker() {
                 checkbox.dataset.displayName = app.displayName;
                 selectCell.appendChild(checkbox);
                 const nameCell = document.createElement('td');
-                nameCell.textContent = app.displayName || 'Unknown App';
+                nameCell.appendChild(createAppIcon(app));
+                nameCell.appendChild(document.createTextNode(app.displayName || 'Unknown App'));
                 nameCell.style.padding = '10px';
                 nameCell.style.color = 'black';
                 row.appendChild(selectCell);
