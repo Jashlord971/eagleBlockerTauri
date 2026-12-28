@@ -2109,7 +2109,7 @@ fn close_flagged_app(window: tauri::Window, app_handle: tauri::AppHandle) -> Res
         return Err("only the overlay can close the flagged app".to_string());
     }
     let target = screen_guard::offender().unwrap_or_default();
-    let tab_window = if cfg!(debug_assertions) && screen_guard::supports_tab_close(&target) { screen_guard::window() } else { None };
+    let tab_window = if screen_guard::supports_tab_close(&target) { screen_guard::window() } else { None };
     SCREEN_CLOSING.store(true, Ordering::SeqCst);
     thread::spawn(move || {
         let closed = tab_window.is_some_and(screen_guard::desktop::close_tab_in)
