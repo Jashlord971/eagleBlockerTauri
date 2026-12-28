@@ -33,7 +33,7 @@ function buildDeleteProgressTitle(rawSettingId, preferredName = '') {
     const target = getPreferredTargetName(rawSettingId, preferredName);
     const change = changeKind(rawSettingId);
     if (change === 'whitelist') return `Delay change in progress to whitelist ${kind}: ${target}`;
-    if (change === 'limit') return `Delay change in progress to raise or remove the limit of ${kind}: ${target}`;
+    if (change === 'limit') return `Delay change in progress to loosen or remove the limit of ${kind}: ${target}`;
     return `Delay change in progress to delete ${kind}: ${target}`;
 }
 
@@ -59,7 +59,7 @@ function configureConfirmCopy(rawSettingId, preferredName = '') {
         }
         if (change === 'limit') {
             titleEl.textContent = `Confirm limit change`;
-            bodyEl.textContent = `Are you sure you want to raise or remove the usage limit of ${target}? If you confirm, you will be able to do it once the delay timeout has passed.`;
+            bodyEl.textContent = `Are you sure you want to loosen or remove the usage limit of ${target}? If you confirm, you will be able to do it once the delay timeout has passed.`;
             return;
         }
         titleEl.textContent = `Confirm ${kind} deletion`;

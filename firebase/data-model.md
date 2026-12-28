@@ -53,6 +53,7 @@ flowchart LR
 - A signed-in PC listens to `users`, `partnerships`, `mentees` and `notifications` for its own uid and syncs on sign-in, app start and every change.
 - Signing in to an account that already exists replaces the settings and lists on the PC with the saved ones, even where they are looser. A new account takes the PC's.
 - Logging out switches every protection off and clears the lists, settings, usage and partner details on the PC. The saved account is kept.
+- The partner, mentee and notification screens read a copy kept up to date by those listeners, for up to 24 hours. Without one they read the database.
 - While signed in, changes made on the PC are uploaded, and `users` can only make the PC stricter.
 - Protective DNS, Safe Search and the watchdog need the administrator prompt, so a live change in the database never switches them on. Signing in does.
 - Unlock flags, running timers, previous DNS settings, autostart and raw usage counts stay on the PC.

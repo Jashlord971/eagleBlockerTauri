@@ -11,7 +11,7 @@ use tauri::Manager;
 
 use crate::account::{self, Files};
 use crate::cloud::{self, Database, Firebase, Vault, WindowsVault};
-use crate::{overlay_guard, service, site_rules};
+use crate::{overlay_guard, overview_cache, service, site_rules};
 
 const DATABASE_URL: &str = "https://eagleblocker-for-pc-default-rtdb.firebaseio.com";
 const BASE_FILE: &str = "live_sync.json";
@@ -157,17 +157,34 @@ fn merge_whitelist(here: &[Value], there: Option<&Value>, base: Option<&Value>) 
         .collect()
 }
 
+fn allowance(entry: &Value) -> (Option<u64>, String) {
+    (minutes(entry), crate::app_rules::days_of(entry))
+}
+
+fn tighter(here: &Value, there: &Value) -> Value {
+    let mut next = if minutes(there) < minutes(here) { there.clone() } else { here.clone() };
+    let days: String = crate::app_rules::days_of(here)
+        .chars()
+        .zip(crate::app_rules::days_of(there).chars())
+        .map(|(mine, theirs)| if mine == 'T' || theirs == 'T' { 'T' } else { 'F' })
+        .collect();
+    if days != crate::app_rules::days_of(&next) {
+        next["days"] = json!(days);
+    }
+    next
+}
+
 fn merge_limits(here: &[Value], there: Option<&Value>, base: Option<&Value>) -> Vec<Value> {
     let list = crate::app_rules::LIMITS;
     let seen = keyed(list, base);
     let mine = keyed(list, Some(&Value::Array(here.to_vec())));
     let mut theirs = keyed(list, there);
     theirs.retain(|_, entry| minutes(entry).is_some());
-    let unchanged = |key: &str, entry: &Value| seen.get(key).and_then(minutes) == minutes(entry);
+    let unchanged = |key: &str, entry: &Value| seen.get(key).map(allowance) == Some(allowance(entry));
     let mut merged: Vec<Value> = here
         .iter()
         .map(|entry| match theirs.get(&entry_key(list, entry)) {
-            Some(other) if !unchanged(&entry_key(list, entry), other) && minutes(other) < minutes(entry) => other.clone(),
+            Some(other) if !unchanged(&entry_key(list, entry), other) => tighter(entry, other),
             _ => entry.clone(),
         })
         .collect();
@@ -180,7 +197,7 @@ fn merge_limits(here: &[Value], there: Option<&Value>, base: Option<&Value>) -> 
 }
 
 fn same_entries(list: &str, left: Option<&Value>, right: &[Value]) -> bool {
-    let shape = |items: BTreeMap<String, Value>| items.into_iter().map(|(key, entry)| (key, minutes(&entry))).collect::<Vec<_>>();
+    let shape = |items: BTreeMap<String, Value>| items.into_iter().map(|(key, entry)| (key, allowance(&entry))).collect::<Vec<_>>();
     shape(keyed(list, left)) == shape(keyed(list, Some(&Value::Array(right.to_vec()))))
 }
 
@@ -318,7 +335,7 @@ enum End {
     Stale,
 }
 
-fn listen(root: &str, reader: &mut dyn BufRead, tree: &mut Option<Value>, alive: &dyn Fn() -> bool, changed: &mut dyn FnMut()) -> End {
+fn listen(root: &str, reader: &mut dyn BufRead, tree: &mut Option<Value>, alive: &dyn Fn() -> bool, received: &mut dyn FnMut(&Value, bool)) -> End {
     let mut event = String::new();
     let mut line = String::new();
     loop {
@@ -342,10 +359,8 @@ fn listen(root: &str, reader: &mut dyn BufRead, tree: &mut Option<Value>, alive:
                 let mut next = tree.clone().unwrap_or(Value::Null);
                 apply_event(&mut next, &event, data.trim());
                 let is_new = tree.as_ref().is_none_or(|old| watched(root, old) != watched(root, &next));
+                received(&next, is_new);
                 *tree = Some(next);
-                if is_new {
-                    changed();
-                }
             }
         }
     }
@@ -524,9 +539,17 @@ fn follow(app_handle: tauri::AppHandle, signal: Arc<Signal>, generation: u64, ro
             Err(_) => End::Dropped,
             Ok(token) => match open_stream(&format!("{root}/{uid}"), &token) {
                 Err(end) => end,
-                Ok(mut reader) => listen(root, reader.as_mut(), &mut tree, &alive, &mut || {
-                    heard = true;
-                    signal.with(|pending| pending.mark(Instant::now()));
+                Ok(mut reader) => listen(root, reader.as_mut(), &mut tree, &alive, &mut |latest, is_new| {
+                    if let Err(e) = crate::accountability::remember(&app_handle, &uid, root, latest) {
+                        eprintln!("live sync: {e}");
+                    }
+                    if is_new {
+                        heard = true;
+                        signal.with(|pending| pending.mark(Instant::now()));
+                        if overview_cache::ROOTS.contains(&root) {
+                            let _ = app_handle.emit_all("accountability-updated", json!({}));
+                        }
+                    }
                 }),
             },
         };
@@ -791,7 +814,7 @@ mod tests {
 
     fn heard(root: &str, stream: &str, tree: &mut Option<Value>) -> (End, u32) {
         let mut count = 0;
-        let end = listen(root, &mut stream.as_bytes(), tree, &|| true, &mut || count += 1);
+        let end = listen(root, &mut stream.as_bytes(), tree, &|| true, &mut |_, is_new| count += u32::from(is_new));
         (end, count)
     }
 
@@ -813,7 +836,7 @@ mod tests {
         assert_eq!(heard("mentees", "event: auth_revoked\ndata: null\n", &mut tree).0, End::Expired);
         assert_eq!(heard("mentees", "event: cancel\ndata: null\n", &mut tree).0, End::Refused);
         let stream = "event: put\ndata: {\"path\":\"/\",\"data\":1}\n";
-        let end = listen("mentees", &mut stream.as_bytes(), &mut tree, &|| false, &mut || panic!("stopped streams report nothing"));
+        let end = listen("mentees", &mut stream.as_bytes(), &mut tree, &|| false, &mut |_, _| panic!("stopped streams report nothing"));
         assert_eq!(end, End::Stale);
     }
 
@@ -853,5 +876,16 @@ mod tests {
         pending.retry(start);
         assert!(!pending.due(start + QUIET));
         assert!(pending.due(start + RETRY_REFRESH));
+    }
+
+    #[test]
+    fn merged_limits_keep_the_lower_time_and_every_limited_day() {
+        let here = json!({ "processName": "game.exe", "minutes": 30, "days": "FTTTTTF" });
+        let there = json!({ "processName": "game.exe", "minutes": 60, "days": "TFFFFFF" });
+        let merged = tighter(&here, &there);
+        assert_eq!(merged["minutes"], json!(30));
+        assert_eq!(merged["days"], json!("TTTTTTF"));
+        assert_eq!(tighter(&here, &here), here);
+        assert!(!same_entries(crate::app_rules::LIMITS, Some(&json!([here])), &[merged]));
     }
 }

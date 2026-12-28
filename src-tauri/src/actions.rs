@@ -17,7 +17,7 @@ const LISTS: [(&str, &str); 4] = [
     ("allowedForUnblockWebsites", "unblock the website"),
     ("allowedForUnblockApps", "unblock the app"),
     (site_rules::WHITELIST, "whitelist the website"),
-    (app_rules::RAISE_ALLOWED, "raise or remove the limit on"),
+    (app_rules::RAISE_ALLOWED, "loosen or remove the limit on"),
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -184,7 +184,7 @@ mod tests {
             ("allowedForUnblockWebsites-->a.com", None, "unblock the website a.com", 1),
             ("allowedForUnblockApps-->game.exe", None, "unblock the app game.exe", 1),
             ("whitelistedWebsites-->a.com", None, "whitelist the website a.com", 1),
-            ("allowedForRaiseLimitApps-->game.exe", None, "raise or remove the limit on game.exe", 1),
+            ("allowedForRaiseLimitApps-->game.exe", None, "loosen or remove the limit on game.exe", 1),
             ("logout", None, "log out", 1),
         ];
         for (setting_id, target, wording, writes) in cases {

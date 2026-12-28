@@ -11,6 +11,7 @@ use tauri::Manager;
 
 use crate::account::{self, Account, Files};
 use crate::approval;
+use crate::overview_cache;
 use crate::cloud::{self, Database, Firebase, Paths, Vault, WindowsVault};
 
 const ADD_PARTNER: &str = "add_partner";
@@ -253,6 +254,12 @@ pub fn delete(database: &dyn Database, me: &Me, id: &str) -> Result<(), String> 
     database.update(&format!("notifications/{}", me.uid), &me.token, &Value::Object(changes))
 }
 
+fn expired(value: &Value, state: &State, now: u64) -> bool {
+    let settled = !flag(value, "isRequest") || flag(value, "handled") || flag(value, "read");
+    let old = value.get("at").and_then(Value::as_u64).is_some_and(|at| now.saturating_sub(at) > STALE_AFTER_MS);
+    settled && old && !state.changes.contains_key(text(value, "requestId"))
+}
+
 pub fn overview(database: &dyn Database, me: &Me, state: &State, now: u64) -> Result<Overview, String> {
     let partner = partner_of(database, me, &me.uid)?;
     let listed = database.get(&format!("mentees/{}", me.uid), &me.token)?;
@@ -267,9 +274,7 @@ pub fn overview(database: &dyn Database, me: &Me, state: &State, now: u64) -> Re
         .unwrap_or_default();
     let mut notifications = Vec::new();
     for (id, mut value) in inbox(database, me)? {
-        let settled = !flag(&value, "isRequest") || flag(&value, "handled") || flag(&value, "read");
-        let old = value.get("at").and_then(Value::as_u64).is_some_and(|at| now.saturating_sub(at) > STALE_AFTER_MS);
-        if settled && old && !state.changes.contains_key(text(&value, "requestId")) {
+        if expired(&value, state, now) {
             delete(database, me, &id)?;
             continue;
         }
@@ -324,6 +329,10 @@ pub fn sync(database: &dyn Database, me: &Me, state: &mut State, shared: &Value)
 
     let mut approved = Vec::new();
     for (id, value) in inbox(database, me)? {
+        if expired(&value, state, now_ms()) {
+            delete(database, me, &id)?;
+            continue;
+        }
         if flag(&value, "isRequest") || flag(&value, "handled") || text(&value, "action") != CHANGE {
             continue;
         }
@@ -543,8 +552,31 @@ pub fn sync_now(app_handle: &tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+pub fn remember(app_handle: &tauri::AppHandle, uid: &str, root: &str, tree: &Value) -> Result<(), String> {
+    let path = crate::get_app_file_path(app_handle, overview_cache::FILE)?;
+    overview_cache::store(&crate::RealMachine, &path, uid, root, tree, now_ms())
+}
+
+fn cached_overview(files: &dyn Files, cache: &PathBuf, state: &PathBuf, account: &Account, now: u64) -> Result<Option<Overview>, String> {
+    let (Some(uid), Some(email)) = (account.uid.clone(), account.email.clone()) else {
+        return Ok(None);
+    };
+    let Some(database) = overview_cache::fresh(files, cache, &uid, now) else {
+        return Ok(None);
+    };
+    let state = load_state(files, state, &uid);
+    overview(&database, &Me { uid, email, token: String::new() }, &state, now).map(Some)
+}
+
 #[tauri::command]
 pub async fn accountability_overview(app_handle: tauri::AppHandle) -> Result<Overview, String> {
+    if let Some(account) = account::load(&crate::RealMachine, &account::paths(&app_handle)?.account) {
+        let cache = crate::get_app_file_path(&app_handle, overview_cache::FILE)?;
+        let state = crate::get_app_file_path(&app_handle, STATE_FILE)?;
+        if let Some(found) = cached_overview(&crate::RealMachine, &cache, &state, &account, now_ms())? {
+            return Ok(found);
+        }
+    }
     let handle = app_handle.clone();
     tauri::async_runtime::spawn_blocking(move || sync_now(&handle)).await.map_err(|e| e.to_string())??;
     in_background(app_handle, |database, me, state| overview(database, me, state, now_ms())).await
@@ -924,5 +956,50 @@ mod tests {
         save_state(&files, &path, &mine).unwrap();
         assert_eq!(load_state(&files, &path, "sam"), mine);
         assert_eq!(load_state(&files, &path, "pat"), state("pat"));
+    }
+
+    #[derive(Default)]
+    struct CacheFiles(RefCell<BTreeMap<PathBuf, String>>);
+
+    impl Files for CacheFiles {
+        fn read(&self, path: &PathBuf) -> Option<String> {
+            self.0.borrow().get(path).cloned()
+        }
+
+        fn write(&self, path: &PathBuf, content: &str) -> Result<(), String> {
+            self.0.borrow_mut().insert(path.clone(), content.to_string());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_screens_are_filled_from_the_cache_without_the_database() {
+        let files = CacheFiles::default();
+        let (cache, saved) = (PathBuf::from("cache"), PathBuf::from("state"));
+        let account: Account = serde_json::from_value(json!({ "method": "google", "uid": "sam", "email": "sam@example.com" })).unwrap();
+        assert!(cached_overview(&files, &cache, &saved, &account, 10).unwrap().is_none());
+
+        for (root, tree) in [
+            ("partnerships", json!({ "partnerUid": "pat", "partnerEmail": "pat@example.com" })),
+            ("mentees", json!({ "kim": "kim@example.com" })),
+            ("notifications", Value::Null),
+        ] {
+            overview_cache::store(&files, &cache, "sam", root, &tree, 10).unwrap();
+        }
+
+        let found = cached_overview(&files, &cache, &saved, &account, 10).unwrap().unwrap();
+        assert_eq!(found.partner.unwrap().email, "pat@example.com");
+        assert_eq!(found.mentees[0].uid, "kim");
+        assert!(found.notifications.is_empty());
+    }
+
+    #[test]
+    fn syncing_clears_old_handled_notifications() {
+        let database = partnered();
+        database.update("notifications/sam", "token", &json!({ "old": { "at": 1, "handled": true } })).unwrap();
+
+        sync(&database, &me("sam"), &mut state("sam"), &json!({})).unwrap();
+
+        assert!(database.at("notifications/sam/old").is_null());
     }
 }

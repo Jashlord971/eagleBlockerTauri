@@ -14,6 +14,7 @@ mod bundled_lists;
 mod cloud;
 mod live_sync;
 mod account_data;
+mod overview_cache;
 mod bypass_tools;
 mod system_proxy;
 mod vpn_adapters;
@@ -720,9 +721,9 @@ fn remove_whitelisted_website(site: String, app_handle: tauri::AppHandle) -> Res
 }
 
 #[tauri::command]
-fn set_app_limit(process_name: String, display_name: String, minutes: u64, app_handle: tauri::AppHandle) -> Result<(), String> {
+fn set_app_limit(process_name: String, display_name: String, minutes: u64, days: String, app_handle: tauri::AppHandle) -> Result<(), String> {
     let delay = get_delay_time_out(app_handle.clone())?;
-    change_block_data(&app_handle, |data| app_rules::set_limit(data, &process_name, &display_name, minutes, delay))
+    change_block_data(&app_handle, |data| app_rules::set_limit(data, &process_name, &display_name, minutes, &days, delay))
 }
 
 #[tauri::command]
@@ -2063,7 +2064,7 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
 
             let block_data_snapshot = load_block_data(&app_clone).unwrap_or_default();
             let reached_app_limit = if content_on {
-                usage_tracker.tick(app_rules::today(), std::time::Instant::now(), &app_rules::limits(&block_data_snapshot), &running_snapshot)
+                usage_tracker.tick(app_rules::today(), std::time::Instant::now(), &app_rules::limits(&block_data_snapshot), &running_snapshot, &app_rules::front_app())
             } else {
                 None
             };

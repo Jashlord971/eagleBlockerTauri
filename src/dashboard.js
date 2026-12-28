@@ -141,7 +141,13 @@ function showMentee(person, account) {
     details.appendChild(listBlock('Blocked apps', lists.blockedApps));
     details.appendChild(listBlock('Whitelisted websites', lists.whitelistedWebsites));
     details.appendChild(listBlock('App limits', (lists.appUsageLimits || [])
-        .map(limit => `${limit.displayName || limit.processName}: ${limit.minutes} minutes a day`)));
+        .map(limit => `${limit.displayName || limit.processName}: ${limit.minutes / 60} h a day, ${dayNames(limit.days)}`)));
+}
+
+function dayNames(days) {
+    const names = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    if (!days || days === 'TTTTTTT') return 'every day';
+    return names.filter((name, index) => days[index] === 'T').join(', ');
 }
 
 function menteeRow(person) {
@@ -236,6 +242,9 @@ async function init() {
         say('Your partner has been asked to approve this.');
     });
     wire('logoutButton', () => openDelayedAction('logout', 'Log out'));
+    window.__TAURI__.event.listen('accountability-updated', () => {
+        if (signedIn && signedInViews.some(name => !byId(`view-${name}`).hidden)) void run(load);
+    });
     window.__TAURI__.event.listen('logout-failed', event => say(`Still signed in: ${event.payload}`));
     wire('deleteButton', async () => say('Deleting your account is not available yet.'));
     wire('supportButton', () => window.__TAURI__.shell.open(`mailto:${supportAddress}?subject=Eagle%20Blocker%20support`));
