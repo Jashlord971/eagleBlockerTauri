@@ -67,6 +67,15 @@ function configureConfirmCopy(rawSettingId, preferredName = '') {
         return;
     }
 
+    const accountActions = {
+        logout: ['Log out', 'You will be signed out once the delay has passed. Protection stays on.'],
+        approvalMode: ['Go back to a time delay', 'Changes will wait for the time delay instead of your partner.'],
+    };
+    if (accountActions[rawSettingId]) {
+        [titleEl.textContent, bodyEl.textContent] = accountActions[rawSettingId];
+        return;
+    }
+
     if (rawSettingId === 'dnsLenient') {
         titleEl.textContent = 'Request less strict DNS';
         bodyEl.textContent = 'Once the delay has passed you will be able to switch to the less strict level. Your DNS stays strict until then.';
@@ -110,6 +119,12 @@ async function init(){
     }
 
     offerPartner(document.getElementById('partnerBtn'));
+
+    if (confirmBtn && await invoke('approval_mode').catch(() => 'delay') === 'partner') {
+        confirmBtn.style.display = 'none';
+        document.getElementById('confirmBody').textContent =
+            'Your accountability partner has to approve this. Nothing changes until they do.';
+    }
 
     if(confirmBtn){
         confirmBtn.addEventListener('click', () => {

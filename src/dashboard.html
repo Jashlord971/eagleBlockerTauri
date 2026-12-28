@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>Accountability</title>
+  <title>Dashboard</title>
   <style>
     body { margin: 0; padding: 20px; background: #0047AB; color: white; font-family: "Segoe UI", sans-serif; }
     section { background: white; color: #222; border-radius: 8px; padding: 14px 18px; margin-bottom: 14px; }
@@ -14,23 +14,36 @@
     button.danger { background: #c0392b; }
     button:disabled { opacity: 0.6; cursor: default; }
     input { padding: 6px; width: 260px; max-width: 100%; }
+    #options button { display: block; width: 100%; margin: 0 0 8px; padding: 12px 16px; text-align: left; background: white; color: #0047AB; font-size: 15px; }
+    #options button.danger { color: #c0392b; }
+    #back { background: transparent; padding-left: 0; }
     #message { min-height: 20px; }
     [hidden] { display: none; }
   </style>
 </head>
 <body>
-  <h1>Accountability</h1>
-  <p id="message">Loading...</p>
+  <button id="back" hidden>&larr; Back</button>
+  <h1 id="title">Dashboard</h1>
+  <p id="message"></p>
   <button id="signInButton" hidden>Sign in with Google</button>
 
-  <div id="panel" hidden>
+  <nav id="options">
+    <button data-view="partner">Add accountability partner</button>
+    <button data-view="mentees">View accountability mentees</button>
+    <button data-view="notifications">Notifications</button>
+    <button id="deleteButton" class="danger">Delete account and data</button>
+    <button data-view="support">Request support</button>
+    <button id="logoutButton" class="danger">Logout</button>
+  </nav>
+
+  <div id="view-notifications" hidden>
     <section>
-      <h2>Notifications and requests</h2>
       <ul id="notifications"></ul>
     </section>
+  </div>
 
+  <div id="view-partner" hidden>
     <section>
-      <h2>My accountability partner</h2>
       <p id="partnerStatus"></p>
       <div id="inviteForm">
         <input id="partnerEmail" type="email" placeholder="Partner's email">
@@ -38,20 +51,25 @@
       </div>
       <button id="removeButton" class="danger">Ask to remove partner</button>
     </section>
+  </div>
 
+  <div id="view-mentees" hidden>
     <section>
-      <h2>People I hold accountable</h2>
       <ul id="mentees"></ul>
     </section>
-
     <section id="menteeSection" hidden>
       <h2 id="menteeTitle"></h2>
       <div id="menteeDetails"></div>
     </section>
-
-    <button id="refreshButton">Refresh</button>
   </div>
 
-  <script src="accountability.js"></script>
+  <div id="view-support" hidden>
+    <section>
+      <p>Email <strong id="supportAddress"></strong> and describe what went wrong.</p>
+      <button id="supportButton">Write an email</button>
+    </section>
+  </div>
+
+  <script src="dashboard.js"></script>
 </body>
 </html>

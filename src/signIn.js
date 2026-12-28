@@ -16,7 +16,7 @@ window.addEventListener('DOMContentLoaded', async () => {
 
     googleButton.addEventListener('click', () => {
         googleButton.disabled = true;
-        message.textContent = 'Finish signing in from your browser.';
+        message.textContent = 'Finish signing in from the Google window.';
         invoke('sign_in_with_google')
             .then(openMainPage)
             .catch(error => {

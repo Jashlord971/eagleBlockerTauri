@@ -4,6 +4,7 @@
 mod account;
 mod accountability;
 mod app_rules;
+mod approval;
 mod site_rules;
 #[allow(dead_code)]
 mod block_page;
@@ -396,6 +397,7 @@ fn settings_while_service_is_down(path: &PathBuf, mut local: Map<String, Value>)
         local.insert("blockSettingsSwitch".to_string(), Value::Bool(true));
         local.insert(WATCHDOG_KEY.to_string(), Value::Bool(true));
         local.insert(DELAY_UNLOCKED.to_string(), Value::Bool(false));
+        local.insert(approval::UNLOCKED_KEY.to_string(), Value::Bool(false));
         for key in ["enforceSafeSearch", "enableProtectiveDNS", DNS_LENIENT_REQUEST, "blockSettingsSwitch", WATCHDOG_KEY, SCREEN_KEY] {
             if let Some(flag) = unlock_flag(key) {
                 local.insert(flag.to_string(), Value::Bool(false));
@@ -2741,7 +2743,7 @@ fn build_menu() -> Menu {
     let whitelist_websites = CustomMenuItem::new("menu-whitelist-websites".to_string(), "Whitelist Websites");
     let app_limits = CustomMenuItem::new("menu-app-limits".to_string(), "App Limits");
     let settings = CustomMenuItem::new("menu-settings".to_string(), "Settings");
-    let accountability = CustomMenuItem::new("menu-accountability".to_string(), "Accountability");
+    let dashboard = CustomMenuItem::new("menu-dashboard".to_string(), "Dashboard");
 
     Menu::new()
         .add_item(home)
@@ -2749,7 +2751,7 @@ fn build_menu() -> Menu {
         .add_item(block_websites)
         .add_item(whitelist_websites)
         .add_item(app_limits)
-        .add_item(accountability)
+        .add_item(dashboard)
         .add_item(settings)
 }
 
@@ -3012,6 +3014,16 @@ fn handle_delay_changes(setting_id: String, value: Option<serde_json::Value>,app
             eprintln!("handle_delay_changes: malformed setting_id with delimiter: {}", setting_id);
         }
     }
+    else if setting_id == approval::LOGOUT {
+        account::log_out(&app_handle)?;
+        account::show_sign_in(&app_handle);
+    }
+    else if setting_id == approval::MODE_KEY {
+        for (key, step) in approval::delay_mode_steps() {
+            store_preference(key.to_string(), step, app_handle.clone())?;
+        }
+        let _ = app_handle.emit_all("preferences-updated", json!({}));
+    }
     else {
         println!("handle_delay_changes: setting '{}' -> saving false", setting_id);
         if let Some(flag) = unlock_flag(&setting_id) {
@@ -3055,6 +3067,7 @@ fn partner_may_approve(setting_id: &str, target: Option<u64>) -> bool {
     }
     let lists = ["allowedForUnblockWebsites", "allowedForUnblockApps", site_rules::WHITELIST, app_rules::RAISE_ALLOWED];
     unlock_flag(setting_id).is_some()
+        || [approval::LOGOUT, approval::MODE_KEY].contains(&setting_id)
         || setting_id.split_once("-->").is_some_and(|(list, item)| lists.contains(&list) && !item.is_empty())
 }
 
@@ -3132,6 +3145,7 @@ fn stop_timer(setting_id: &str) -> Result<(), String> {
 
 #[tauri::command]
 fn start_countdown_timer(setting_id: String, target_timeout: Option<u64>, app_handle: tauri::AppHandle) -> Result<(), String> {
+    approval::timer_allowed(&read_json_map(&get_app_file_path(&app_handle, "savedPreferences.json")?)?)?;
     start_timer(setting_id, None, target_timeout, app_handle)
 }
 
@@ -3471,7 +3485,7 @@ fn menu_id_to_page(id: &str) -> Option<&'static str> {
       "menu-whitelist-websites" => Some("whitelistWebsites.html"),
       "menu-app-limits" => Some("appLimits.html"),
       "menu-settings" => Some("delaySettings.html"),
-      "menu-accountability" => Some("accountability.html"),
+      "menu-dashboard" => Some("dashboard.html"),
       _ => None,
     }
 }
@@ -3578,6 +3592,8 @@ fn prime_for_deletion(item_type: String, name: String, app_handle: tauri::AppHan
     let setting_id = format!("{}-->{}", key, name);
 
     println!("prime_for_deletion: priming '{}' for deletion (setting_id='{}')", name, setting_id);
+
+    approval::timer_allowed(&read_json_map(&get_app_file_path(&app_handle, "savedPreferences.json")?)?)?;
 
     start_timer(setting_id.clone(), None, None, app_handle.clone())
         .map_err(|e| format!("prime_for_deletion: failed to start timer: {}", e))?;
@@ -4258,7 +4274,9 @@ fn main() {
             accountability::delete_notification,
             accountability::mentee_account,
             accountability::stop_mentoring,
-            accountability::turn_on_for_mentee
+            accountability::turn_on_for_mentee,
+            accountability::use_partner_approval,
+            accountability::approval_mode
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -5401,7 +5419,10 @@ mod tests {
         for id in [DELAY_SETTINGS, DELAY_UNLOCKED, "autoStart", "blockedWebsites-->a.com", "allowedForUnblockApps-->"] {
             assert!(!partner_may_approve(id, None), "{id}");
         }
-        assert_eq!(menu_id_to_page("menu-accountability"), Some("accountability.html"));
+        assert_eq!(menu_id_to_page("menu-dashboard"), Some("dashboard.html"));
+        for id in [approval::LOGOUT, approval::MODE_KEY] {
+            assert!(partner_may_approve(id, None), "{id}");
+        }
     }
 
     #[test]
