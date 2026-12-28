@@ -2031,6 +2031,7 @@ fn start_screen_guard(app_handle: tauri::AppHandle) {
     thread::spawn(move || {
         let mut judge: Option<screen_guard::ModelJudge> = None;
         let mut watcher = screen_guard::Watcher::default();
+        let mut frames: Vec<screen_guard::Frame> = Vec::new();
         loop {
             let soon = watcher.suspects() || screen_guard::flagged();
             thread::sleep(if soon { SCREEN_RECHECK_INTERVAL } else { SCREEN_SCAN_INTERVAL });
@@ -2042,6 +2043,7 @@ fn start_screen_guard(app_handle: tauri::AppHandle) {
                 }
                 judge = None;
                 watcher = screen_guard::Watcher::default();
+                frames = Vec::new();
                 continue;
             }
 
@@ -2058,7 +2060,8 @@ fn start_screen_guard(app_handle: tauri::AppHandle) {
                     continue;
                 }
                 let Some(judge) = judge.as_mut() else { continue };
-                match watcher.gone(judge, &screen_guard::desktop::frames()) {
+                screen_guard::desktop::refresh(&mut frames);
+                match watcher.gone(judge, &frames) {
                     Ok(true) => {
                         screen_guard::clear();
                         close_overlay_window(app_handle.clone());
@@ -2079,7 +2082,7 @@ fn start_screen_guard(app_handle: tauri::AppHandle) {
             let Some(judge) = judge.as_mut() else { continue };
 
             let started = std::time::Instant::now();
-            let frames = screen_guard::desktop::frames();
+            screen_guard::desktop::refresh(&mut frames);
             let captured = started.elapsed();
             let outcome = watcher.check(judge, &frames);
             screen_guard::debug_note(format!(

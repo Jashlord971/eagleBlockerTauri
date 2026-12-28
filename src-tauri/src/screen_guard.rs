@@ -1,4 +1,5 @@
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -273,7 +274,19 @@ pub fn mean_brightness(frame: &Frame) -> f32 {
     total / (samples.len() * 3) as f32
 }
 
-fn find_adult_content(judge: &mut dyn Judge, frames: &[Frame]) -> Result<Option<Hit>, String> {
+pub type ScoreCache = HashMap<(usize, usize), (u64, f32)>;
+
+fn area_fingerprint(frame: &Frame, area: Area) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (frame.width, frame.height, area.x, area.y, area.width, area.height).hash(&mut hasher);
+    for y in area.y..area.y + area.height {
+        let start = (y * frame.width + area.x) * 4;
+        frame.bgra[start..start + area.width * 4].hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn find_adult_content(judge: &mut dyn Judge, frames: &[Frame], cache: &mut ScoreCache) -> Result<Option<Hit>, String> {
     if frames.is_empty() {
         debug_note("no frame was captured".to_string());
     }
@@ -283,8 +296,17 @@ fn find_adult_content(judge: &mut dyn Judge, frames: &[Frame]) -> Result<Option<
         let mut best: Option<(f32, usize)> = None;
         let all = areas(frame.width, frame.height);
         let total = all.len();
+        let mut rescored = 0;
         for (index, area) in all.into_iter().enumerate() {
-            let score = judge.adult_score(frame, area)?;
+            let stamp = area_fingerprint(frame, area);
+            let score = match cache.get(&(monitor, index)) {
+                Some((seen, score)) if *seen == stamp => *score,
+                _ => {
+                    rescored += 1;
+                    judge.adult_score(frame, area)?
+                }
+            };
+            cache.insert((monitor, index), (stamp, score));
             if best.is_none_or(|(top, _)| score > top) {
                 best = Some((score, index));
             }
@@ -300,7 +322,7 @@ fn find_adult_content(judge: &mut dyn Judge, frames: &[Frame]) -> Result<Option<
         if let Some((score, index)) = best {
             let place = if index == 0 { "the whole screen".to_string() } else { format!("tile {index} of {}", total - 1) };
             debug_note(format!(
-                "monitor {monitor} {}x{} brightness {:.0}, best score {:.3} on {place} (flags at {THRESHOLD})",
+                "monitor {monitor} {}x{} brightness {:.0}, best score {:.3} on {place} (flags at {THRESHOLD}), scored {rescored} of {total} areas",
                 frame.width,
                 frame.height,
                 mean_brightness(frame),
@@ -319,6 +341,7 @@ pub struct Watcher {
     hits: u32,
     clears: u32,
     clean: Option<u64>,
+    cache: ScoreCache,
 }
 
 impl Watcher {
@@ -328,7 +351,7 @@ impl Watcher {
             debug_note("the screen has not changed since the last clean look".to_string());
             return Ok(None);
         }
-        let found = find_adult_content(judge, frames)?;
+        let found = find_adult_content(judge, frames, &mut self.cache)?;
         if found.is_some() {
             self.hits += 1;
             debug_note(format!("flagged look {} of {HITS_NEEDED}", self.hits));
@@ -341,7 +364,7 @@ impl Watcher {
     }
 
     pub fn gone(&mut self, judge: &mut dyn Judge, frames: &[Frame]) -> Result<bool, String> {
-        if frames.is_empty() || find_adult_content(judge, frames)?.is_some() {
+        if frames.is_empty() || find_adult_content(judge, frames, &mut self.cache)?.is_some() {
             self.clears = 0;
             return Ok(false);
         }
@@ -390,13 +413,16 @@ pub mod desktop {
         found
     }
 
-    fn capture(area: RECT) -> Result<Frame, String> {
+    fn capture(area: RECT, mut bgra: Vec<u8>) -> Result<Frame, String> {
         let width = area.right - area.left;
         let height = area.bottom - area.top;
         if width <= 0 || height <= 0 {
             return Err("empty monitor".to_string());
         }
-        let mut bgra = vec![0u8; width as usize * height as usize * 4];
+        let size = width as usize * height as usize * 4;
+        if bgra.len() != size {
+            bgra.resize(size, 0);
+        }
         let copied = unsafe {
             let screen = GetDC(None);
             let memory = CreateCompatibleDC(screen);
@@ -541,8 +567,15 @@ pub mod desktop {
         }
     }
 
-    pub fn frames() -> Vec<Frame> {
-        monitors().into_iter().filter_map(|area| capture(area).ok()).collect()
+    pub fn refresh(frames: &mut Vec<Frame>) {
+        let mut next = Vec::new();
+        for (position, area) in monitors().into_iter().enumerate() {
+            let recycled = frames.get_mut(position).map(|frame| std::mem::take(&mut frame.bgra)).unwrap_or_default();
+            if let Ok(frame) = capture(area, recycled) {
+                next.push(frame);
+            }
+        }
+        *frames = next;
     }
 
     fn key(code: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
@@ -605,6 +638,54 @@ mod tests {
     }
 
     #[test]
+    fn an_unchanged_screen_reuses_every_cached_score() {
+        let screen = frame(100, 100, 7);
+        let mut cache = ScoreCache::new();
+        let mut judge = FakeJudge { score: 0.3, calls: 0 };
+        let total = areas(100, 100).len();
+        find_adult_content(&mut judge, &[screen.clone()], &mut cache).unwrap();
+        assert_eq!(judge.calls, total);
+        find_adult_content(&mut judge, &[screen], &mut cache).unwrap();
+        assert_eq!(judge.calls, total);
+    }
+
+    #[test]
+    fn only_areas_containing_a_changed_pixel_are_scored_again() {
+        let screen = frame(100, 100, 7);
+        let mut cache = ScoreCache::new();
+        let mut judge = FakeJudge { score: 0.3, calls: 0 };
+        find_adult_content(&mut judge, &[screen.clone()], &mut cache).unwrap();
+        let mut changed = screen;
+        let at = (99 * 100 + 99) * 4;
+        changed.bgra[at] = 200;
+        let touched = areas(100, 100).iter().filter(|a| a.x <= 99 && 99 < a.x + a.width && a.y <= 99 && 99 < a.y + a.height).count();
+        assert!(touched < areas(100, 100).len());
+        let before = judge.calls;
+        find_adult_content(&mut judge, &[changed], &mut cache).unwrap();
+        assert_eq!(judge.calls - before, touched);
+    }
+
+    #[test]
+    fn a_cached_score_gives_the_same_verdict_as_scoring_again() {
+        let screen = frame(100, 100, 1);
+        let mut cache = ScoreCache::new();
+        let fresh = find_adult_content(&mut SectionJudge, &[screen.clone()], &mut cache).unwrap();
+        let cached = find_adult_content(&mut SectionJudge, &[screen], &mut cache).unwrap();
+        assert_eq!(fresh, cached);
+        assert!(cached.is_some());
+    }
+
+    #[test]
+    fn a_different_screen_size_never_reuses_a_score() {
+        let mut cache = ScoreCache::new();
+        let mut judge = FakeJudge { score: 0.3, calls: 0 };
+        find_adult_content(&mut judge, &[frame(100, 100, 7)], &mut cache).unwrap();
+        let before = judge.calls;
+        find_adult_content(&mut judge, &[frame(120, 100, 7)], &mut cache).unwrap();
+        assert_eq!(judge.calls - before, areas(120, 100).len());
+    }
+
+    #[test]
     fn base64_matches_the_standard_examples() {
         assert_eq!(base64(b""), "");
         assert_eq!(base64(b"M"), "TQ==");
@@ -655,7 +736,7 @@ mod tests {
 
     #[test]
     fn the_strongest_section_is_reported_over_the_whole_screen() {
-        let found = find_adult_content(&mut SectionJudge, &[frame(100, 100, 1)]).unwrap().unwrap();
+        let found = find_adult_content(&mut SectionJudge, &[frame(100, 100, 1)], &mut ScoreCache::new()).unwrap().unwrap();
         assert_eq!(found, Hit { monitor: 0, area: Area { x: 40, y: 40, width: 60, height: 60 } });
     }
 
@@ -732,14 +813,16 @@ mod tests {
         let mut judge = FakeJudge { score: 0.1, calls: 0 };
         let mut watcher = Watcher::default();
         let screen = [frame(100, 100, 1)];
+        let changed = [frame(100, 100, 2)];
+        let later = [frame(100, 100, 3)];
         assert_eq!(watcher.gone(&mut judge, &screen), Ok(false));
         assert_eq!(watcher.gone(&mut judge, &screen), Ok(false));
         judge.score = 0.99;
-        assert_eq!(watcher.gone(&mut judge, &screen), Ok(false));
+        assert_eq!(watcher.gone(&mut judge, &changed), Ok(false));
         judge.score = 0.1;
-        assert_eq!(watcher.gone(&mut judge, &screen), Ok(false));
-        assert_eq!(watcher.gone(&mut judge, &screen), Ok(false));
-        assert_eq!(watcher.gone(&mut judge, &screen), Ok(true));
+        assert_eq!(watcher.gone(&mut judge, &later), Ok(false));
+        assert_eq!(watcher.gone(&mut judge, &later), Ok(false));
+        assert_eq!(watcher.gone(&mut judge, &later), Ok(true));
     }
 
     #[test]
