@@ -1,6 +1,7 @@
 use serde_json::{Map, Value};
 
 pub const KEY: &str = "overlayTimeout";
+pub const UNLOCKED_KEY: &str = "overlayUnlocked";
 pub const OPTIONS: [u64; 5] = [0, 7_000, 30_000, 60_000, 300_000];
 pub const DEFAULT_MS: u64 = 7_000;
 
@@ -10,6 +11,26 @@ pub fn timeout_from(prefs: &Map<String, Value>) -> u64 {
         .and_then(|value| value.as_u64().or_else(|| value.as_str().and_then(|text| text.trim().parse().ok())))
         .filter(|ms| OPTIONS.contains(ms))
         .unwrap_or(DEFAULT_MS)
+}
+
+pub fn option_of(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+        .filter(|ms| OPTIONS.contains(ms))
+}
+
+pub fn may_raise(current: u64, value: &Value) -> bool {
+    option_of(value).is_some_and(|ms| ms >= current)
+}
+
+pub fn change_steps(target: Value) -> [(&'static str, Value); 3] {
+    [(UNLOCKED_KEY, Value::Bool(true)), (KEY, target), (UNLOCKED_KEY, Value::Bool(false))]
+}
+
+pub fn shortened_without_unlock(old: &Map<String, Value>, new: &Map<String, Value>) -> bool {
+    let unlocked = old.get(UNLOCKED_KEY).and_then(Value::as_bool).unwrap_or(false);
+    timeout_from(new) < timeout_from(old) && !unlocked
 }
 
 struct Shown {
@@ -75,6 +96,52 @@ mod tests {
         }
         assert_eq!(timeout_from(&prefs(json!({ KEY: " 30000 " }))), 30_000);
         assert_eq!(timeout_from(&prefs(json!({ KEY: 0 }))), 0);
+    }
+
+    #[test]
+    fn only_a_listed_value_is_a_valid_option() {
+        assert_eq!(option_of(&json!(30_000)), Some(30_000));
+        assert_eq!(option_of(&json!("60000")), Some(60_000));
+        assert_eq!(option_of(&json!(0)), Some(0));
+        for bad in [json!(null), json!(1), json!(8_000), json!(-7000), json!("soon"), json!(true), json!(7000.5)] {
+            assert_eq!(option_of(&bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_app_can_only_save_an_equal_or_longer_timeout_straight_away() {
+        assert!(may_raise(7_000, &json!(30_000)));
+        assert!(may_raise(7_000, &json!(7_000)));
+        assert!(may_raise(0, &json!(0)));
+        assert!(!may_raise(30_000, &json!(7_000)));
+        assert!(!may_raise(7_000, &json!(0)));
+        assert!(!may_raise(7_000, &json!(9_999_999)));
+        assert!(!may_raise(7_000, &json!("soon")));
+    }
+
+    #[test]
+    fn the_service_refuses_a_shorter_timeout_until_the_countdown_unlocks_it() {
+        let with = |ms: Value, unlocked: bool| prefs(json!({ KEY: ms, UNLOCKED_KEY: unlocked }));
+        let old = with(json!(300_000), false);
+        assert!(shortened_without_unlock(&old, &with(json!(0), false)));
+        assert!(shortened_without_unlock(&old, &with(json!(60_000), false)));
+        assert!(shortened_without_unlock(&old, &Map::new()));
+        assert!(shortened_without_unlock(&old, &with(json!("soon"), false)));
+        assert!(!shortened_without_unlock(&old, &with(json!(300_000), false)));
+        assert!(shortened_without_unlock(&old, &with(json!(0), true)));
+        assert!(!shortened_without_unlock(&with(json!(300_000), true), &with(json!(0), false)));
+        assert!(!shortened_without_unlock(&with(json!(0), true), &with(json!(0), false)));
+        assert!(!shortened_without_unlock(&Map::new(), &with(json!(7_000), false)));
+        assert!(shortened_without_unlock(&Map::new(), &with(json!(0), false)));
+    }
+
+    #[test]
+    fn the_change_is_applied_in_three_steps_that_end_locked() {
+        let steps = change_steps(json!(0));
+        assert_eq!(steps.each_ref().map(|(key, _)| *key), [UNLOCKED_KEY, KEY, UNLOCKED_KEY]);
+        assert_eq!(steps[0].1, json!(true));
+        assert_eq!(steps[1].1, json!(0));
+        assert_eq!(steps[2].1, json!(false));
     }
 
     #[test]

@@ -72,6 +72,9 @@ pub fn rejects_weakening(old: &Map<String, Value>, new: &Map<String, Value>) -> 
     if delay_of(Some(new)) < delay_of(Some(old)) && !flag(old, DELAY_UNLOCKED_KEY) {
         return Some("the delay cannot be shortened before the countdown has finished");
     }
+    if crate::overlay_guard::shortened_without_unlock(old, new) {
+        return Some("the overlay timeout cannot be shortened before the countdown has finished");
+    }
     None
 }
 
@@ -1433,6 +1436,19 @@ mod tests {
         assert!(already_running(Some(1056)));
         assert!(!already_running(Some(1060)));
         assert!(!already_running(None));
+    }
+
+    #[test]
+    fn the_overlay_timeout_follows_the_same_rule_as_the_delay() {
+        let with = |ms: Value, unlocked: bool| lists(json!({ "overlayTimeout": ms, "overlayUnlocked": unlocked }));
+        let old = with(json!(300_000), false);
+        assert!(rejects_weakening(&old, &with(json!(0), false)).is_some());
+        assert!(rejects_weakening(&old, &lists(json!({}))).is_some());
+        assert!(rejects_weakening(&old, &with(json!(300_000), false)).is_none());
+        assert!(rejects_weakening(&lists(json!({})), &with(json!(30_000), false)).is_none());
+        assert!(rejects_weakening(&lists(json!({})), &with(json!(0), false)).is_some());
+        let unlocked = with(json!(300_000), true);
+        assert!(rejects_weakening(&unlocked, &with(json!(7_000), false)).is_none());
     }
 
     #[test]
