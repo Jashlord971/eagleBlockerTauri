@@ -115,6 +115,26 @@ function initializeConfirmButton(confirmBtn){
     });
 }
 
+async function initializePartnerButton(confirmBtn){
+    if(!confirmBtn || !(await invoke('partner_email').catch(() => null))){
+        return;
+    }
+    const partnerBtn = document.createElement('button');
+    partnerBtn.textContent = 'Ask my partner';
+    partnerBtn.className = confirmBtn.className;
+    confirmBtn.after(partnerBtn);
+    partnerBtn.addEventListener('click', async () => {
+        const target = getSelectedValue(document.querySelector('input[name="delay"]:checked'));
+        if(!target || target >= await getCurrentDelayTimeout()){
+            alert('Choose a shorter delay to ask your partner about.');
+            return;
+        }
+        invoke('ask_partner', {settingId, target: Math.round(target)})
+            .then(() => alert('Request sent. The delay changes if your partner approves it.'))
+            .catch(error => alert(String(error)));
+    });
+}
+
 function setDelayTimeOut(selectedValue){
     return invoke('save_preference', {key: settingId, value: selectedValue});
 }
@@ -168,6 +188,7 @@ async function init(){
     const progressContainer = document.getElementById('progressContainer');
 
     initializeConfirmButton(confirmBtn);
+    void initializePartnerButton(confirmBtn);
     initializeCancelButton(confirmBtn, progressContainer, delayTimesDialog);
 
     const customDays = document.getElementById('customDays');

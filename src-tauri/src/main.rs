@@ -1,11 +1,14 @@
 // Prevents additional console window on Windows in release, DO NOT REMOVE!!
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod account;
+mod accountability;
 mod app_rules;
 mod site_rules;
 #[allow(dead_code)]
 mod block_page;
 mod bundled_lists;
+mod cloud;
 mod bypass_tools;
 mod system_proxy;
 mod vpn_adapters;
@@ -2590,6 +2593,7 @@ fn build_menu() -> Menu {
     let whitelist_websites = CustomMenuItem::new("menu-whitelist-websites".to_string(), "Whitelist Websites");
     let app_limits = CustomMenuItem::new("menu-app-limits".to_string(), "App Limits");
     let settings = CustomMenuItem::new("menu-settings".to_string(), "Settings");
+    let accountability = CustomMenuItem::new("menu-accountability".to_string(), "Accountability");
 
     Menu::new()
         .add_item(home)
@@ -2597,6 +2601,7 @@ fn build_menu() -> Menu {
         .add_item(block_websites)
         .add_item(whitelist_websites)
         .add_item(app_limits)
+        .add_item(accountability)
         .add_item(settings)
 }
 
@@ -2876,6 +2881,41 @@ fn unlock_flag(setting_id: &str) -> Option<&'static str> {
         SCREEN_KEY => Some(SCREEN_UNLOCKED),
         _ => None,
     }
+}
+
+fn partner_may_approve(setting_id: &str, target: Option<u64>) -> bool {
+    if setting_id == DELAY_SETTINGS {
+        return target.is_some();
+    }
+    if target.is_some() {
+        return false;
+    }
+    let lists = ["allowedForUnblockWebsites", "allowedForUnblockApps", site_rules::WHITELIST, app_rules::RAISE_ALLOWED];
+    unlock_flag(setting_id).is_some()
+        || setting_id.split_once("-->").is_some_and(|(list, item)| lists.contains(&list) && !item.is_empty())
+}
+
+fn apply_approved_change(app_handle: &tauri::AppHandle, change: &accountability::Change) -> Result<(), String> {
+    if !partner_may_approve(&change.setting_id, change.target) {
+        return Err("this change cannot be approved by a partner".to_string());
+    }
+    cancel_countdown_timer(change.setting_id.clone(), app_handle.clone())?;
+    handle_delay_changes(change.setting_id.clone(), change.target.map(Value::from), app_handle.clone())?;
+    let _ = app_handle.emit_all("timer-expired", json!({ "settingId": change.setting_id, "targetTimeout": change.target }));
+    Ok(())
+}
+
+fn apply_remote_switch(app_handle: &tauri::AppHandle, setting_id: &str) -> Result<(), String> {
+    if !accountability::REMOTE_SWITCHES.contains(&setting_id) {
+        return Err("this setting cannot be turned on remotely".to_string());
+    }
+    cancel_countdown_timer(setting_id.to_string(), app_handle.clone())?;
+    store_preference(setting_id.to_string(), Value::Bool(true), app_handle.clone())?;
+    if setting_id == "blockSettingsSwitch" {
+        turn_on_settings_and_app_protection(app_handle.clone())?;
+    }
+    let _ = app_handle.emit_all("preferences-updated", json!({}));
+    Ok(())
 }
 
 #[link(name = "kernel32")]
@@ -3259,8 +3299,13 @@ fn menu_id_to_page(id: &str) -> Option<&'static str> {
       "menu-whitelist-websites" => Some("whitelistWebsites.html"),
       "menu-app-limits" => Some("appLimits.html"),
       "menu-settings" => Some("delaySettings.html"),
+      "menu-accountability" => Some("accountability.html"),
       _ => None,
     }
+}
+
+fn menu_page_for(id: &str, signed_in: bool) -> Option<&'static str> {
+    menu_id_to_page(id).filter(|_| signed_in)
 }
 
 fn add_to_block_list(block_data: &mut Map<String, Value>, key: &str, site: &str) -> bool {
@@ -3940,6 +3985,10 @@ fn main() {
             ensure_service_running(app_handle.clone());
             start_local_dns_if_on(app_handle.clone());
             start_screen_guard(app_handle.clone());
+            account::watch_device(app_handle.clone());
+            if let Err(e) = turn_on_settings_and_app_protection(app_handle.clone()) {
+                eprintln!("protection could not be started during setup: {}", e);
+            }
 
             if let Err(e) = reactivate_timers(&app_handle) {
                 eprintln!("reactivate_timers failed during setup: {}", e);
@@ -3975,7 +4024,7 @@ fn main() {
             let id = event.menu_item_id();
             let _ = tauri::Manager::emit_all(&event.window().app_handle(), "menu-event", id.to_string());
 
-            if let Some(page) = menu_id_to_page(id) {
+            if let Some(page) = menu_page_for(id, account::signed_in(&event.window().app_handle())) {
                 let app = event.window().app_handle();
                 if let Some(main_win) = app.get_window("main") {
                     let safe_page = page.replace('"', "%22");
@@ -4032,7 +4081,21 @@ fn main() {
             get_block_data_for_block_websites,
             activate_app_and_settings_protection,
             close_flagged_app,
-            turn_off_screen_protection
+            turn_off_screen_protection,
+            account::get_account,
+            account::continue_without_details,
+            account::sign_in_with_google,
+            accountability::accountability_overview,
+            accountability::partner_email,
+            accountability::invite_partner,
+            accountability::ask_partner,
+            accountability::ask_to_remove_partner,
+            accountability::answer_request,
+            accountability::read_notification,
+            accountability::delete_notification,
+            accountability::mentee_account,
+            accountability::stop_mentoring,
+            accountability::turn_on_for_mentee
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -5016,6 +5079,27 @@ mod tests {
     #[test]
     fn safe_search_fails_when_a_safe_address_cannot_be_found() {
         assert!(search_hosts(|_| None).is_err());
+    }
+
+    #[test]
+    fn a_partner_can_only_approve_the_changes_a_delay_would_unlock() {
+        for id in ["enforceSafeSearch", "blockSettingsSwitch", "allowedForUnblockWebsites-->a.com", "allowedForUnblockApps-->game.exe"] {
+            assert!(partner_may_approve(id, None), "{id}");
+            assert!(!partner_may_approve(id, Some(1)), "{id}");
+        }
+        assert!(partner_may_approve(DELAY_SETTINGS, Some(1000)));
+        for id in [DELAY_SETTINGS, DELAY_UNLOCKED, "autoStart", "blockedWebsites-->a.com", "allowedForUnblockApps-->"] {
+            assert!(!partner_may_approve(id, None), "{id}");
+        }
+        assert_eq!(menu_id_to_page("menu-accountability"), Some("accountability.html"));
+    }
+
+    #[test]
+    fn the_menu_cannot_skip_the_sign_in_screen() {
+        for id in ["menu-home", "menu-block-apps", "menu-settings"] {
+            assert_eq!(menu_page_for(id, false), None);
+            assert!(menu_page_for(id, true).is_some());
+        }
     }
 
     #[test]

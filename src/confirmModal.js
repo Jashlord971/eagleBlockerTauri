@@ -109,6 +109,8 @@ async function init(){
         });
     }
 
+    offerPartner(document.getElementById('partnerBtn'));
+
     if(confirmBtn){
         confirmBtn.addEventListener('click', () => {
             if(modal){
@@ -125,6 +127,26 @@ async function init(){
 }
 
 init();
+
+async function offerPartner(partnerBtn){
+    if(!partnerBtn || !(await invoke('partner_email').catch(() => null))){
+        return;
+    }
+    partnerBtn.style.display = '';
+    partnerBtn.addEventListener('click', () => {
+        partnerBtn.disabled = true;
+        const body = document.getElementById('confirmBody');
+        invoke('ask_partner', {settingId})
+            .then(() => {
+                body.textContent = 'Request sent. The change happens if your partner approves it.';
+                setTimeout(closeModal, 2500);
+            })
+            .catch(error => {
+                body.textContent = String(error);
+                partnerBtn.disabled = false;
+            });
+    });
+}
 
 function closeModal(){
     invoke('close_invoking_window');

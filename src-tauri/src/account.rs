@@ -1,0 +1,460 @@
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::cloud::{self, Database, Device, Firebase, Paths, Session, Vault, WindowsVault};
+
+const AUTHORIZE_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+const FIREBASE_SIGN_IN_URL: &str = "https://identitytoolkit.googleapis.com/v1/accounts:signInWithIdp";
+pub const FIREBASE_API_KEY: &str = "AIzaSyCqjRdG5WP81uw9QRXZftrxGaZCVvpz24A";
+const CLIENT_ID: Option<&str> = option_env!("EAGLE_GOOGLE_CLIENT_ID");
+const CLIENT_SECRET: Option<&str> = option_env!("EAGLE_GOOGLE_CLIENT_SECRET");
+const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(180);
+const ACCOUNT_FILE: &str = "account.json";
+const DEVICE_CHECK_EVERY: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Account {
+    pub method: String,
+    pub uid: Option<String>,
+    pub email: Option<String>,
+}
+
+impl Account {
+    pub fn guest() -> Account {
+        Account { method: "guest".to_string(), uid: None, email: None }
+    }
+}
+
+pub trait Files {
+    fn read(&self, path: &PathBuf) -> Option<String>;
+    fn write(&self, path: &PathBuf, content: &str) -> Result<(), String>;
+}
+
+impl Files for crate::RealMachine {
+    fn read(&self, path: &PathBuf) -> Option<String> {
+        crate::Machine::read_file(self, path).ok()
+    }
+
+    fn write(&self, path: &PathBuf, content: &str) -> Result<(), String> {
+        crate::Machine::write_file(self, path, content)
+    }
+}
+
+pub fn load(files: &dyn Files, path: &PathBuf) -> Option<Account> {
+    serde_json::from_str(&files.read(path)?).ok()
+}
+
+fn save(files: &dyn Files, path: &PathBuf, account: &Account) -> Result<(), String> {
+    let content = serde_json::to_string_pretty(account).map_err(|e| e.to_string())?;
+    files.write(path, &content)
+}
+
+struct Client<'a> {
+    id: &'a str,
+    secret: &'a str,
+}
+
+trait SignInIo {
+    fn random(&self) -> Result<[u8; 64], String>;
+    fn redirect_uri(&self) -> String;
+    fn open_browser(&self, url: &str) -> Result<(), String>;
+    fn next_request(&self) -> Result<String, String>;
+    fn exchange(&self, form: &[(&str, &str)]) -> Result<String, String>;
+    fn firebase_sign_in(&self, body: &str) -> Result<String, String>;
+}
+
+fn authorization_url(client_id: &str, redirect_uri: &str, state: &str, verifier: &str) -> String {
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("client_id", client_id)
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("response_type", "code")
+        .append_pair("scope", "openid email")
+        .append_pair("state", state)
+        .append_pair("code_challenge", &challenge)
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("prompt", "select_account")
+        .finish();
+    format!("{AUTHORIZE_URL}?{query}")
+}
+
+fn callback_code(request_line: &str, state: &str) -> Option<Result<String, String>> {
+    let target = request_line.split_whitespace().nth(1)?;
+    let url = url::Url::parse(&format!("http://127.0.0.1{target}")).ok()?;
+    let value = |key: &str| url.query_pairs().find(|(name, _)| name == key).map(|(_, value)| value.into_owned());
+    if value("state").as_deref() != Some(state) {
+        return None;
+    }
+    if value("error").is_some() {
+        return Some(Err("Google sign-in was cancelled".to_string()));
+    }
+    value("code").map(Ok)
+}
+
+fn text_field(reply: &str, key: &str) -> Option<String> {
+    let reply: Value = serde_json::from_str(reply).ok()?;
+    reply.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+fn firebase_request(google_id_token: &str, redirect_uri: &str) -> String {
+    let post_body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("id_token", google_id_token)
+        .append_pair("providerId", "google.com")
+        .finish();
+    json!({ "postBody": post_body, "requestUri": redirect_uri, "returnSecureToken": true }).to_string()
+}
+
+struct SignedIn {
+    account: Account,
+    uid: String,
+    email: String,
+    session: Session,
+}
+
+fn signed_in_from_firebase_reply(reply: &str) -> Result<SignedIn, String> {
+    let field = |key: &str| text_field(reply, key).ok_or_else(|| "Firebase sent an unreadable reply".to_string());
+    let (uid, email) = (field("localId")?, field("email")?);
+    let session = Session { id_token: field("idToken")?, refresh_token: field("refreshToken")? };
+    let account = Account { method: "google".to_string(), uid: Some(uid.clone()), email: Some(email.clone()) };
+    Ok(SignedIn { account, uid, email, session })
+}
+
+fn finish_sign_in(
+    database: &dyn Database,
+    files: &dyn Files,
+    vault: &dyn Vault,
+    paths: &Paths,
+    device: &Device,
+    signed_in: &SignedIn,
+) -> Result<(), String> {
+    cloud::record_sign_in(database, &signed_in.uid, &signed_in.session.id_token, &signed_in.email, device)?;
+    cloud::save_session(files, vault, &paths.session, &signed_in.session.refresh_token)?;
+    save(files, &paths.account, &signed_in.account)
+}
+
+fn google_sign_in(io: &dyn SignInIo, client: &Client) -> Result<SignedIn, String> {
+    let random = io.random()?;
+    let verifier = URL_SAFE_NO_PAD.encode(&random[..48]);
+    let state = URL_SAFE_NO_PAD.encode(&random[48..]);
+    let redirect_uri = io.redirect_uri();
+    io.open_browser(&authorization_url(client.id, &redirect_uri, &state, &verifier))?;
+    let code = loop {
+        if let Some(outcome) = callback_code(&io.next_request()?, &state) {
+            break outcome?;
+        }
+    };
+    let reply = io.exchange(&[
+        ("client_id", client.id),
+        ("client_secret", client.secret),
+        ("code", &code),
+        ("code_verifier", &verifier),
+        ("redirect_uri", &redirect_uri),
+        ("grant_type", "authorization_code"),
+    ])?;
+    let id_token = text_field(&reply, "id_token").ok_or("Google sent an unreadable reply")?;
+    let reply = io.firebase_sign_in(&firebase_request(&id_token, &redirect_uri))?;
+    signed_in_from_firebase_reply(&reply)
+}
+
+struct RealSignIn {
+    app_handle: tauri::AppHandle,
+    listener: TcpListener,
+    port: u16,
+    deadline: Instant,
+}
+
+impl RealSignIn {
+    fn new(app_handle: tauri::AppHandle) -> Result<RealSignIn, String> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        Ok(RealSignIn { app_handle, listener, port, deadline: Instant::now() + SIGN_IN_TIMEOUT })
+    }
+}
+
+impl SignInIo for RealSignIn {
+    fn random(&self) -> Result<[u8; 64], String> {
+        let mut bytes = [0u8; 64];
+        getrandom::getrandom(&mut bytes).map_err(|e| e.to_string())?;
+        Ok(bytes)
+    }
+
+    fn redirect_uri(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn open_browser(&self, url: &str) -> Result<(), String> {
+        use tauri::Manager;
+        tauri::api::shell::open(&self.app_handle.shell_scope(), url, None).map_err(|e| e.to_string())
+    }
+
+    fn next_request(&self) -> Result<String, String> {
+        while Instant::now() < self.deadline {
+            let Ok((mut stream, _)) = self.listener.accept() else {
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut line = String::new();
+            if BufReader::new((&mut stream).take(8192)).read_line(&mut line).is_err() {
+                continue;
+            }
+            let body = "You can close this tab and return to Eagle Blocker.";
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            return Ok(line);
+        }
+        Err("Google sign-in timed out".to_string())
+    }
+
+    fn exchange(&self, form: &[(&str, &str)]) -> Result<String, String> {
+        ureq::post(TOKEN_URL)
+            .timeout(Duration::from_secs(20))
+            .send_form(form)
+            .map_err(|e| format!("Google would not finish the sign-in: {e}"))?
+            .into_string()
+            .map_err(|e| e.to_string())
+    }
+
+    fn firebase_sign_in(&self, body: &str) -> Result<String, String> {
+        ureq::post(FIREBASE_SIGN_IN_URL)
+            .query("key", FIREBASE_API_KEY)
+            .set("Content-Type", "application/json")
+            .timeout(Duration::from_secs(20))
+            .send_string(body)
+            .map_err(|_| "Firebase would not accept the sign-in".to_string())?
+            .into_string()
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn account_path(app_handle: &tauri::AppHandle) -> Result<PathBuf, String> {
+    crate::get_app_file_path(app_handle, ACCOUNT_FILE)
+}
+
+pub fn signed_in(app_handle: &tauri::AppHandle) -> bool {
+    account_path(app_handle).ok().and_then(|path| load(&crate::RealMachine, &path)).is_some()
+}
+
+#[tauri::command]
+pub fn get_account(app_handle: tauri::AppHandle) -> Result<Option<Account>, String> {
+    Ok(load(&crate::RealMachine, &account_path(&app_handle)?))
+}
+
+#[tauri::command]
+pub fn continue_without_details(app_handle: tauri::AppHandle) -> Result<(), String> {
+    save(&crate::RealMachine, &account_path(&app_handle)?, &Account::guest())
+}
+
+#[tauri::command]
+pub async fn sign_in_with_google(app_handle: tauri::AppHandle) -> Result<(), String> {
+    let (Some(id), Some(secret)) = (CLIENT_ID, CLIENT_SECRET) else {
+        return Err("Google sign-in is not set up in this build yet".to_string());
+    };
+    let paths = paths(&app_handle)?;
+    let device = this_device(&app_handle)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let signed_in = google_sign_in(&RealSignIn::new(app_handle)?, &Client { id, secret })?;
+        let database = Firebase { api_key: FIREBASE_API_KEY };
+        finish_sign_in(&database, &crate::RealMachine, &WindowsVault, &paths, &device, &signed_in)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+pub fn paths(app_handle: &tauri::AppHandle) -> Result<Paths, String> {
+    Ok(Paths { account: account_path(app_handle)?, session: crate::get_app_file_path(app_handle, "session.dat")? })
+}
+
+fn this_device(app_handle: &tauri::AppHandle) -> Result<Device, String> {
+    let path = crate::get_app_file_path(app_handle, "device.id")?;
+    let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".to_string());
+    cloud::device(&crate::RealMachine, &path, name, || {
+        let mut bytes = [0u8; 16];
+        getrandom::getrandom(&mut bytes).map_err(|e| e.to_string())?;
+        Ok(bytes)
+    })
+}
+
+pub fn watch_device(app_handle: tauri::AppHandle) {
+    thread::spawn(move || loop {
+        let database = Firebase { api_key: FIREBASE_API_KEY };
+        let checked = paths(&app_handle).and_then(|paths| {
+            let device = this_device(&app_handle)?;
+            cloud::check_device(&database, &crate::RealMachine, &WindowsVault, &paths, &device)
+        });
+        match checked {
+            Ok(true) => {
+                use tauri::Manager;
+                if let Some(main) = app_handle.get_window("main") {
+                    let _ = main.eval("window.location.replace('signIn.html')");
+                }
+            }
+            Ok(false) => {
+                if load(&crate::RealMachine, &account_path(&app_handle).unwrap_or_default())
+                    .is_some_and(|account| account.uid.is_some())
+                {
+                    if let Err(e) = crate::accountability::sync_now(&app_handle) {
+                        eprintln!("accountability: {}", e);
+                    }
+                }
+            }
+            Err(e) => eprintln!("device check: {}", e),
+        }
+        thread::sleep(DEVICE_CHECK_EVERY);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    #[derive(Default)]
+    struct FakeFiles(RefCell<HashMap<PathBuf, String>>);
+
+    impl Files for FakeFiles {
+        fn read(&self, path: &PathBuf) -> Option<String> {
+            self.0.borrow().get(path).cloned()
+        }
+
+        fn write(&self, path: &PathBuf, content: &str) -> Result<(), String> {
+            self.0.borrow_mut().insert(path.clone(), content.to_string());
+            Ok(())
+        }
+    }
+
+    struct FakeSignIn {
+        requests: RefCell<Vec<&'static str>>,
+        opened: RefCell<String>,
+        form: RefCell<HashMap<String, String>>,
+        firebase_body: RefCell<String>,
+        firebase_reply: String,
+    }
+
+    impl FakeSignIn {
+        fn new(requests: &[&'static str], firebase_reply: String) -> FakeSignIn {
+            FakeSignIn {
+                requests: RefCell::new(requests.to_vec()),
+                opened: RefCell::default(),
+                form: RefCell::default(),
+                firebase_body: RefCell::default(),
+                firebase_reply,
+            }
+        }
+    }
+
+    impl SignInIo for FakeSignIn {
+        fn random(&self) -> Result<[u8; 64], String> {
+            Ok([0; 64])
+        }
+
+        fn redirect_uri(&self) -> String {
+            "http://127.0.0.1:5000".to_string()
+        }
+
+        fn open_browser(&self, url: &str) -> Result<(), String> {
+            *self.opened.borrow_mut() = url.to_string();
+            Ok(())
+        }
+
+        fn next_request(&self) -> Result<String, String> {
+            let mut requests = self.requests.borrow_mut();
+            if requests.is_empty() {
+                return Err("Google sign-in timed out".to_string());
+            }
+            Ok(requests.remove(0).to_string())
+        }
+
+        fn exchange(&self, form: &[(&str, &str)]) -> Result<String, String> {
+            *self.form.borrow_mut() = form.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect();
+            Ok(r#"{"id_token":"google-token"}"#.to_string())
+        }
+
+        fn firebase_sign_in(&self, body: &str) -> Result<String, String> {
+            *self.firebase_body.borrow_mut() = body.to_string();
+            Ok(self.firebase_reply.clone())
+        }
+    }
+
+    const CLIENT: Client = Client { id: "app-id", secret: "app-secret" };
+    const STATE: &str = "AAAAAAAAAAAAAAAAAAAAAA";
+
+    fn firebase_reply() -> String {
+        json!({ "localId": "user-1", "email": "person@example.com", "idToken": "id", "refreshToken": "refresh" }).to_string()
+    }
+
+    #[test]
+    fn a_saved_account_is_read_back_and_a_missing_or_damaged_one_is_not() {
+        let files = FakeFiles::default();
+        let path = PathBuf::from(r"C:\fake\account.json");
+        assert_eq!(load(&files, &path), None);
+
+        save(&files, &path, &Account::guest()).unwrap();
+        assert_eq!(load(&files, &path), Some(Account::guest()));
+
+        files.write(&path, "not json").unwrap();
+        assert_eq!(load(&files, &path), None);
+    }
+
+    #[test]
+    fn google_sign_in_returns_the_account_and_proves_it_started_the_request() {
+        let io = FakeSignIn::new(
+            &[
+                "GET /favicon.ico HTTP/1.1",
+                "GET /?state=someone-else&code=stolen HTTP/1.1",
+                "GET /?state=AAAAAAAAAAAAAAAAAAAAAA&code=real-code HTTP/1.1",
+            ],
+            firebase_reply(),
+        );
+
+        let signed_in = google_sign_in(&io, &CLIENT).unwrap();
+
+        assert_eq!(signed_in.account.method, "google");
+        assert_eq!(signed_in.account.uid.as_deref(), Some("user-1"));
+        assert_eq!(signed_in.account.email.as_deref(), Some("person@example.com"));
+        assert_eq!(signed_in.session.refresh_token, "refresh");
+        assert!(io.firebase_body.borrow().contains("id_token=google-token&providerId=google.com"));
+        let form = io.form.borrow();
+        assert_eq!(form["code"], "real-code");
+        assert_eq!(form["redirect_uri"], "http://127.0.0.1:5000");
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(form["code_verifier"].as_bytes()));
+        let opened = io.opened.borrow();
+        assert!(opened.starts_with(AUTHORIZE_URL));
+        assert!(opened.contains(&format!("code_challenge={challenge}")));
+        assert!(opened.contains(&format!("state={STATE}")));
+        assert!(!opened.contains("app-secret"));
+    }
+
+    #[test]
+    fn cancelling_or_never_answering_does_not_sign_in() {
+        let cancelled = FakeSignIn::new(&["GET /?state=AAAAAAAAAAAAAAAAAAAAAA&error=access_denied HTTP/1.1"], String::new());
+        assert_eq!(google_sign_in(&cancelled, &CLIENT).err(), Some("Google sign-in was cancelled".to_string()));
+        assert!(cancelled.form.borrow().is_empty());
+
+        let silent = FakeSignIn::new(&[], String::new());
+        assert_eq!(google_sign_in(&silent, &CLIENT).err(), Some("Google sign-in timed out".to_string()));
+    }
+
+    #[test]
+    fn a_firebase_reply_without_a_user_does_not_sign_in() {
+        for bad in ["{}", "not json", r#"{"email":"person@example.com"}"#] {
+            assert!(signed_in_from_firebase_reply(bad).is_err(), "{bad}");
+        }
+    }
+}

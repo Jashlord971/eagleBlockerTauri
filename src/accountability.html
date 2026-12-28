@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Accountability</title>
+  <style>
+    body { margin: 0; padding: 20px; background: #0047AB; color: white; font-family: "Segoe UI", sans-serif; }
+    section { background: white; color: #222; border-radius: 8px; padding: 14px 18px; margin-bottom: 14px; }
+    h2 { margin: 0 0 8px; font-size: 17px; color: #0047AB; }
+    ul { list-style: none; margin: 0; padding: 0; }
+    li { padding: 8px 0; border-bottom: 1px solid #ddd; }
+    li.unread > span { font-weight: bold; }
+    button { margin: 4px 6px 0 0; padding: 6px 14px; border: none; border-radius: 4px; background: #0047AB; color: white; cursor: pointer; }
+    button.danger { background: #c0392b; }
+    button:disabled { opacity: 0.6; cursor: default; }
+    input { padding: 6px; width: 260px; max-width: 100%; }
+    #message { min-height: 20px; }
+    [hidden] { display: none; }
+  </style>
+</head>
+<body>
+  <h1>Accountability</h1>
+  <p id="message">Loading...</p>
+  <button id="signInButton" hidden>Sign in with Google</button>
+
+  <div id="panel" hidden>
+    <section>
+      <h2>Notifications and requests</h2>
+      <ul id="notifications"></ul>
+    </section>
+
+    <section>
+      <h2>My accountability partner</h2>
+      <p id="partnerStatus"></p>
+      <div id="inviteForm">
+        <input id="partnerEmail" type="email" placeholder="Partner's email">
+        <button id="inviteButton">Send request</button>
+      </div>
+      <button id="removeButton" class="danger">Ask to remove partner</button>
+    </section>
+
+    <section>
+      <h2>People I hold accountable</h2>
+      <ul id="mentees"></ul>
+    </section>
+
+    <section id="menteeSection" hidden>
+      <h2 id="menteeTitle"></h2>
+      <div id="menteeDetails"></div>
+    </section>
+
+    <button id="refreshButton">Refresh</button>
+  </div>
+
+  <script src="accountability.js"></script>
+</body>
+</html>

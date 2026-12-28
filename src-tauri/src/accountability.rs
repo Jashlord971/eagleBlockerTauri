@@ -1,0 +1,796 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+
+use crate::account::{self, Account, Files};
+use crate::cloud::{self, Database, Firebase, Paths, Vault, WindowsVault};
+
+const ADD_PARTNER: &str = "add_partner";
+const REMOVE_PARTNER: &str = "remove_partner";
+const CHANGE: &str = "change";
+const PARTNER_LEFT: &str = "partner_left";
+const TURN_ON: &str = "turn_on";
+pub const REMOTE_SWITCHES: [&str; 2] = ["blockSettingsSwitch", "screenCaptureProtection"];
+const RATE_LIMIT_MS: u64 = 6 * 60 * 60 * 1000;
+const STALE_AFTER_MS: u64 = 2 * 24 * 60 * 60 * 1000;
+const STATE_FILE: &str = "accountability.json";
+const SHARED_SETTINGS: [&str; 7] = [
+    "delayTimeOut",
+    "blockSettingsSwitch",
+    "enableProtectiveDNS",
+    "dnsStrict",
+    "enforceSafeSearch",
+    "watchdogService",
+    "screenCaptureProtection",
+];
+const SHARED_LISTS: [&str; 4] = ["blockedWebsites", "blockedApps", "whitelistedWebsites", "appUsageLimits"];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Person {
+    pub uid: String,
+    pub email: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Change {
+    pub setting_id: String,
+    pub target: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Invite {
+    pub email: String,
+    pub at: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct State {
+    pub uid: String,
+    pub partner: Option<Person>,
+    pub invite: Option<Invite>,
+    pub removal_at: Option<u64>,
+    pub changes: BTreeMap<String, Change>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Me {
+    pub uid: String,
+    pub email: String,
+    pub token: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Overview {
+    pub email: String,
+    pub partner: Option<Person>,
+    pub invited: Option<String>,
+    pub mentees: Vec<Person>,
+    pub notifications: Vec<Value>,
+}
+
+fn email_key(email: &str) -> Result<String, String> {
+    let email = email.trim().to_lowercase();
+    let valid = email.len() <= 254
+        && email.split_once('@').is_some_and(|(name, domain)| !name.is_empty() && domain.contains('.'))
+        && !email.chars().any(|c| c.is_whitespace() || "#$[]/?%".contains(c));
+    if !valid {
+        return Err("Please enter a valid email address".to_string());
+    }
+    Ok(email.replace('.', ","))
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> &'a str {
+    value.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+fn flag(value: &Value, key: &str) -> bool {
+    value.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn within(since: Option<u64>, now: u64, window: u64) -> bool {
+    since.is_some_and(|since| now.saturating_sub(since) <= window)
+}
+
+fn notification(me: &Me, action: &str, is_request: bool) -> Map<String, Value> {
+    let value = json!({
+        "fromUid": me.uid,
+        "fromEmail": me.email,
+        "action": action,
+        "isRequest": is_request,
+        "at": { ".sv": "timestamp" }
+    });
+    value.as_object().cloned().unwrap_or_default()
+}
+
+fn partner_of(database: &dyn Database, me: &Me, mentee: &str) -> Result<Option<Person>, String> {
+    let found = database.get(&format!("partnerships/{mentee}"), &me.token)?;
+    let uid = text(&found, "partnerUid");
+    Ok((!uid.is_empty()).then(|| Person { uid: uid.to_string(), email: text(&found, "partnerEmail").to_string() }))
+}
+
+pub fn invite(
+    database: &dyn Database,
+    me: &Me,
+    state: &mut State,
+    email: &str,
+    id: &str,
+    now: u64,
+) -> Result<(), String> {
+    let key = email_key(email)?;
+    if key == email_key(&me.email)? {
+        return Err("You cannot be your own accountability partner".to_string());
+    }
+    if partner_of(database, me, &me.uid)?.is_some() {
+        return Err("You already have an accountability partner".to_string());
+    }
+    if within(state.invite.as_ref().map(|invite| invite.at), now, RATE_LIMIT_MS) {
+        return Err("You can send one partner request every 6 hours. Please try again later".to_string());
+    }
+    let found = database.get(&format!("emails/{key}"), &me.token)?;
+    let partner = found.as_str().ok_or("Nobody has signed in to Eagle Blocker with that email yet")?;
+    let mut changes = Map::new();
+    changes.insert(format!("invites/{}/{partner}", me.uid), json!(true));
+    changes.insert(format!("notifications/{partner}/{id}"), Value::Object(notification(me, ADD_PARTNER, true)));
+    database.update("", &me.token, &Value::Object(changes))?;
+    state.invite = Some(Invite { email: email.trim().to_lowercase(), at: now });
+    Ok(())
+}
+
+pub fn request_change(
+    database: &dyn Database,
+    me: &Me,
+    state: &mut State,
+    change: Change,
+    id: &str,
+) -> Result<(), String> {
+    let partner = partner_of(database, me, &me.uid)?.ok_or("You do not have an accountability partner yet")?;
+    if state.changes.values().any(|pending| *pending == change) {
+        return Ok(());
+    }
+    let mut message = notification(me, CHANGE, true);
+    message.insert("settingId".to_string(), json!(change.setting_id));
+    if let Some(target) = change.target {
+        message.insert("target".to_string(), json!(target));
+    }
+    let mut changes = Map::new();
+    changes.insert(format!("notifications/{}/{id}", partner.uid), Value::Object(message));
+    database.update("", &me.token, &Value::Object(changes))?;
+    state.changes.insert(id.to_string(), change);
+    Ok(())
+}
+
+pub fn request_removal(database: &dyn Database, me: &Me, state: &mut State, id: &str, now: u64) -> Result<(), String> {
+    let partner = partner_of(database, me, &me.uid)?.ok_or("You do not have an accountability partner")?;
+    if within(state.removal_at, now, RATE_LIMIT_MS) {
+        return Err("You have already asked in the last 6 hours. Please try again later".to_string());
+    }
+    let mut changes = Map::new();
+    changes.insert(
+        format!("notifications/{}/{id}", partner.uid),
+        Value::Object(notification(me, REMOVE_PARTNER, true)),
+    );
+    database.update("", &me.token, &Value::Object(changes))?;
+    state.removal_at = Some(now);
+    Ok(())
+}
+
+pub fn respond(database: &dyn Database, me: &Me, request: &str, approve: bool, id: &str) -> Result<(), String> {
+    let asked = database.get(&format!("notifications/{}/{request}", me.uid), &me.token)?;
+    let from = text(&asked, "fromUid").to_string();
+    if from.is_empty() || !flag(&asked, "isRequest") || flag(&asked, "handled") {
+        return Err("This request has already been dealt with".to_string());
+    }
+    let action = text(&asked, "action").to_string();
+    let mut reply = notification(me, &action, false);
+    reply.insert("response".to_string(), json!(approve));
+    reply.insert("requestId".to_string(), json!(request));
+    let mut changes = Map::new();
+    match action.as_str() {
+        ADD_PARTNER => {
+            changes.insert(format!("invites/{from}/{}", me.uid), Value::Null);
+            if approve {
+                changes.insert(
+                    format!("partnerships/{from}"),
+                    json!({ "partnerUid": me.uid, "partnerEmail": me.email }),
+                );
+                changes.insert(format!("mentees/{}/{from}", me.uid), json!(text(&asked, "fromEmail")));
+            }
+        }
+        CHANGE => {
+            for key in ["settingId", "target"] {
+                if let Some(value) = asked.get(key) {
+                    reply.insert(key.to_string(), value.clone());
+                }
+            }
+        }
+        REMOVE_PARTNER => {
+            if approve {
+                changes.insert(format!("partnerships/{from}"), Value::Null);
+                changes.insert(format!("mentees/{}/{from}", me.uid), Value::Null);
+            }
+        }
+        _ => return Err("This request is not recognised".to_string()),
+    }
+    changes.insert(format!("notifications/{from}/{id}"), Value::Object(reply));
+    changes.insert(format!("notifications/{}/{request}/handled", me.uid), json!(true));
+    changes.insert(format!("notifications/{}/{request}/read", me.uid), json!(true));
+    database.update("", &me.token, &Value::Object(changes))
+}
+
+pub fn remove_mentee(database: &dyn Database, me: &Me, mentee: &str, id: &str) -> Result<(), String> {
+    let mut changes = Map::new();
+    changes.insert(format!("partnerships/{mentee}"), Value::Null);
+    changes.insert(format!("mentees/{}/{mentee}", me.uid), Value::Null);
+    changes.insert(format!("notifications/{mentee}/{id}"), Value::Object(notification(me, PARTNER_LEFT, false)));
+    database.update("", &me.token, &Value::Object(changes))
+}
+
+fn inbox(database: &dyn Database, me: &Me) -> Result<Vec<(String, Value)>, String> {
+    let found = database.get(&format!("notifications/{}", me.uid), &me.token)?;
+    let mut list: Vec<(String, Value)> = found.as_object().cloned().unwrap_or_default().into_iter().collect();
+    list.sort_by_key(|(_, value)| std::cmp::Reverse(value.get("at").and_then(Value::as_u64).unwrap_or(0)));
+    Ok(list)
+}
+
+pub fn mark_read(database: &dyn Database, me: &Me, id: &str) -> Result<(), String> {
+    database.update(&format!("notifications/{}/{id}", me.uid), &me.token, &json!({ "read": true }))
+}
+
+pub fn delete(database: &dyn Database, me: &Me, id: &str) -> Result<(), String> {
+    let mut changes = Map::new();
+    changes.insert(id.to_string(), Value::Null);
+    database.update(&format!("notifications/{}", me.uid), &me.token, &Value::Object(changes))
+}
+
+pub fn overview(database: &dyn Database, me: &Me, state: &State, now: u64) -> Result<Overview, String> {
+    let partner = partner_of(database, me, &me.uid)?;
+    let listed = database.get(&format!("mentees/{}", me.uid), &me.token)?;
+    let mentees = listed
+        .as_object()
+        .map(|found| {
+            found
+                .iter()
+                .map(|(uid, email)| Person { uid: uid.clone(), email: email.as_str().unwrap_or("").to_string() })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut notifications = Vec::new();
+    for (id, mut value) in inbox(database, me)? {
+        let settled = !flag(&value, "isRequest") || flag(&value, "handled") || flag(&value, "read");
+        let old = value.get("at").and_then(Value::as_u64).is_some_and(|at| now.saturating_sub(at) > STALE_AFTER_MS);
+        if settled && old && !state.changes.contains_key(text(&value, "requestId")) {
+            delete(database, me, &id)?;
+            continue;
+        }
+        if let Some(entry) = value.as_object_mut() {
+            entry.insert("id".to_string(), json!(id));
+        }
+        notifications.push(value);
+    }
+    let invited = state.invite.as_ref().filter(|_| partner.is_none()).map(|invite| invite.email.clone());
+    Ok(Overview { email: me.email.clone(), partner, invited, mentees, notifications })
+}
+
+pub fn shared_view(preferences: &Map<String, Value>, blocks: &Map<String, Value>) -> Value {
+    let pick = |source: &Map<String, Value>, keys: &[&str]| {
+        keys.iter()
+            .filter_map(|key| source.get(*key).map(|value| (key.to_string(), value.clone())))
+            .collect::<Map<String, Value>>()
+    };
+    json!({
+        "settings": pick(preferences, &SHARED_SETTINGS),
+        "lists": pick(blocks, &SHARED_LISTS),
+        "lastSeenAt": { ".sv": "timestamp" }
+    })
+}
+
+pub fn mentee(database: &dyn Database, me: &Me, uid: &str) -> Result<Value, String> {
+    database.get(&format!("shared/{uid}"), &me.token)
+}
+
+pub fn sync(database: &dyn Database, me: &Me, state: &mut State, shared: &Value) -> Result<Vec<Change>, String> {
+    let mut mine = Map::new();
+    mine.insert(email_key(&me.email)?, json!(me.uid));
+    database.update("emails", &me.token, &Value::Object(mine))?;
+
+    let partner = partner_of(database, me, &me.uid)?;
+    let mut published = Map::new();
+    if partner.is_some() {
+        published.insert(me.uid.clone(), shared.clone());
+        database.update("shared", &me.token, &Value::Object(published))?;
+        state.invite = None;
+    } else if state.partner.is_some() {
+        published.insert(me.uid.clone(), Value::Null);
+        database.update("shared", &me.token, &Value::Object(published))?;
+        state.changes.clear();
+    }
+    state.partner = partner;
+
+    let mut approved = Vec::new();
+    for (id, value) in inbox(database, me)? {
+        if flag(&value, "isRequest") || flag(&value, "handled") || text(&value, "action") != CHANGE {
+            continue;
+        }
+        let from_partner = state.partner.as_ref().is_some_and(|partner| partner.uid == text(&value, "fromUid"));
+        let request = text(&value, "requestId").to_string();
+        let echoed = Change {
+            setting_id: text(&value, "settingId").to_string(),
+            target: value.get("target").and_then(Value::as_u64),
+        };
+        if !from_partner || state.changes.get(&request) != Some(&echoed) {
+            continue;
+        }
+        database.update(&format!("notifications/{}/{id}", me.uid), &me.token, &json!({ "handled": true }))?;
+        state.changes.remove(&request);
+        if flag(&value, "response") {
+            approved.push(echoed);
+        }
+    }
+    Ok(approved)
+}
+
+pub fn turn_on_for(database: &dyn Database, me: &Me, mentee: &str, setting_id: &str, id: &str) -> Result<(), String> {
+    if !REMOTE_SWITCHES.contains(&setting_id) {
+        return Err("This setting cannot be turned on remotely".to_string());
+    }
+    if partner_of(database, me, mentee)?.is_none_or(|partner| partner.uid != me.uid) {
+        return Err("You are no longer their accountability partner".to_string());
+    }
+    let mut message = notification(me, TURN_ON, false);
+    message.insert("settingId".to_string(), json!(setting_id));
+    let mut changes = Map::new();
+    changes.insert(format!("notifications/{mentee}/{id}"), Value::Object(message));
+    database.update("", &me.token, &Value::Object(changes))
+}
+
+pub fn remote_switches(database: &dyn Database, me: &Me, state: &State) -> Result<Vec<String>, String> {
+    let mut wanted = Vec::new();
+    for (id, value) in inbox(database, me)? {
+        let from_partner = state.partner.as_ref().is_some_and(|partner| partner.uid == text(&value, "fromUid"));
+        let setting_id = text(&value, "settingId");
+        if text(&value, "action") != TURN_ON || flag(&value, "handled") || !from_partner {
+            continue;
+        }
+        database.update(&format!("notifications/{}/{id}", me.uid), &me.token, &json!({ "handled": true }))?;
+        if REMOTE_SWITCHES.contains(&setting_id) {
+            wanted.push(setting_id.to_string());
+        }
+    }
+    Ok(wanted)
+}
+
+fn load_state(files: &dyn Files, path: &PathBuf, uid: &str) -> State {
+    files
+        .read(path)
+        .and_then(|content| serde_json::from_str::<State>(&content).ok())
+        .filter(|state| state.uid == uid)
+        .unwrap_or_else(|| State { uid: uid.to_string(), ..State::default() })
+}
+
+fn save_state(files: &dyn Files, path: &PathBuf, state: &State) -> Result<(), String> {
+    files.write(path, &serde_json::to_string_pretty(state).map_err(|e| e.to_string())?)
+}
+
+fn open(database: &dyn Database, files: &dyn Files, vault: &dyn Vault, paths: &Paths) -> Result<Me, String> {
+    let Some(Account { uid: Some(uid), email: Some(email), .. }) = account::load(files, &paths.account) else {
+        return Err("Sign in with Google to use accountability".to_string());
+    };
+    let protected = files.read(&paths.session).ok_or("Sign in with Google again to use accountability")?;
+    let session = database.refresh(&vault.reveal(&protected)?)?;
+    cloud::save_session(files, vault, &paths.session, &session.refresh_token)?;
+    Ok(Me { uid, email, token: session.id_token })
+}
+
+static STATE_LOCK: Mutex<()> = Mutex::new(());
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|since| since.as_millis() as u64).unwrap_or(0)
+}
+
+fn new_id() -> Result<String, String> {
+    let mut bytes = [0u8; 12];
+    getrandom::getrandom(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(format!("{}{}", now_ms(), URL_SAFE_NO_PAD.encode(bytes)))
+}
+
+fn with_cloud<T>(
+    app_handle: &tauri::AppHandle,
+    action: impl FnOnce(&dyn Database, &Me, &mut State) -> Result<T, String>,
+) -> Result<T, String> {
+    let _guard = STATE_LOCK.lock().map_err(|e| e.to_string())?;
+    let database = Firebase { api_key: account::FIREBASE_API_KEY };
+    let files = crate::RealMachine;
+    let me = open(&database, &files, &WindowsVault, &account::paths(app_handle)?)?;
+    let path = crate::get_app_file_path(app_handle, STATE_FILE)?;
+    let mut state = load_state(&files, &path, &me.uid);
+    let done = action(&database, &me, &mut state);
+    save_state(&files, &path, &state)?;
+    done
+}
+
+async fn in_background<T: Send + 'static>(
+    app_handle: tauri::AppHandle,
+    action: impl FnOnce(&dyn Database, &Me, &mut State) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || with_cloud(&app_handle, action))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+pub fn sync_now(app_handle: &tauri::AppHandle) -> Result<(), String> {
+    let preferences = crate::read_json_map(&crate::get_app_file_path(app_handle, "savedPreferences.json")?)?;
+    let blocks = crate::read_json_map(&crate::get_app_file_path(app_handle, "blockData.json")?)?;
+    let shared = shared_view(&preferences, &blocks);
+    let (approved, switches) = with_cloud(app_handle, |database, me, state| {
+        let approved = sync(database, me, state, &shared)?;
+        Ok((approved, remote_switches(database, me, state)?))
+    })?;
+    for setting_id in switches {
+        if let Err(e) = crate::apply_remote_switch(app_handle, &setting_id) {
+            eprintln!("'{}' could not be turned on remotely: {}", setting_id, e);
+        }
+    }
+    for change in approved {
+        if let Err(e) = crate::apply_approved_change(app_handle, &change) {
+            eprintln!("approved change '{}' could not be applied: {}", change.setting_id, e);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn accountability_overview(app_handle: tauri::AppHandle) -> Result<Overview, String> {
+    let handle = app_handle.clone();
+    tauri::async_runtime::spawn_blocking(move || sync_now(&handle)).await.map_err(|e| e.to_string())??;
+    in_background(app_handle, |database, me, state| overview(database, me, state, now_ms())).await
+}
+
+#[tauri::command]
+pub fn partner_email(app_handle: tauri::AppHandle) -> Result<Option<String>, String> {
+    let Some(Account { uid: Some(uid), .. }) = account::load(&crate::RealMachine, &account::paths(&app_handle)?.account)
+    else {
+        return Ok(None);
+    };
+    let path = crate::get_app_file_path(&app_handle, STATE_FILE)?;
+    Ok(load_state(&crate::RealMachine, &path, &uid).partner.map(|partner| partner.email))
+}
+
+#[tauri::command]
+pub async fn invite_partner(app_handle: tauri::AppHandle, email: String) -> Result<(), String> {
+    in_background(app_handle, move |database, me, state| invite(database, me, state, &email, &new_id()?, now_ms())).await
+}
+
+#[tauri::command]
+pub async fn ask_partner(app_handle: tauri::AppHandle, setting_id: String, target: Option<u64>) -> Result<(), String> {
+    if !crate::partner_may_approve(&setting_id, target) {
+        return Err("Your partner cannot approve this change".to_string());
+    }
+    let change = Change { setting_id, target };
+    in_background(app_handle, move |database, me, state| request_change(database, me, state, change, &new_id()?)).await
+}
+
+#[tauri::command]
+pub async fn ask_to_remove_partner(app_handle: tauri::AppHandle) -> Result<(), String> {
+    in_background(app_handle, |database, me, state| request_removal(database, me, state, &new_id()?, now_ms())).await
+}
+
+#[tauri::command]
+pub async fn answer_request(app_handle: tauri::AppHandle, id: String, approve: bool) -> Result<(), String> {
+    in_background(app_handle, move |database, me, _| respond(database, me, &id, approve, &new_id()?)).await
+}
+
+#[tauri::command]
+pub async fn read_notification(app_handle: tauri::AppHandle, id: String) -> Result<(), String> {
+    in_background(app_handle, move |database, me, _| mark_read(database, me, &id)).await
+}
+
+#[tauri::command]
+pub async fn delete_notification(app_handle: tauri::AppHandle, id: String) -> Result<(), String> {
+    in_background(app_handle, move |database, me, _| delete(database, me, &id)).await
+}
+
+#[tauri::command]
+pub async fn mentee_account(app_handle: tauri::AppHandle, uid: String) -> Result<Value, String> {
+    in_background(app_handle, move |database, me, _| mentee(database, me, &uid)).await
+}
+
+#[tauri::command]
+pub async fn turn_on_for_mentee(app_handle: tauri::AppHandle, uid: String, setting_id: String) -> Result<(), String> {
+    in_background(app_handle, move |database, me, _| turn_on_for(database, me, &uid, &setting_id, &new_id()?)).await
+}
+
+#[tauri::command]
+pub async fn stop_mentoring(app_handle: tauri::AppHandle, uid: String) -> Result<(), String> {
+    in_background(app_handle, move |database, me, _| remove_mentee(database, me, &uid, &new_id()?)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cloud::Session;
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct FakeDatabase {
+        data: RefCell<Value>,
+        writes: RefCell<usize>,
+    }
+
+    impl FakeDatabase {
+        fn with(data: Value) -> FakeDatabase {
+            FakeDatabase { data: RefCell::new(data), writes: RefCell::default() }
+        }
+
+        fn at(&self, path: &str) -> Value {
+            path.split('/')
+                .filter(|part| !part.is_empty())
+                .fold(self.data.borrow().clone(), |node, part| node.get(part).cloned().unwrap_or(Value::Null))
+        }
+    }
+
+    fn put(node: &mut Value, parts: &[&str], value: &Value) {
+        if !node.is_object() {
+            *node = json!({});
+        }
+        let Some(map) = node.as_object_mut() else { return };
+        match parts {
+            [last] if value.is_null() => {
+                map.remove(*last);
+            }
+            [last] => {
+                map.insert(last.to_string(), value.clone());
+            }
+            [first, rest @ ..] => put(map.entry(first.to_string()).or_insert(json!({})), rest, value),
+            [] => {}
+        }
+    }
+
+    impl Database for FakeDatabase {
+        fn get(&self, path: &str, _: &str) -> Result<Value, String> {
+            Ok(self.at(path))
+        }
+
+        fn update(&self, path: &str, _: &str, changes: &Value) -> Result<(), String> {
+            *self.writes.borrow_mut() += 1;
+            for (key, value) in changes.as_object().ok_or("not an object")? {
+                let full = format!("{path}/{key}");
+                let parts: Vec<&str> = full.split('/').filter(|part| !part.is_empty()).collect();
+                put(&mut self.data.borrow_mut(), &parts, value);
+            }
+            Ok(())
+        }
+
+        fn refresh(&self, _: &str) -> Result<Session, String> {
+            Ok(Session { id_token: "token".to_string(), refresh_token: "next".to_string() })
+        }
+    }
+
+    fn me(name: &str) -> Me {
+        Me { uid: name.to_string(), email: format!("{name}@example.com"), token: "token".to_string() }
+    }
+
+    fn state(name: &str) -> State {
+        State { uid: name.to_string(), ..State::default() }
+    }
+
+    fn directory() -> FakeDatabase {
+        FakeDatabase::with(json!({ "emails": { "pat@example,com": "pat", "sam@example,com": "sam" } }))
+    }
+
+    fn partnered() -> FakeDatabase {
+        FakeDatabase::with(json!({
+            "partnerships": { "sam": { "partnerUid": "pat", "partnerEmail": "pat@example.com" } },
+            "mentees": { "pat": { "sam": "sam@example.com" } }
+        }))
+    }
+
+    fn unblock() -> Change {
+        Change { setting_id: "allowedForUnblockWebsites-->example.com".to_string(), target: None }
+    }
+
+    #[test]
+    fn only_a_real_other_person_can_be_invited_and_not_twice_in_six_hours() {
+        let database = directory();
+        let mut mine = state("sam");
+        for bad in ["", "nobody", "a b@example.com", "sam@example.com", " SAM@Example.com "] {
+            assert!(invite(&database, &me("sam"), &mut mine, bad, "n0", 0).is_err(), "{bad}");
+        }
+        assert!(invite(&database, &me("sam"), &mut mine, "stranger@example.com", "n0", 0).is_err());
+        assert_eq!(*database.writes.borrow(), 0);
+
+        invite(&database, &me("sam"), &mut mine, " Pat@Example.com ", "n1", 1000).unwrap();
+        assert_eq!(database.at("invites/sam/pat"), json!(true));
+        assert_eq!(database.at("notifications/pat/n1/action"), json!(ADD_PARTNER));
+        assert!(invite(&database, &me("sam"), &mut mine, "pat@example.com", "n2", 1000 + RATE_LIMIT_MS).is_err());
+        invite(&database, &me("sam"), &mut mine, "pat@example.com", "n2", 1001 + RATE_LIMIT_MS).unwrap();
+    }
+
+    #[test]
+    fn accepting_an_invite_links_both_people_and_declining_does_not() {
+        for approve in [true, false] {
+            let database = directory();
+            invite(&database, &me("sam"), &mut state("sam"), "pat@example.com", "n1", 0).unwrap();
+
+            respond(&database, &me("pat"), "n1", approve, "n2").unwrap();
+
+            assert_eq!(database.at("partnerships/sam/partnerUid") == json!("pat"), approve);
+            assert_eq!(database.at("mentees/pat/sam") == json!("sam@example.com"), approve);
+            assert_eq!(database.at("invites/sam/pat"), Value::Null);
+            assert_eq!(database.at("notifications/sam/n2/response"), json!(approve));
+            assert!(respond(&database, &me("pat"), "n1", approve, "n3").is_err());
+        }
+    }
+
+    #[test]
+    fn a_change_is_applied_once_and_only_when_the_partner_approves_what_was_asked() {
+        let database = partnered();
+        let mut mine = state("sam");
+        request_change(&database, &me("sam"), &mut mine, unblock(), "n1").unwrap();
+        request_change(&database, &me("sam"), &mut mine, unblock(), "again").unwrap();
+        assert_eq!(database.at("notifications/pat/again"), Value::Null);
+
+        respond(&database, &me("pat"), "n1", true, "n2").unwrap();
+
+        assert_eq!(sync(&database, &me("sam"), &mut mine, &json!({})).unwrap(), vec![unblock()]);
+        assert!(mine.changes.is_empty());
+        assert!(sync(&database, &me("sam"), &mut mine, &json!({})).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_declined_forged_or_altered_answer_unlocks_nothing() {
+        let database = partnered();
+        let mut mine = state("sam");
+        request_change(&database, &me("sam"), &mut mine, unblock(), "n1").unwrap();
+        let answer = |from: &str, setting: &str, request: &str| {
+            json!({ "fromUid": from, "action": CHANGE, "isRequest": false, "response": true, "settingId": setting, "requestId": request })
+        };
+        database
+            .update(
+                "notifications/sam",
+                "token",
+                &json!({
+                    "stranger": answer("eve", &unblock().setting_id, "n1"),
+                    "altered": answer("pat", "blockSettingsSwitch", "n1"),
+                    "unasked": answer("pat", "blockSettingsSwitch", "n9")
+                }),
+            )
+            .unwrap();
+        assert!(sync(&database, &me("sam"), &mut mine, &json!({})).unwrap().is_empty());
+        assert_eq!(mine.changes.len(), 1);
+
+        respond(&database, &me("pat"), "n1", false, "n2").unwrap();
+        assert!(sync(&database, &me("sam"), &mut mine, &json!({})).unwrap().is_empty());
+        assert!(mine.changes.is_empty());
+    }
+
+    #[test]
+    fn a_partner_can_turn_on_only_the_remote_switches_and_only_once() {
+        let database = partnered();
+        let mut mine = state("sam");
+        sync(&database, &me("sam"), &mut mine, &json!({})).unwrap();
+        assert!(turn_on_for(&database, &me("pat"), "sam", "enforceSafeSearch", "n0").is_err());
+        assert!(turn_on_for(&database, &me("eve"), "sam", "blockSettingsSwitch", "n0").is_err());
+
+        turn_on_for(&database, &me("pat"), "sam", "screenCaptureProtection", "n1").unwrap();
+        database
+            .update(
+                "notifications/sam",
+                "token",
+                &json!({
+                    "stranger": { "fromUid": "eve", "action": TURN_ON, "settingId": "blockSettingsSwitch" },
+                    "other": { "fromUid": "pat", "action": TURN_ON, "settingId": "autoStart" }
+                }),
+            )
+            .unwrap();
+
+        assert_eq!(remote_switches(&database, &me("sam"), &mine).unwrap(), ["screenCaptureProtection"]);
+        assert!(remote_switches(&database, &me("sam"), &mine).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_change_cannot_be_asked_for_without_a_partner() {
+        let database = directory();
+        assert!(request_change(&database, &me("sam"), &mut state("sam"), unblock(), "n1").is_err());
+        assert_eq!(*database.writes.borrow(), 0);
+    }
+
+    #[test]
+    fn leaving_a_partner_needs_their_approval() {
+        for approve in [false, true] {
+            let database = partnered();
+            let mut mine = state("sam");
+            request_removal(&database, &me("sam"), &mut mine, "n1", 5).unwrap();
+            assert_eq!(database.at("partnerships/sam/partnerUid"), json!("pat"));
+            assert!(request_removal(&database, &me("sam"), &mut mine, "n2", 6).is_err());
+
+            respond(&database, &me("pat"), "n1", approve, "n3").unwrap();
+
+            assert_eq!(database.at("partnerships/sam") == Value::Null, approve);
+        }
+    }
+
+    #[test]
+    fn a_partner_can_drop_a_mentee_and_the_mentee_is_told() {
+        let database = partnered();
+        remove_mentee(&database, &me("pat"), "sam", "n1").unwrap();
+        assert_eq!(database.at("partnerships/sam"), Value::Null);
+        assert_eq!(database.at("mentees/pat/sam"), Value::Null);
+        assert_eq!(database.at("notifications/sam/n1/action"), json!(PARTNER_LEFT));
+    }
+
+    #[test]
+    fn settings_are_shared_only_while_there_is_a_partner() {
+        let database = partnered();
+        let mut mine = state("sam");
+        let preferences = json!({ "enforceSafeSearch": true, "delayTimeOut": 9, "dnsUnlocked": true, "timerInfo": {} });
+        let blocks = json!({ "blockedWebsites": ["a.com"], "allowedForUnblockWebsites": ["a.com"] });
+        let shared = shared_view(preferences.as_object().unwrap(), blocks.as_object().unwrap());
+        assert_eq!(shared["settings"], json!({ "enforceSafeSearch": true, "delayTimeOut": 9 }));
+        assert_eq!(shared["lists"], json!({ "blockedWebsites": ["a.com"] }));
+
+        sync(&database, &me("sam"), &mut mine, &shared).unwrap();
+        assert_eq!(database.at("shared/sam/lists/blockedWebsites"), json!(["a.com"]));
+        assert_eq!(mentee(&database, &me("pat"), "sam").unwrap()["settings"]["delayTimeOut"], json!(9));
+
+        remove_mentee(&database, &me("pat"), "sam", "n1").unwrap();
+        sync(&database, &me("sam"), &mut mine, &shared).unwrap();
+        assert_eq!(database.at("shared/sam"), Value::Null);
+        assert_eq!(mine.partner, None);
+    }
+
+    #[test]
+    fn the_overview_lists_newest_first_and_clears_out_old_settled_notices() {
+        let database = partnered();
+        let old = 1000;
+        let now = old + STALE_AFTER_MS + 1;
+        database
+            .update(
+                "notifications/pat",
+                "token",
+                &json!({
+                    "done": { "isRequest": false, "at": old },
+                    "waiting": { "isRequest": true, "at": old },
+                    "new": { "isRequest": false, "at": now }
+                }),
+            )
+            .unwrap();
+
+        let found = overview(&database, &me("pat"), &state("pat"), now).unwrap();
+
+        let ids: Vec<&str> = found.notifications.iter().map(|value| text(value, "id")).collect();
+        assert_eq!(ids, ["new", "waiting"]);
+        assert_eq!(database.at("notifications/pat/done"), Value::Null);
+        assert_eq!(found.mentees, vec![Person { uid: "sam".to_string(), email: "sam@example.com".to_string() }]);
+        assert_eq!(found.partner, None);
+    }
+
+    #[test]
+    fn saved_requests_belong_to_the_account_that_made_them() {
+        struct OneFile(RefCell<String>);
+        impl Files for OneFile {
+            fn read(&self, _: &PathBuf) -> Option<String> {
+                Some(self.0.borrow().clone())
+            }
+            fn write(&self, _: &PathBuf, content: &str) -> Result<(), String> {
+                *self.0.borrow_mut() = content.to_string();
+                Ok(())
+            }
+        }
+        let files = OneFile(RefCell::default());
+        let path = PathBuf::from(r"C:\fake\accountability.json");
+        let mut mine = state("sam");
+        mine.changes.insert("n1".to_string(), unblock());
+        save_state(&files, &path, &mine).unwrap();
+        assert_eq!(load_state(&files, &path, "sam"), mine);
+        assert_eq!(load_state(&files, &path, "pat"), state("pat"));
+    }
+}

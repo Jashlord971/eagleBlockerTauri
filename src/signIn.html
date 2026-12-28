@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>Welcome</title>
+    <style>
+        body {
+            background-color: #0047AB;
+            color: white;
+            font-family: sans-serif;
+            margin: 0;
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+
+        .card {
+            width: 320px;
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+            text-align: center;
+        }
+
+        .card.is-hidden {
+            display: none;
+        }
+
+        button {
+            padding: 12px;
+            border-radius: 8px;
+            font-size: 16px;
+            cursor: pointer;
+        }
+
+        button:disabled {
+            opacity: 0.6;
+            cursor: default;
+        }
+
+        #googleButton {
+            background-color: white;
+            color: #1f1f1f;
+            border: none;
+        }
+
+        #guestButton {
+            background: transparent;
+            color: white;
+            border: 1px solid rgba(255, 255, 255, 0.6);
+        }
+
+        #signInMessage {
+            min-height: 20px;
+            margin: 0;
+            color: #FFD700;
+            font-size: 14px;
+        }
+    </style>
+</head>
+<body>
+<div class="card is-hidden" id="signInCard">
+    <h1>Eagle Blocker</h1>
+    <button type="button" id="googleButton">Continue with Google</button>
+    <button type="button" id="guestButton">Sign in without details</button>
+    <p id="signInMessage" role="status"></p>
+</div>
+
+<script src="signIn.js"></script>
+</body>
+</html>
