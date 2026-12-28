@@ -174,20 +174,53 @@ pub struct Hit {
     pub area: Area,
 }
 
+fn debug_note(message: String) {
+    if cfg!(debug_assertions) {
+        eprintln!("screen guard: {message}");
+    }
+}
+
+pub fn mean_brightness(frame: &Frame) -> f32 {
+    let samples: Vec<u8> = frame.rgb.iter().step_by(97).copied().collect();
+    if samples.is_empty() {
+        return 0.0;
+    }
+    samples.iter().map(|value| f32::from(*value)).sum::<f32>() / samples.len() as f32
+}
+
 fn find_adult_content(judge: &mut dyn Judge, frames: &[Frame]) -> Result<Option<Hit>, String> {
+    if frames.is_empty() {
+        debug_note("no frame was captured".to_string());
+    }
     for (monitor, frame) in frames.iter().enumerate() {
         let mut whole = None;
         let mut section: Option<(f32, Area)> = None;
-        for (index, area) in areas(frame.width, frame.height).into_iter().enumerate() {
+        let mut best: Option<(f32, usize)> = None;
+        let all = areas(frame.width, frame.height);
+        let total = all.len();
+        for (index, area) in all.into_iter().enumerate() {
             let score = judge.adult_score(frame, area)?;
+            if best.is_none_or(|(top, _)| score > top) {
+                best = Some((score, index));
+            }
             if score < THRESHOLD {
                 continue;
             }
             if index == 0 {
                 whole = Some(area);
-            } else if section.is_none_or(|(best, _)| score > best) {
+            } else if section.is_none_or(|(top, _)| score > top) {
                 section = Some((score, area));
             }
+        }
+        if let Some((score, index)) = best {
+            let place = if index == 0 { "the whole screen".to_string() } else { format!("tile {index} of {}", total - 1) };
+            debug_note(format!(
+                "monitor {monitor} {}x{} brightness {:.0}, best score {:.3} on {place} (flags at {THRESHOLD})",
+                frame.width,
+                frame.height,
+                mean_brightness(frame),
+                score
+            ));
         }
         if let Some(area) = section.map(|(_, area)| area).or(whole) {
             return Ok(Some(Hit { monitor, area }));
@@ -207,11 +240,13 @@ impl Watcher {
     pub fn check(&mut self, judge: &mut dyn Judge, frames: &[Frame]) -> Result<Option<Hit>, String> {
         let seen = fingerprint(frames);
         if self.clean == Some(seen) {
+            debug_note("the screen has not changed since the last clean look".to_string());
             return Ok(None);
         }
         let found = find_adult_content(judge, frames)?;
         if found.is_some() {
             self.hits += 1;
+            debug_note(format!("flagged look {} of {HITS_NEEDED}", self.hits));
             self.clean = None;
         } else {
             self.hits = 0;
@@ -423,6 +458,13 @@ mod tests {
             let corner = area.x + area.width == frame.width && area.y + area.height == frame.height;
             Ok(if area.width == frame.width { 0.95 } else if corner { 0.99 } else { 0.1 })
         }
+    }
+
+    #[test]
+    fn brightness_is_the_average_shade_and_a_black_frame_is_zero() {
+        assert_eq!(mean_brightness(&frame(40, 40, 0)), 0.0);
+        assert_eq!(mean_brightness(&frame(40, 40, 200)), 200.0);
+        assert_eq!(mean_brightness(&Frame { left: 0, top: 0, width: 0, height: 0, rgb: Vec::new() }), 0.0);
     }
 
     #[test]
