@@ -7,7 +7,7 @@ use tract_onnx::prelude::*;
 const MODEL_BYTES: &[u8] = include_bytes!("../models/image-safety.onnx");
 const SIDE: usize = 224;
 const NSFW_INDEX: usize = 1;
-const THRESHOLD: f32 = 0.95;
+const THRESHOLD: f32 = 0.89;
 const HITS_NEEDED: u32 = 2;
 const CLEARS_NEEDED: u32 = 3;
 const TILE_PERCENT: usize = 60;
