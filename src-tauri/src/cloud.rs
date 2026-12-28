@@ -14,6 +14,8 @@ const DATABASE_URL: &str = "https://eagleblocker-for-pc-default-rtdb.firebaseio.
 const REFRESH_URL: &str = "https://securetoken.googleapis.com/v1/token";
 const DEFAULT_DELAY_MS: u64 = 180_000;
 const SCHEMA_VERSION: u64 = 1;
+pub const SIGN_IN_ENDED: &str = "the sign-in has ended";
+const ENDED_CODES: [&str; 4] = ["TOKEN_EXPIRED", "USER_DISABLED", "USER_NOT_FOUND", "INVALID_REFRESH_TOKEN"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Session {
@@ -91,26 +93,45 @@ pub fn save_session(files: &dyn Files, vault: &dyn Vault, path: &PathBuf, refres
     files.write(path, &vault.protect(refresh_token)?)
 }
 
+pub fn forget(files: &dyn Files, paths: &Paths) -> Result<(), String> {
+    files.write(&paths.account, "")?;
+    files.write(&paths.session, "")
+}
+
+fn sign_in_ended(status: u16, body: &str) -> bool {
+    let reply: Value = serde_json::from_str(body).unwrap_or_default();
+    let message = reply["error"]["message"].as_str().unwrap_or_default();
+    status == 400 && ENDED_CODES.iter().any(|code| message.starts_with(code))
+}
+
 pub fn check_device(
     database: &dyn Database,
     files: &dyn Files,
     vault: &dyn Vault,
     paths: &Paths,
     device: &Device,
+    report: &Value,
 ) -> Result<bool, String> {
     let Some(Account { uid: Some(uid), .. }) = account::load(files, &paths.account) else {
         return Ok(false);
     };
     let protected = files.read(&paths.session).ok_or("no saved session")?;
-    let session = database.refresh(&vault.reveal(&protected)?)?;
+    let session = match database.refresh(&vault.reveal(&protected)?) {
+        Err(e) if e == SIGN_IN_ENDED => {
+            forget(files, paths)?;
+            return Ok(true);
+        }
+        refreshed => refreshed?,
+    };
     save_session(files, vault, &paths.session, &session.refresh_token)?;
     let holder = database.get(&format!("users/{uid}/device/id"), &session.id_token)?;
     if holder.as_str().is_some_and(|holder| holder != device.id) {
-        files.write(&paths.account, "")?;
-        files.write(&paths.session, "")?;
+        forget(files, paths)?;
         return Ok(true);
     }
-    database.update(&format!("users/{uid}/device"), &session.id_token, &json!({ "lastSeenAt": server_time() }))?;
+    let mut changes = report.as_object().cloned().unwrap_or_default();
+    changes.insert("device/lastSeenAt".to_string(), server_time());
+    database.update(&format!("users/{uid}"), &session.id_token, &Value::Object(changes))?;
     Ok(false)
 }
 
@@ -154,7 +175,14 @@ impl Database for Firebase {
             .query("key", self.api_key)
             .timeout(Duration::from_secs(20))
             .send_form(&[("grant_type", "refresh_token"), ("refresh_token", refresh_token)])
-            .map_err(|_| "the sign-in could not be renewed".to_string())?
+            .map_err(|error| {
+                if let ureq::Error::Status(status, response) = error {
+                    if sign_in_ended(status, &response.into_string().unwrap_or_default()) {
+                        return SIGN_IN_ENDED.to_string();
+                    }
+                }
+                "the sign-in could not be renewed".to_string()
+            })?
             .into_string()
             .map_err(|e| e.to_string())?;
         let reply: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
@@ -231,6 +259,7 @@ mod tests {
     struct FakeDatabase {
         stored: Value,
         offline: bool,
+        rejected: bool,
         updates: RefCell<Vec<(String, Value)>>,
     }
 
@@ -247,6 +276,9 @@ mod tests {
         fn refresh(&self, refresh_token: &str) -> Result<Session, String> {
             if self.offline {
                 return Err("offline".to_string());
+            }
+            if self.rejected {
+                return Err(SIGN_IN_ENDED.to_string());
             }
             Ok(Session { id_token: "id".to_string(), refresh_token: format!("{refresh_token}-next") })
         }
@@ -298,7 +330,7 @@ mod tests {
         let (files, paths) = signed_in_files();
         let database = FakeDatabase { stored: json!("other"), ..FakeDatabase::default() };
 
-        assert_eq!(check_device(&database, &files, &FakeVault, &paths, &this_pc()), Ok(true));
+        assert_eq!(check_device(&database, &files, &FakeVault, &paths, &this_pc(), &Value::Null), Ok(true));
 
         assert_eq!(account::load(&files, &paths.account), None);
         assert_eq!(files.read(&paths.session).as_deref(), Some(""));
@@ -310,11 +342,15 @@ mod tests {
         let (files, paths) = signed_in_files();
         let database = FakeDatabase { stored: json!("this"), ..FakeDatabase::default() };
 
-        assert_eq!(check_device(&database, &files, &FakeVault, &paths, &this_pc()), Ok(false));
+        let report = json!({ "settings/approvalMode": "delay" });
+
+        assert_eq!(check_device(&database, &files, &FakeVault, &paths, &this_pc(), &report), Ok(false));
 
         assert!(account::load(&files, &paths.account).is_some());
         assert_eq!(files.read(&paths.session).as_deref(), Some("locked:token-next"));
-        assert_eq!(database.updates.borrow()[0].0, "users/u1/device");
+        assert_eq!(database.updates.borrow()[0].0, "users/u1");
+        assert_eq!(database.updates.borrow()[0].1["settings/approvalMode"], json!("delay"));
+        assert!(database.updates.borrow()[0].1.get("device/lastSeenAt").is_some());
     }
 
     #[test]
@@ -322,9 +358,31 @@ mod tests {
         let (files, paths) = signed_in_files();
         let database = FakeDatabase { offline: true, ..FakeDatabase::default() };
 
-        assert!(check_device(&database, &files, &FakeVault, &paths, &this_pc()).is_err());
+        assert!(check_device(&database, &files, &FakeVault, &paths, &this_pc(), &Value::Null).is_err());
 
         assert!(account::load(&files, &paths.account).is_some());
+    }
+
+    #[test]
+    fn a_rejected_session_signs_this_pc_out() {
+        let (files, paths) = signed_in_files();
+        let database = FakeDatabase { rejected: true, ..FakeDatabase::default() };
+
+        assert_eq!(check_device(&database, &files, &FakeVault, &paths, &this_pc(), &Value::Null), Ok(true));
+
+        assert_eq!(account::load(&files, &paths.account), None);
+        assert_eq!(files.read(&paths.session).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn only_a_rejected_token_counts_as_the_sign_in_ending() {
+        for code in ENDED_CODES {
+            assert!(sign_in_ended(400, &json!({ "error": { "message": code } }).to_string()), "{code}");
+        }
+        let expired = json!({ "error": { "message": "TOKEN_EXPIRED" } }).to_string();
+        assert!(!sign_in_ended(503, &expired));
+        assert!(!sign_in_ended(400, &json!({ "error": { "message": "API key not valid" } }).to_string()));
+        assert!(!sign_in_ended(400, "not json"));
     }
 
     #[test]

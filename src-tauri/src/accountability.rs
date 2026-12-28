@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::account::{self, Account, Files};
+use crate::approval;
 use crate::cloud::{self, Database, Firebase, Paths, Vault, WindowsVault};
 
 const ADD_PARTNER: &str = "add_partner";
@@ -20,7 +21,8 @@ pub const REMOTE_SWITCHES: [&str; 2] = ["blockSettingsSwitch", "screenCapturePro
 const RATE_LIMIT_MS: u64 = 6 * 60 * 60 * 1000;
 const STALE_AFTER_MS: u64 = 2 * 24 * 60 * 60 * 1000;
 const STATE_FILE: &str = "accountability.json";
-const SHARED_SETTINGS: [&str; 7] = [
+const SHARED_SETTINGS: [&str; 8] = [
+    "approvalMode",
     "delayTimeOut",
     "blockSettingsSwitch",
     "enableProtectiveDNS",
@@ -426,14 +428,65 @@ async fn in_background<T: Send + 'static>(
         .map_err(|e| e.to_string())?
 }
 
+pub fn lock() -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    STATE_LOCK.lock().map_err(|e| e.to_string())
+}
+
+fn saved_preferences(app_handle: &tauri::AppHandle) -> Result<Map<String, Value>, String> {
+    crate::read_json_map(&crate::get_app_file_path(app_handle, "savedPreferences.json")?)
+}
+
+fn current_uid(app_handle: &tauri::AppHandle) -> Result<Option<String>, String> {
+    let paths = account::paths(app_handle)?;
+    Ok(account::load(&crate::RealMachine, &paths.account).and_then(|account| account.uid))
+}
+
+pub fn report(app_handle: &tauri::AppHandle) -> Value {
+    let preferences = saved_preferences(app_handle).unwrap_or_default();
+    let asked = current_uid(app_handle)
+        .ok()
+        .flatten()
+        .zip(crate::get_app_file_path(app_handle, STATE_FILE).ok())
+        .map(|(uid, path)| load_state(&crate::RealMachine, &path, &uid).changes)
+        .unwrap_or_default();
+    approval::report(&preferences, &asked)
+}
+
+#[tauri::command]
+pub fn approval_mode(app_handle: tauri::AppHandle) -> Result<String, String> {
+    let partner = approval::partner_mode(&saved_preferences(&app_handle)?);
+    Ok(if partner { approval::PARTNER } else { approval::DELAY }.to_string())
+}
+
+#[tauri::command]
+pub async fn use_partner_approval(app_handle: tauri::AppHandle) -> Result<(), String> {
+    let handle = app_handle.clone();
+    let uid = in_background(app_handle, |database, me, _| {
+        partner_of(database, me, &me.uid)?.ok_or("Add an accountability partner first")?;
+        Ok(me.uid.clone())
+    })
+    .await?;
+    for (key, value) in [(approval::ACCOUNT_KEY, uid.as_str()), (approval::MODE_KEY, approval::PARTNER)] {
+        crate::store_preference(key.to_string(), json!(value), handle.clone())?;
+    }
+    Ok(())
+}
+
 pub fn sync_now(app_handle: &tauri::AppHandle) -> Result<(), String> {
-    let preferences = crate::read_json_map(&crate::get_app_file_path(app_handle, "savedPreferences.json")?)?;
+    let preferences = saved_preferences(app_handle)?;
     let blocks = crate::read_json_map(&crate::get_app_file_path(app_handle, "blockData.json")?)?;
     let shared = shared_view(&preferences, &blocks);
-    let (approved, switches) = with_cloud(app_handle, |database, me, state| {
+    let (approved, switches, uid, has_partner) = with_cloud(app_handle, |database, me, state| {
         let approved = sync(database, me, state, &shared)?;
-        Ok((approved, remote_switches(database, me, state)?))
+        let switches = remote_switches(database, me, state)?;
+        Ok((approved, switches, me.uid.clone(), state.partner.is_some()))
     })?;
+    if approval::lost_partner(&preferences, &uid, has_partner) {
+        for (key, step) in approval::delay_mode_steps() {
+            crate::store_preference(key.to_string(), step, app_handle.clone())?;
+        }
+    }
+    let approved = if approval::answers_to(&preferences, &uid) { approved } else { Vec::new() };
     for setting_id in switches {
         if let Err(e) = crate::apply_remote_switch(app_handle, &setting_id) {
             eprintln!("'{}' could not be turned on remotely: {}", setting_id, e);
@@ -475,6 +528,10 @@ pub async fn ask_partner(app_handle: tauri::AppHandle, setting_id: String, targe
         return Err("Your partner cannot approve this change".to_string());
     }
     let change = Change { setting_id, target };
+    let uid = current_uid(&app_handle)?.unwrap_or_default();
+    if !approval::answers_to(&saved_preferences(&app_handle)?, &uid) {
+        return Err("Sign in with the account you chose partner approval with".to_string());
+    }
     in_background(app_handle, move |database, me, state| request_change(database, me, state, change, &new_id()?)).await
 }
 

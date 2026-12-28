@@ -54,6 +54,8 @@ function describeChange(note) {
     if (list === 'allowedForUnblockApps') return `unblock the app ${item}`;
     if (list === 'whitelistedWebsites') return `whitelist the website ${item}`;
     if (list === 'allowedForRaiseLimitApps') return `raise or remove the limit on ${item}`;
+    if (list === 'logout') return 'log out';
+    if (list === 'approvalMode') return 'go back to a time delay';
     return `turn off ${settingNames[list] || list}`;
 }
 
@@ -134,6 +136,7 @@ function showMentee(person, account) {
         `Settings and App Protection: ${onOff(settings.watchdogService)}`,
         `Screen protection: ${onOff(settings.screenCaptureProtection)}`,
         `Delay: ${duration(settings.delayTimeOut ?? 180000)}`,
+        `Changes approved by: ${settings.approvalMode === 'partner' ? 'you' : 'time delay'}`,
     ]));
     ['blockSettingsSwitch', 'screenCaptureProtection']
         .filter(key => !settings[key] && (key !== 'blockSettingsSwitch' || settings.watchdogService))
@@ -172,6 +175,43 @@ function fill(id, rows, empty) {
     rows.forEach(row => list.appendChild(row));
 }
 
+const supportAddress = 'techyg971@gmail.com';
+
+const viewTitles = {
+    partner: 'My accountability partner',
+    mentees: 'People I hold accountable',
+    notifications: 'Notifications',
+    support: 'Request support',
+};
+
+const signedInViews = ['partner', 'mentees', 'notifications'];
+
+let signedIn = false;
+
+function byId(id) {
+    return document.getElementById(id);
+}
+
+async function showView(name) {
+    const needsSignIn = signedInViews.includes(name) && !signedIn;
+    byId('options').hidden = Boolean(name);
+    byId('back').hidden = !name;
+    byId('title').textContent = viewTitles[name] || 'Dashboard';
+    Object.keys(viewTitles).forEach(key => {
+        byId(`view-${key}`).hidden = key !== name || needsSignIn;
+    });
+    byId('signInButton').hidden = !needsSignIn;
+    say(needsSignIn ? 'Sign in with Google to use this.' : '');
+    if (needsSignIn || !name || name === 'support') return;
+    say('Loading...');
+    await load();
+    say('');
+}
+
+function openDelayedAction(key, title) {
+    return invoke('open_dialog', { kind: 'confirm', key, displayName: '', title });
+}
+
 async function load() {
     const overview = await invoke('accountability_overview');
     fill('notifications', overview.notifications.map(notificationRow), 'Nothing yet.');
@@ -182,7 +222,6 @@ async function load() {
     else status.textContent = 'You do not have one yet.';
     document.getElementById('inviteForm').hidden = Boolean(overview.partner);
     document.getElementById('removeButton').hidden = !overview.partner;
-    document.getElementById('panel').hidden = false;
 }
 
 function wire(id, action) {
@@ -196,23 +235,26 @@ function wire(id, action) {
 
 async function init() {
     wire('signInButton', async () => window.location.replace('signIn.html?upgrade=1'));
-    wire('refreshButton', load);
     wire('inviteButton', async () => {
         await invoke('invite_partner', { email: document.getElementById('partnerEmail').value });
         await load();
-        say('Request sent. Ask them to open Accountability in Eagle Blocker.');
+        say('Request sent. Ask them to open Notifications on their Dashboard.');
     });
     wire('removeButton', async () => {
         await invoke('ask_to_remove_partner');
         say('Your partner has been asked to approve this.');
     });
+    wire('logoutButton', () => openDelayedAction('logout', 'Log out'));
+    wire('deleteButton', async () => say('Deleting your account is not available yet.'));
+    wire('supportButton', () => window.__TAURI__.shell.open(`mailto:${supportAddress}?subject=Eagle%20Blocker%20support`));
+    byId('supportAddress').textContent = supportAddress;
+    byId('back').addEventListener('click', () => run(() => showView(null)));
+    document.querySelectorAll('[data-view]').forEach(node => {
+        node.addEventListener('click', () => run(() => showView(node.dataset.view)));
+    });
+
     const account = await invoke('get_account');
-    if (!account || !account.uid) {
-        say('Sign in with Google to use an accountability partner.');
-        document.getElementById('signInButton').hidden = false;
-        return;
-    }
-    await run(load);
+    signedIn = Boolean(account && account.uid);
 }
 
 init();

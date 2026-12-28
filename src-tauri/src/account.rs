@@ -1,6 +1,6 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -9,8 +9,11 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClassNameW, GetWindowTextW, PostMessageW, WM_CLOSE};
 
-use crate::cloud::{self, Database, Device, Firebase, Paths, Session, Vault, WindowsVault};
+use crate::approval;
+use crate::cloud::{self, Database,Device, Firebase, Paths, Session, Vault, WindowsVault};
 
 const AUTHORIZE_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -166,6 +169,82 @@ fn google_sign_in(io: &dyn SignInIo, client: &Client) -> Result<SignedIn, String
     signed_in_from_firebase_reply(&reply)
 }
 
+fn edge_path(folder: impl Fn(&str) -> Option<String>, exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    ["ProgramFiles(x86)", "ProgramFiles"]
+        .into_iter()
+        .filter_map(folder)
+        .map(|root| PathBuf::from(root).join(r"Microsoft\Edge\Application\msedge.exe"))
+        .find(|path| exists(path))
+}
+
+fn popup_arguments(url: &str) -> [String; 2] {
+    [format!("--app={url}"), "--window-size=480,680".to_string()]
+}
+
+const CLOSE_ATTEMPTS: u32 = 30;
+const SIGN_IN_PAGE_TITLE: &str = "Eagle Blocker sign-in";
+
+struct OpenWindow {
+    handle: isize,
+    class: String,
+    title: String,
+}
+
+trait Desktop {
+    fn windows(&self) -> Vec<OpenWindow>;
+    fn close(&self, handle: isize);
+    fn pause(&self);
+}
+
+fn close_sign_in_window(desktop: &dyn Desktop) -> bool {
+    for _ in 0..CLOSE_ATTEMPTS {
+        let popups: Vec<isize> = desktop
+            .windows()
+            .into_iter()
+            .filter(|window| window.class.starts_with("Chrome_WidgetWin") && window.title == SIGN_IN_PAGE_TITLE)
+            .map(|window| window.handle)
+            .collect();
+        if !popups.is_empty() {
+            popups.into_iter().for_each(|handle| desktop.close(handle));
+            return true;
+        }
+        desktop.pause();
+    }
+    false
+}
+
+struct RealDesktop;
+
+unsafe extern "system" fn collect_window(window: HWND, found: LPARAM) -> BOOL {
+    let found = &mut *(found.0 as *mut Vec<OpenWindow>);
+    let mut class = [0u16; 64];
+    let mut title = [0u16; 128];
+    let class_length = GetClassNameW(window, &mut class).max(0) as usize;
+    let title_length = GetWindowTextW(window, &mut title).max(0) as usize;
+    found.push(OpenWindow {
+        handle: window.0 as isize,
+        class: String::from_utf16_lossy(&class[..class_length]),
+        title: String::from_utf16_lossy(&title[..title_length]),
+    });
+    BOOL(1)
+}
+
+impl Desktop for RealDesktop {
+    fn windows(&self) -> Vec<OpenWindow> {
+        let mut found: Vec<OpenWindow> = Vec::new();
+        let _ = unsafe { EnumWindows(Some(collect_window), LPARAM(&mut found as *mut _ as isize)) };
+        found
+    }
+
+    fn close(&self, handle: isize) {
+        let _ = unsafe { PostMessageW(HWND(handle as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+    }
+
+    fn pause(&self) {
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 struct RealSignIn {
     app_handle: tauri::AppHandle,
     listener: TcpListener,
@@ -195,6 +274,11 @@ impl SignInIo for RealSignIn {
 
     fn open_browser(&self, url: &str) -> Result<(), String> {
         use tauri::Manager;
+        if let Some(edge) = edge_path(|name| std::env::var(name).ok(), |path| path.exists()) {
+            if std::process::Command::new(edge).args(popup_arguments(url)).spawn().is_ok() {
+                return Ok(());
+            }
+        }
         tauri::api::shell::open(&self.app_handle.shell_scope(), url, None).map_err(|e| e.to_string())
     }
 
@@ -210,10 +294,10 @@ impl SignInIo for RealSignIn {
             if BufReader::new((&mut stream).take(8192)).read_line(&mut line).is_err() {
                 continue;
             }
-            let body = "You can close this tab and return to Eagle Blocker.";
+            let body = format!("<title>{SIGN_IN_PAGE_TITLE}</title><p>You can close this window and return to Eagle Blocker.</p>");
             let _ = write!(
                 stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             return Ok(line);
@@ -250,6 +334,20 @@ pub fn signed_in(app_handle: &tauri::AppHandle) -> bool {
     account_path(app_handle).ok().and_then(|path| load(&crate::RealMachine, &path)).is_some()
 }
 
+pub fn log_out(app_handle: &tauri::AppHandle) -> Result<(), String> {
+    cloud::forget(&crate::RealMachine, &paths(app_handle)?)
+}
+
+pub fn show_sign_in(app_handle: &tauri::AppHandle) {
+    if let Some(main) = tauri::Manager::get_window(app_handle, "main") {
+        let _ = main.eval("window.location.replace('signIn.html')");
+    }
+}
+
+fn forget_earlier_requests(app_handle: &tauri::AppHandle) {
+    let _ = crate::cancel_countdown_timer(approval::LOGOUT.to_string(), app_handle.clone());
+}
+
 #[tauri::command]
 pub fn get_account(app_handle: tauri::AppHandle) -> Result<Option<Account>, String> {
     Ok(load(&crate::RealMachine, &account_path(&app_handle)?))
@@ -267,13 +365,22 @@ pub async fn sign_in_with_google(app_handle: tauri::AppHandle) -> Result<(), Str
     };
     let paths = paths(&app_handle)?;
     let device = this_device(&app_handle)?;
+    let main_window = tauri::Manager::get_window(&app_handle, "main");
+    let handle = app_handle.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let signed_in = google_sign_in(&RealSignIn::new(app_handle)?, &Client { id, secret })?;
         let database = Firebase { api_key: FIREBASE_API_KEY };
-        finish_sign_in(&database, &crate::RealMachine, &WindowsVault, &paths, &device, &signed_in)
+        finish_sign_in(&database, &crate::RealMachine, &WindowsVault, &paths, &device, &signed_in)?;
+        close_sign_in_window(&RealDesktop);
+        Ok::<(), String>(())
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    forget_earlier_requests(&handle);
+    if let Some(window) = main_window {
+        let _ = window.set_focus();
+    }
+    Ok(())
 }
 
 pub fn paths(app_handle: &tauri::AppHandle) -> Result<Paths, String> {
@@ -295,15 +402,12 @@ pub fn watch_device(app_handle: tauri::AppHandle) {
         let database = Firebase { api_key: FIREBASE_API_KEY };
         let checked = paths(&app_handle).and_then(|paths| {
             let device = this_device(&app_handle)?;
-            cloud::check_device(&database, &crate::RealMachine, &WindowsVault, &paths, &device)
+            let report = crate::accountability::report(&app_handle);
+            let _guard = crate::accountability::lock()?;
+            cloud::check_device(&database, &crate::RealMachine, &WindowsVault, &paths, &device, &report)
         });
         match checked {
-            Ok(true) => {
-                use tauri::Manager;
-                if let Some(main) = app_handle.get_window("main") {
-                    let _ = main.eval("window.location.replace('signIn.html')");
-                }
-            }
+            Ok(true) => show_sign_in(&app_handle),
             Ok(false) => {
                 if load(&crate::RealMachine, &account_path(&app_handle).unwrap_or_default())
                     .is_some_and(|account| account.uid.is_some())
@@ -449,6 +553,70 @@ mod tests {
 
         let silent = FakeSignIn::new(&[], String::new());
         assert_eq!(google_sign_in(&silent, &CLIENT).err(), Some("Google sign-in timed out".to_string()));
+    }
+
+    #[test]
+    fn edge_is_found_in_either_program_folder_or_not_at_all() {
+        let folder = |name: &str| Some(format!(r"C:\{name}"));
+        let found = edge_path(folder, |path| path.starts_with(r"C:\ProgramFiles")).unwrap();
+        assert_eq!(found, PathBuf::from(r"C:\ProgramFiles\Microsoft\Edge\Application\msedge.exe"));
+        assert_eq!(edge_path(folder, |_| false), None);
+        assert_eq!(edge_path(|_| None, |_| true), None);
+    }
+
+    #[test]
+    fn the_sign_in_window_opens_without_tabs_or_an_address_bar() {
+        let arguments = popup_arguments("https://example.com/?a=1&b=2");
+        assert_eq!(arguments[0], "--app=https://example.com/?a=1&b=2");
+    }
+
+    struct FakeDesktop {
+        open: Vec<(isize, &'static str, &'static str)>,
+        closed: RefCell<Vec<isize>>,
+        pauses: RefCell<u32>,
+    }
+
+    impl Desktop for FakeDesktop {
+        fn windows(&self) -> Vec<OpenWindow> {
+            self.open
+                .iter()
+                .map(|(handle, class, title)| OpenWindow { handle: *handle, class: class.to_string(), title: title.to_string() })
+                .collect()
+        }
+
+        fn close(&self, handle: isize) {
+            self.closed.borrow_mut().push(handle);
+        }
+
+        fn pause(&self) {
+            *self.pauses.borrow_mut() += 1;
+        }
+    }
+
+    fn desktop(open: Vec<(isize, &'static str, &'static str)>) -> FakeDesktop {
+        FakeDesktop { open, closed: RefCell::default(), pauses: RefCell::default() }
+    }
+
+    #[test]
+    fn only_the_sign_in_popup_is_closed() {
+        let desktop = desktop(vec![
+            (1, "Chrome_WidgetWin_1", "Eagle Blocker sign-in - Microsoft Edge"),
+            (2, "Chrome_WidgetWin_1", "Eagle Blocker sign-in"),
+            (3, "Window Class", "Eagle Blocker sign-in"),
+            (4, "Chrome_WidgetWin_1", "Inbox"),
+        ]);
+
+        assert!(close_sign_in_window(&desktop));
+        assert_eq!(*desktop.closed.borrow(), vec![2]);
+    }
+
+    #[test]
+    fn a_popup_that_never_appears_is_given_up_on() {
+        let desktop = desktop(vec![(1, "Chrome_WidgetWin_1", "Inbox")]);
+
+        assert!(!close_sign_in_window(&desktop));
+        assert!(desktop.closed.borrow().is_empty());
+        assert_eq!(*desktop.pauses.borrow(), CLOSE_ATTEMPTS);
     }
 
     #[test]

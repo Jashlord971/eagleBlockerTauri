@@ -104,8 +104,9 @@ function initializeConfirmButton(confirmBtn){
                         settingId,
                         targetTimeout: selectedValue
                     };
-                    invoke('start_countdown_timer', payload);
-                    showProgressBar(delayTimeoutValue, delayTimeoutValue);
+                    invoke('start_countdown_timer', payload)
+                        .then(() => showProgressBar(delayTimeoutValue, delayTimeoutValue))
+                        .catch(error => alert(String(error)));
                 }
             })
             .catch(error => {
@@ -133,6 +134,30 @@ async function initializePartnerButton(confirmBtn){
             .then(() => alert('Request sent. The delay changes if your partner approves it.'))
             .catch(error => alert(String(error)));
     });
+}
+
+async function initializeApprovalMode(){
+    const message = document.getElementById('approvalMessage');
+    const options = document.querySelectorAll('input[name="approval"]');
+    const show = async () => {
+        const mode = await invoke('approval_mode');
+        options.forEach(option => option.checked = option.value === mode);
+    };
+    options.forEach(option => option.addEventListener('change', async () => {
+        message.textContent = '';
+        try {
+            if (option.value === 'partner') {
+                await invoke('use_partner_approval');
+            } else if (await invoke('approval_mode') === 'partner') {
+                await invoke('open_dialog', {kind: 'confirm', key: 'approvalMode', displayName: '', title: 'Go back to a time delay'});
+            }
+        } catch (error) {
+            message.textContent = String(error);
+        }
+        await show();
+    }));
+    window.__TAURI__.event.listen('preferences-updated', show);
+    await show();
 }
 
 function setDelayTimeOut(selectedValue){
@@ -189,6 +214,7 @@ async function init(){
 
     initializeConfirmButton(confirmBtn);
     void initializePartnerButton(confirmBtn);
+    void initializeApprovalMode();
     initializeCancelButton(confirmBtn, progressContainer, delayTimesDialog);
 
     const customDays = document.getElementById('customDays');
