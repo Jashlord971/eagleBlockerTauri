@@ -530,4 +530,14 @@ mod tests {
         let score = judge.adult_score(&blank, areas(320, 240)[0]).unwrap();
         assert!((0.0..THRESHOLD).contains(&score), "score was {score}");
     }
+
+    #[test]
+    fn the_bundled_model_gives_a_usable_score_on_flat_screens() {
+        let mut judge = ModelJudge::load().unwrap();
+        for shade in [0u8, 64, 128, 192, 255] {
+            let screen = frame(320, 240, shade);
+            let score = judge.adult_score(&screen, areas(320, 240)[0]).unwrap();
+            assert!(score.is_finite() && (0.0..=1.0).contains(&score), "shade {shade} gave {score}");
+        }
+    }
 }
