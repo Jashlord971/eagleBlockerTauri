@@ -9,7 +9,7 @@ use tract_onnx::prelude::*;
 const MODEL_BYTES: &[u8] = include_bytes!("../models/image-safety.onnx");
 const SIDE: usize = 224;
 const NSFW_INDEX: usize = 1;
-const THRESHOLD: f32 = 0.89;
+const THRESHOLD: f32 = 0.85;
 const HITS_NEEDED: u32 = 2;
 const CLEARS_NEEDED: u32 = 3;
 const TILE_PERCENT: usize = 60;
@@ -274,7 +274,17 @@ pub fn mean_brightness(frame: &Frame) -> f32 {
     total / (samples.len() * 3) as f32
 }
 
-pub type ScoreCache = HashMap<(usize, usize), (u64, f32)>;
+#[derive(Default)]
+pub struct ScoreCache {
+    scores: HashMap<(usize, usize), (u64, f32)>,
+    best: HashMap<usize, f32>,
+}
+
+impl ScoreCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
 
 fn area_fingerprint(frame: &Frame, area: Area) -> u64 {
     let mut hasher = DefaultHasher::new();
@@ -299,14 +309,14 @@ fn find_adult_content(judge: &mut dyn Judge, frames: &[Frame], cache: &mut Score
         let mut rescored = 0;
         for (index, area) in all.into_iter().enumerate() {
             let stamp = area_fingerprint(frame, area);
-            let score = match cache.get(&(monitor, index)) {
+            let score = match cache.scores.get(&(monitor, index)) {
                 Some((seen, score)) if *seen == stamp => *score,
                 _ => {
                     rescored += 1;
                     judge.adult_score(frame, area)?
                 }
             };
-            cache.insert((monitor, index), (stamp, score));
+            cache.scores.insert((monitor, index), (stamp, score));
             if best.is_none_or(|(top, _)| score > top) {
                 best = Some((score, index));
             }
@@ -320,9 +330,13 @@ fn find_adult_content(judge: &mut dyn Judge, frames: &[Frame], cache: &mut Score
             }
         }
         if let Some((score, index)) = best {
+            let change = match cache.best.insert(monitor, score) {
+                Some(before) => format!("{:+.3}", score - before),
+                None => "first look".to_string(),
+            };
             let place = if index == 0 { "the whole screen".to_string() } else { format!("tile {index} of {}", total - 1) };
             debug_note(format!(
-                "monitor {monitor} {}x{} brightness {:.0}, best score {:.3} on {place} (flags at {THRESHOLD}), scored {rescored} of {total} areas",
+                "monitor {monitor} {}x{} brightness {:.0}, best score {:.3} ({change} since the last look) on {place} (flags at {THRESHOLD}), scored {rescored} of {total} areas",
                 frame.width,
                 frame.height,
                 mean_brightness(frame),
@@ -673,6 +687,19 @@ mod tests {
         let cached = find_adult_content(&mut SectionJudge, &[screen], &mut cache).unwrap();
         assert_eq!(fresh, cached);
         assert!(cached.is_some());
+    }
+
+    #[test]
+    fn the_previous_best_score_is_remembered_for_each_monitor() {
+        let mut cache = ScoreCache::new();
+        let mut judge = FakeJudge { score: 0.3, calls: 0 };
+        find_adult_content(&mut judge, &[frame(100, 100, 7), frame(100, 100, 9)], &mut cache).unwrap();
+        assert_eq!(cache.best.get(&0), Some(&0.3));
+        assert_eq!(cache.best.get(&1), Some(&0.3));
+        judge.score = 0.5;
+        find_adult_content(&mut judge, &[frame(100, 100, 8)], &mut cache).unwrap();
+        assert_eq!(cache.best.get(&0), Some(&0.5));
+        assert_eq!(cache.best.get(&1), Some(&0.3));
     }
 
     #[test]
