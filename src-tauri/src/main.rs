@@ -30,6 +30,7 @@ mod firewall_rules;
 mod firewall_sync;
 mod installed_apps;
 mod overlay_guard;
+mod overlay_message;
 mod screen_guard;
 mod service;
 mod vpn_extensions;
@@ -97,6 +98,26 @@ fn overlay_timeout_now(app_handle: &tauri::AppHandle) -> u64 {
         .and_then(|path| read_json_map(&path))
         .map(|prefs| overlay_guard::timeout_from(&prefs))
         .unwrap_or(overlay_guard::DEFAULT_MS)
+}
+
+#[tauri::command]
+fn get_overlay_message(app_handle: tauri::AppHandle) -> String {
+    get_app_file_path(&app_handle, "savedPreferences.json")
+        .and_then(|path| read_json_map(&path))
+        .map(|prefs| overlay_message::message_from(&prefs))
+        .unwrap_or_else(|_| overlay_message::DEFAULT.to_string())
+}
+
+#[tauri::command]
+fn default_overlay_message() -> String {
+    overlay_message::DEFAULT.to_string()
+}
+
+#[tauri::command]
+fn set_overlay_message(message: String, app_handle: tauri::AppHandle) -> Result<String, String> {
+    let clean = overlay_message::check(&message)?;
+    store_preference(overlay_message::KEY.to_string(), Value::String(clean.clone()), app_handle)?;
+    Ok(clean)
 }
 
 #[tauri::command]
@@ -4055,6 +4076,9 @@ fn main() {
             close_flagged_app,
             overlay_wait_left,
             get_overlay_timeout,
+            get_overlay_message,
+            set_overlay_message,
+            default_overlay_message,
             get_flagged_picture,
             turn_off_screen_protection,
             account::get_account,

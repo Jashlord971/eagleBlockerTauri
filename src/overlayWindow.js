@@ -5,11 +5,25 @@ let appInfo;
 document.addEventListener('DOMContentLoaded', async () => {
     initializeCloseButton();
     setUpAppInfo();
+    showOverlayMessage();
     showFlaggedPicture();
     hideElement('hidden');
     await initializeRemoveExtensionsButton();
     await startActionCountdown();
 });
+
+async function showOverlayMessage(){
+    const element = document.getElementById('overlayMessage');
+    if(!element){
+        return;
+    }
+    try{
+        element.textContent = await invoke('get_overlay_message');
+    }
+    catch(error){
+        element.textContent = '';
+    }
+}
 
 function hasVisibleAction(){
     return ['closeBtn', 'removeExtBtn', 'altButton'].some(id => {
