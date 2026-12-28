@@ -1891,6 +1891,8 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
         let mut running_snapshot: HashSet<String> = HashSet::new();
         let mut title_flagged_snapshot = false;
         let mut block_unsupported_browsers = false;
+        let mut tamper_on = is_settings_protection_on;
+        let mut content_on = is_settings_protection_on;
         let mut protection_on = is_settings_protection_on;
         let mut usage_tracker = get_app_file_path(&app_clone, "appUsage.json")
             .and_then(|path| read_json_map(&path))
@@ -1906,7 +1908,7 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
                 break;
             }
 
-            if protection_on && last_sync.elapsed() >= sync_interval {
+            if tamper_on && last_sync.elapsed() >= sync_interval {
                 if let Err(e) = perform_sync_recovery(&app_clone) {
                     eprintln!("protection thread: sync/recovery failed: {}", e);
                 }
@@ -1918,7 +1920,9 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
                     .and_then(|path| read_preferences_file(&path))
                     .unwrap_or_default();
                 block_unsupported_browsers = requires_supported_browser(&prefs);
-                protection_on = protection_is_on(&prefs);
+                tamper_on = tamper_protection_on(&prefs);
+                content_on = content_protection_on(&prefs);
+                protection_on = tamper_on || content_on;
                 last_dns_pref_refresh = std::time::Instant::now();
             }
 
@@ -1927,7 +1931,7 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
                 continue;
             }
 
-            if protection_on && last_title_refresh.elapsed() >= title_refresh_interval {
+            if tamper_on && last_title_refresh.elapsed() >= title_refresh_interval {
                 title_flagged_snapshot = check_active_window_for_flags().unwrap_or(false);
                 last_title_refresh = std::time::Instant::now();
             }
@@ -1947,7 +1951,7 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
             let mut has_flagged = false;
 
             let block_data_snapshot = load_block_data(&app_clone).unwrap_or_default();
-            let reached_app_limit = if protection_on {
+            let reached_app_limit = if content_on {
                 usage_tracker.tick(app_rules::today(), std::time::Instant::now(), &app_rules::limits(&block_data_snapshot), &running_snapshot)
             } else {
                 None
@@ -1971,35 +1975,35 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
             }
 
             if !has_flagged {
-                if protection_on {
+                if content_on {
                     has_flagged = keep_pinned_flag(&app_clone, &running_snapshot);
                 }
 
-                if !has_flagged && protection_on {
+                if !has_flagged && tamper_on {
                     has_flagged = flag_protected_apps(app_clone.clone(), running_snapshot.clone()).unwrap_or(false);
                 }
 
-                if !has_flagged && protection_on {
+                if !has_flagged && content_on {
                     has_flagged = flag_blocked_apps(app_clone.clone(), running_snapshot.clone()).unwrap_or(false);
                 }
 
-                if !has_flagged && protection_on {
+                if !has_flagged && content_on {
                     has_flagged = flag_app_limit(&app_clone, reached_app_limit.clone());
                 }
 
-                if !has_flagged && protection_on {
+                if !has_flagged && content_on {
                     has_flagged = flag_bypass_tools(app_clone.clone(), running_snapshot.clone()).unwrap_or(false);
                 }
 
-                if !has_flagged && protection_on {
+                if !has_flagged && content_on {
                     has_flagged = flag_tor_listener(app_clone.clone()).unwrap_or(false);
                 }
 
-                if !has_flagged && protection_on {
+                if !has_flagged && content_on {
                     has_flagged = flag_system_proxy(app_clone.clone()).unwrap_or(false);
                 }
 
-                if !has_flagged && protection_on {
+                if !has_flagged && content_on {
                     has_flagged = flag_vpn_adapters(app_clone.clone()).unwrap_or(false);
                 }
 
@@ -2007,7 +2011,7 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
                     has_flagged = flag_proxies_and_dns_bypassers(app_clone.clone(), running_snapshot.clone()).unwrap_or(false);
                 }
 
-                if !has_flagged && protection_on && is_supported_browser_running(running_snapshot.clone()).unwrap_or(false) {
+                if !has_flagged && content_on && is_supported_browser_running(running_snapshot.clone()).unwrap_or(false) {
                     has_flagged = flag_vpn_proxy(app_clone.clone(), running_snapshot.clone()).unwrap_or(false);
                 }
             }
@@ -2150,6 +2154,14 @@ fn turn_off_screen_protection(app_handle: tauri::AppHandle) -> Result<(), String
 
 fn protection_is_on(prefs: &Map<String, Value>) -> bool {
     prefs.get("blockSettingsSwitch").and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn tamper_protection_on(prefs: &Map<String, Value>) -> bool {
+    protection_is_on(prefs)
+}
+
+fn content_protection_on(prefs: &Map<String, Value>) -> bool {
+    protection_is_on(prefs)
 }
 
 fn extract_vpn_extension(manifest: &serde_json::Value, manifest_text: &str, manifest_path: &PathBuf, browser_name: &str) -> Option<serde_json::Value> {
@@ -5026,6 +5038,17 @@ mod tests {
         assert_eq!(policy(&registry, r"Google\Chrome", "DnsOverHttpsMode"), None);
         assert!(registry.is_empty());
         assert!(fake_cmd(&secure_dns_restore_command(root), &mut registry));
+    }
+
+    #[test]
+    fn both_kinds_of_protection_still_follow_the_one_switch() {
+        for on in [true, false] {
+            let prefs = json!({ "blockSettingsSwitch": on }).as_object().unwrap().clone();
+            assert_eq!(tamper_protection_on(&prefs), on);
+            assert_eq!(content_protection_on(&prefs), on);
+        }
+        assert!(!tamper_protection_on(&Map::new()));
+        assert!(!content_protection_on(&Map::new()));
     }
 
     #[test]
