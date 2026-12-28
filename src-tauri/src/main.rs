@@ -347,6 +347,7 @@ fn settings_for_damaged_file(path: &PathBuf) -> Map<String, Value> {
     let mut map = Map::new();
     if path.file_name().and_then(|n| n.to_str()) == Some("savedPreferences.json") {
         map.insert("blockSettingsSwitch".to_string(), Value::Bool(true));
+        map.insert(WATCHDOG_KEY.to_string(), Value::Bool(true));
     }
     map
 }
@@ -912,6 +913,56 @@ fn recorded_servers(before: Option<&Value>, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn startup_setup_command(exe_quoted: &str) -> String {
+    format!(
+        r#"schtasks /Create /F /SC ONLOGON /TN "{name}" /TR {tr} && reg add "{runkey}" /v "{valname}" /t REG_SZ /d {tr} /f && icacls "{hosts}" /reset"#,
+        name = TASK_NAME,
+        tr = exe_quoted,
+        runkey = RUN_KEY_ALL_USERS,
+        valname = RUN_VALUE_NAME,
+        hosts = HOSTS_PATH
+    )
+}
+
+fn watchdog_on_command(setup: String, service_action: Option<(String, String)>) -> String {
+    match service_action {
+        Some((file, argument)) => format!(r#"{setup} && "{file}" {argument}"#),
+        None => setup,
+    }
+}
+
+fn watchdog_off_command(cleanup: Option<String>, remove_service_exe: Option<&str>) -> Option<String> {
+    let remove = remove_service_exe.map(|exe| format!(r#""{exe}" --remove-service"#));
+    match (cleanup, remove) {
+        (Some(cleanup), Some(remove)) => Some(format!("{cleanup} && {remove}")),
+        (cleanup, remove) => cleanup.or(remove),
+    }
+}
+
+fn content_may_turn_on(prefs: &Map<String, Value>, dev_build: bool) -> bool {
+    dev_build || watchdog_is_on(prefs)
+}
+
+fn watchdog_may_turn_off(prefs: &Map<String, Value>, dev_build: bool) -> bool {
+    dev_build || !protection_is_on(prefs)
+}
+
+fn old_protection_needs_the_watchdog(prefs: &Map<String, Value>) -> bool {
+    protection_is_on(prefs) && !watchdog_is_on(prefs)
+}
+
+fn bring_old_protection_under_the_watchdog(app_handle: &tauri::AppHandle) {
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let prefs = get_preferences_path(app_handle).and_then(|path| read_preferences_file(&path)).unwrap_or_default();
+    if old_protection_needs_the_watchdog(&prefs) {
+        if let Err(e) = store_preference(WATCHDOG_KEY.to_string(), Value::Bool(true), app_handle.clone()) {
+            eprintln!("could not carry the old protection over to the watchdog: {}", e);
+        }
+    }
+}
+
 fn tor_off_command(policies: &str) -> String {
     format!(r"reg add {policies}\BraveSoftware\Brave /v TorDisabled /t REG_DWORD /d 1 /f")
 }
@@ -925,14 +976,6 @@ fn tor_policy_is_set() -> bool {
         .open_subkey(r"SOFTWARE\Policies\BraveSoftware\Brave")
         .and_then(|key| key.get_value::<u32, _>("TorDisabled"))
         .is_ok_and(|value| value == 1)
-}
-
-fn protection_off_command(cleanup: Option<String>, tor_policy_set: bool) -> Option<String> {
-    let restore = tor_policy_set.then(|| tor_restore_command(r"HKLM\SOFTWARE\Policies"));
-    match (cleanup, restore) {
-        (Some(cleanup), Some(restore)) => Some(format!("{cleanup} && {restore}")),
-        (cleanup, restore) => cleanup.or(restore),
-    }
 }
 
 fn secure_dns_restore_command(policies: &str) -> String {
@@ -1856,9 +1899,10 @@ fn flag_vpn_proxy(app_clone: tauri::AppHandle, running: HashSet<String>) -> Resu
 fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<bool, String> {
     println!("turn_on_settings_and_app_protection: invoked");
     let prefs = get_preferences_path(&app_handle).and_then(|path| read_preferences_file(&path)).unwrap_or_default();
-    let is_settings_protection_on = protection_is_on(&prefs);
-    println!("turn_on_settings_and_app_protection: blockSettingsSwitch={}", is_settings_protection_on);
-    if is_settings_protection_on {
+    let tamper_is_on = tamper_protection_on(&prefs);
+    let content_is_on = content_protection_on(&prefs);
+    println!("turn_on_settings_and_app_protection: app protection={}, content protection={}", tamper_is_on, content_is_on);
+    if content_is_on {
         start_vpn_detector_worker();
     }
 
@@ -1868,7 +1912,7 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
         return Ok(true);
     }
 
-    if !is_settings_protection_on && !requires_supported_browser(&prefs) {
+    if !tamper_is_on && !content_is_on && !requires_supported_browser(&prefs) {
         println!("turn_on_settings_and_app_protection: exiting because nothing needs checking");
         return Ok(false);
     }
@@ -1891,9 +1935,9 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
         let mut running_snapshot: HashSet<String> = HashSet::new();
         let mut title_flagged_snapshot = false;
         let mut block_unsupported_browsers = false;
-        let mut tamper_on = is_settings_protection_on;
-        let mut content_on = is_settings_protection_on;
-        let mut protection_on = is_settings_protection_on;
+        let mut tamper_on = tamper_is_on;
+        let mut content_on = content_is_on;
+        let mut protection_on = tamper_is_on || content_is_on;
         let mut usage_tracker = get_app_file_path(&app_clone, "appUsage.json")
             .and_then(|path| read_json_map(&path))
             .map(|saved| app_rules::Tracker::new(app_rules::Usage::from_map(&saved)))
@@ -2030,7 +2074,7 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
     });
 
     *guard = Some(handle);
-    if is_settings_protection_on {
+    if tamper_is_on {
         let _ = create_eagle_recurring_task();
     }
 
@@ -2157,7 +2201,7 @@ fn protection_is_on(prefs: &Map<String, Value>) -> bool {
 }
 
 fn tamper_protection_on(prefs: &Map<String, Value>) -> bool {
-    protection_is_on(prefs)
+    watchdog_is_on(prefs)
 }
 
 fn content_protection_on(prefs: &Map<String, Value>) -> bool {
@@ -2384,18 +2428,16 @@ fn stop_settings_protection_worker() {
 #[tauri::command]
 async fn stop_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<bool, String> {
     if !read_preference(SETTINGS_UNLOCKED.to_string(), app_handle.clone())? {
-        return Err("settings and app protection is locked".into());
+        return Err("content protection is locked".into());
     }
-    let cleanup = startup_cleanup_command(has_all_users_startup_entry(), has_logon_task());
-    if let Some(command) = protection_off_command(cleanup, tor_policy_is_set()) {
-        run_elevated_command(command).await?;
+    if cfg!(debug_assertions) && tor_policy_is_set() {
+        run_elevated_command(tor_restore_command(r"HKLM\SOFTWARE\Policies")).await?;
     }
     store_preference("blockSettingsSwitch".to_string(), Value::Bool(false), app_handle.clone())?;
     store_preference(SETTINGS_UNLOCKED.to_string(), Value::Bool(false), app_handle.clone())?;
     let stopped = tauri::async_runtime::spawn_blocking(|| {
         stop_vpn_detector_worker();
         stop_settings_protection_worker();
-        let _ = delete_all_eagle_tasks();
         true
     })
     .await
@@ -3526,54 +3568,15 @@ fn create_eagle_recurring_task() -> Result<bool, String> {
 
 #[tauri::command]
 async fn activate_app_and_settings_protection(app_handle: tauri::AppHandle) -> Result<bool, String> {
-    let exe = resolve_prod_exe_path()?;
-    let exe_quoted = format!(r#""{}""#, exe.replace('"', ""));
-
-    purge_old_powershell_task(TASK_NAME);
-
-    let schtasks_cmd = format!(
-        r#"schtasks /Create /F /SC ONLOGON /TN "{name}" /TR {tr}"#,
-        name = TASK_NAME,
-        tr = exe_quoted
-    );
-
-    let reg_cmd = format!(
-        r#"reg add "{runkey}" /v "{valname}" /t REG_SZ /d {tr} /f"#,
-        runkey = RUN_KEY_ALL_USERS,
-        valname = RUN_VALUE_NAME,
-        tr = exe_quoted
-    );
-
-    let combined = format!(
-        r#"{schtasks} && {reg} && icacls "{hosts}" /reset && {tor}"#,
-        schtasks = schtasks_cmd,
-        reg = reg_cmd,
-        hosts = HOSTS_PATH,
-        tor = tor_off_command(r"HKLM\SOFTWARE\Policies")
-    );
-
-    if let Err(e) = run_elevated_command(combined).await {
-        if e.to_lowercase().contains("elevation canceled") || e.to_lowercase().contains("canceled by the user") {
-            return Err("elevation-canceled-by-user".into());
-        }
-        return Err(e);
+    let prefs = get_preferences_path(&app_handle).and_then(|path| read_preferences_file(&path)).unwrap_or_default();
+    if !content_may_turn_on(&prefs, cfg!(debug_assertions)) {
+        return Err("turn on Settings and App Protection first".into());
     }
-
+    if cfg!(debug_assertions) {
+        run_elevated_command(tor_off_command(r"HKLM\SOFTWARE\Policies")).await?;
+    }
     store_preference("blockSettingsSwitch".to_string(), Value::Bool(true), app_handle.clone())?;
-    if let Ok(current) = env::current_exe() {
-        if service::protected_install_path(&current) {
-            if let Ok(Err(e)) = tauri::async_runtime::spawn_blocking(move || bring_service_up(&current)).await {
-                eprintln!("activate_app_and_settings_protection: service not started: {}", e);
-            }
-        }
-    }
-    match turn_on_settings_and_app_protection(app_handle) {
-        Ok(_) => {
-            let _= create_eagle_recurring_task();
-            Ok(true)
-        },
-        Err(e) => Err(format!("failed to turn on protection: {}", e)),
-    }
+    turn_on_settings_and_app_protection(app_handle).map_err(|e| format!("failed to turn on protection: {}", e))
 }
 
 fn delete_eagle_task_schedule(task_name: &str) -> Result<bool, String> {
@@ -3885,30 +3888,50 @@ fn bring_service_up(exe: &Path) -> Result<(), String> {
 async fn start_watchdog(app_handle: tauri::AppHandle) -> Result<bool, String> {
     let exe = env::current_exe().map_err(|e| e.to_string())?;
     if !service::protected_install_path(&exe) {
-        return Err("the Service watchdog can only be turned on from an installed copy of the app".into());
+        return Err("Settings and App Protection can only be turned on from an installed copy of the app".into());
     }
-    tauri::async_runtime::spawn_blocking(move || bring_service_up(&exe))
-        .await
-        .map_err(|e| e.to_string())??;
-    store_preference(WATCHDOG_KEY.to_string(), Value::Bool(true), app_handle)?;
+    let prod = resolve_prod_exe_path()?;
+    purge_old_powershell_task(TASK_NAME);
+    let action = service::action_for(&exe, &service::state(), &program_files_roots());
+    let setup = startup_setup_command(&format!(r#""{}""#, prod.replace('"', "")));
+    run_elevated_command(watchdog_on_command(setup, action)).await.map_err(|e| {
+        if e.to_lowercase().contains("elevation canceled") || e.to_lowercase().contains("canceled by the user") {
+            "elevation-canceled-by-user".to_string()
+        } else {
+            e
+        }
+    })?;
+    tauri::async_runtime::spawn_blocking(reload_from_service).await.map_err(|e| e.to_string())?;
+    store_preference(WATCHDOG_KEY.to_string(), Value::Bool(true), app_handle.clone())?;
+    let _ = turn_on_settings_and_app_protection(app_handle);
     Ok(true)
 }
 
 #[tauri::command]
 async fn stop_watchdog(app_handle: tauri::AppHandle) -> Result<bool, String> {
     if !read_preference(WATCHDOG_UNLOCKED.to_string(), app_handle.clone())? {
-        return Err("the Service watchdog is locked".into());
+        return Err("Settings and App Protection is locked".into());
     }
     let mut prefs_after = get_preferences_path(&app_handle).and_then(|path| read_preferences_file(&path))?;
+    if !watchdog_may_turn_off(&prefs_after, cfg!(debug_assertions)) {
+        return Err("turn off Content Protection first".into());
+    }
     prefs_after.insert(WATCHDOG_KEY.to_string(), Value::Bool(false));
-    if !service_wanted(&prefs_after) && !matches!(service::state(), service::Condition::Missing) {
-        let exe = env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().to_string();
-        tauri::async_runtime::spawn_blocking(move || run_elevated_exe(&exe, "--remove-service"))
-            .await
-            .map_err(|e| e.to_string())??;
+    let cleanup = startup_cleanup_command(has_all_users_startup_entry(), has_logon_task());
+    let exe = env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().to_string();
+    let remove_service = !service_wanted(&prefs_after) && !matches!(service::state(), service::Condition::Missing);
+    if let Some(command) = watchdog_off_command(cleanup, remove_service.then_some(exe.as_str())) {
+        run_elevated_command(command).await?;
     }
     store_preference(WATCHDOG_KEY.to_string(), Value::Bool(false), app_handle.clone())?;
-    store_preference(WATCHDOG_UNLOCKED.to_string(), Value::Bool(false), app_handle)?;
+    store_preference(WATCHDOG_UNLOCKED.to_string(), Value::Bool(false), app_handle.clone())?;
+    tauri::async_runtime::spawn_blocking(|| {
+        stop_settings_protection_worker();
+        let _ = delete_all_eagle_tasks();
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let _ = turn_on_settings_and_app_protection(app_handle);
     Ok(true)
 }
 
@@ -3979,6 +4002,7 @@ fn main() {
             let app_handle = app.app_handle();
             let app_clone = app_handle.clone();
             enable_autostart(app_clone)?;
+            bring_old_protection_under_the_watchdog(&app_handle);
             ensure_service_running(app_handle.clone());
             start_local_dns_if_on(app_handle.clone());
             start_screen_guard(app_handle.clone());
@@ -3994,7 +4018,7 @@ fn main() {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event.event() {
                 let label  = event.window().label();
                 if label == "main1" || label.starts_with(OVERLAY_LABEL) {
-                    let should_block = read_preferences_for_key(&event.window().app_handle(), "blockSettingsSwitch").unwrap_or(false);
+                    let should_block = read_preferences_for_key(&event.window().app_handle(), WATCHDOG_KEY).unwrap_or(false);
                     if should_block {
                         api.prevent_close();
                         tauri::api::dialog::message(
@@ -4365,7 +4389,9 @@ mod tests {
 
         forget(&path);
         machine.put_file(&path, "not json");
-        assert_eq!(read_json_map_on(&machine, &path).unwrap().get("blockSettingsSwitch"), Some(&json!(true)));
+        let damaged = read_json_map_on(&machine, &path).unwrap();
+        assert_eq!(damaged.get("blockSettingsSwitch"), Some(&json!(true)));
+        assert_eq!(damaged.get("watchdogService"), Some(&json!(true)));
 
         forget(&path);
     }
@@ -5040,15 +5066,78 @@ mod tests {
         assert!(fake_cmd(&secure_dns_restore_command(root), &mut registry));
     }
 
+    fn prefs_of(value: Value) -> Map<String, Value> {
+        value.as_object().unwrap().clone()
+    }
+
     #[test]
-    fn both_kinds_of_protection_still_follow_the_one_switch() {
-        for on in [true, false] {
-            let prefs = json!({ "blockSettingsSwitch": on }).as_object().unwrap().clone();
-            assert_eq!(tamper_protection_on(&prefs), on);
-            assert_eq!(content_protection_on(&prefs), on);
-        }
-        assert!(!tamper_protection_on(&Map::new()));
-        assert!(!content_protection_on(&Map::new()));
+    fn app_protection_follows_the_watchdog_and_content_protection_follows_its_own_switch() {
+        let both = prefs_of(json!({ "watchdogService": true, "blockSettingsSwitch": true }));
+        assert!(tamper_protection_on(&both) && content_protection_on(&both));
+
+        let app_only = prefs_of(json!({ "watchdogService": true }));
+        assert!(tamper_protection_on(&app_only) && !content_protection_on(&app_only));
+
+        let content_only = prefs_of(json!({ "blockSettingsSwitch": true }));
+        assert!(!tamper_protection_on(&content_only) && content_protection_on(&content_only));
+
+        assert!(!tamper_protection_on(&Map::new()) && !content_protection_on(&Map::new()));
+        assert!(!tamper_protection_on(&prefs_of(json!({ "watchdogService": "true" }))));
+    }
+
+    #[test]
+    fn content_protection_needs_the_watchdog_except_in_a_dev_build() {
+        let off = prefs_of(json!({ "blockSettingsSwitch": false }));
+        let on = prefs_of(json!({ "watchdogService": true }));
+        assert!(!content_may_turn_on(&off, false));
+        assert!(content_may_turn_on(&on, false));
+        assert!(content_may_turn_on(&off, true));
+    }
+
+    #[test]
+    fn the_watchdog_cannot_be_turned_off_while_content_protection_is_on_except_in_a_dev_build() {
+        let content = prefs_of(json!({ "watchdogService": true, "blockSettingsSwitch": true }));
+        let none = prefs_of(json!({ "watchdogService": true }));
+        assert!(!watchdog_may_turn_off(&content, false));
+        assert!(watchdog_may_turn_off(&none, false));
+        assert!(watchdog_may_turn_off(&content, true));
+    }
+
+    #[test]
+    fn old_protection_is_carried_over_to_the_watchdog_once() {
+        assert!(old_protection_needs_the_watchdog(&prefs_of(json!({ "blockSettingsSwitch": true }))));
+        assert!(old_protection_needs_the_watchdog(&prefs_of(json!({ "blockSettingsSwitch": true, "watchdogService": false }))));
+        assert!(!old_protection_needs_the_watchdog(&prefs_of(json!({ "blockSettingsSwitch": true, "watchdogService": true }))));
+        assert!(!old_protection_needs_the_watchdog(&prefs_of(json!({ "watchdogService": true }))));
+        assert!(!old_protection_needs_the_watchdog(&Map::new()));
+    }
+
+    #[test]
+    fn turning_on_app_protection_is_one_command_that_also_installs_the_service() {
+        let setup = startup_setup_command(r#""C:\Program Files\EagleBlocker\eagleblocker.exe""#);
+        assert!(setup.starts_with("schtasks /Create /F /SC ONLOGON"));
+        assert!(setup.contains("reg add") && setup.contains("icacls") && setup.contains("/reset"));
+        assert!(!setup.contains("TorDisabled"));
+
+        let without = watchdog_on_command(setup.clone(), None);
+        assert_eq!(without, setup);
+
+        let install = watchdog_on_command(setup.clone(), Some((r"C:\Program Files\EagleBlocker\eagleblocker.exe".to_string(), "--install-service".to_string())));
+        assert!(install.starts_with(&setup));
+        assert!(install.ends_with(r#" && "C:\Program Files\EagleBlocker\eagleblocker.exe" --install-service"#));
+
+        let start = watchdog_on_command(setup.clone(), Some(("sc.exe".to_string(), "start EagleBlockerService".to_string())));
+        assert!(start.ends_with(r#" && "sc.exe" start EagleBlockerService"#));
+    }
+
+    #[test]
+    fn turning_off_app_protection_is_one_command_and_only_when_there_is_something_to_undo() {
+        let exe = r"C:\Program Files\EagleBlocker\eagleblocker.exe";
+        assert_eq!(watchdog_off_command(None, None), None);
+        assert_eq!(watchdog_off_command(Some("schtasks /Delete".to_string()), None).as_deref(), Some("schtasks /Delete"));
+        assert_eq!(watchdog_off_command(None, Some(exe)).unwrap(), format!(r#""{exe}" --remove-service"#));
+        let both = watchdog_off_command(Some("schtasks /Delete".to_string()), Some(exe)).unwrap();
+        assert_eq!(both, format!(r#"schtasks /Delete && "{exe}" --remove-service"#));
     }
 
     #[test]
@@ -5078,20 +5167,6 @@ mod tests {
         assert_eq!(policy(&registry, r"BraveSoftware\Brave", "ExtensionSettings").as_deref(), Some("REG_SZ:{}"));
         assert!(fake_cmd(&tor_restore_command(r"HKCU\Fake"), &mut registry));
         assert_eq!(registry.len(), 1);
-    }
-
-    #[test]
-    fn turning_protection_off_only_asks_for_permission_when_there_is_something_to_undo() {
-        assert_eq!(protection_off_command(None, false), None);
-
-        let only_tor = protection_off_command(None, true).unwrap();
-        assert!(only_tor.contains("reg delete") && only_tor.contains("TorDisabled"));
-
-        let only_startup = protection_off_command(Some("schtasks /Delete".to_string()), false).unwrap();
-        assert_eq!(only_startup, "schtasks /Delete");
-
-        let both = protection_off_command(Some("schtasks /Delete".to_string()), true).unwrap();
-        assert!(both.starts_with("schtasks /Delete && ") && both.contains("TorDisabled"));
     }
 
     #[test]

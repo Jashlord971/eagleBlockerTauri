@@ -267,8 +267,17 @@ async function initializeSettingsAndAppProtection(){
             openConfirmationDialog(key);
         }
         else{
+            const notice = document.getElementById('contentNotice');
+            if(notice) notice.classList.add('is-hidden');
             invoke('activate_app_and_settings_protection')
-                .then(() => saveSharedPreference(key));
+                .then(() => saveSharedPreference(key))
+                .catch(error => {
+                    console.log(error);
+                    settingsAndAppProtectionSwitch.checked = false;
+                    if(notice && String(error).includes('Settings and App Protection first')){
+                        notice.classList.remove('is-hidden');
+                    }
+                });
         }
     });
 }
@@ -324,7 +333,13 @@ async function initializeWatchdog(){
 
     const turnOffWatchdog = () => invoke('stop_watchdog')
         .then(() => window.location.reload())
-        .catch(error => console.log(error));
+        .catch(error => {
+            console.log(error);
+            const notice = document.getElementById('watchdogNotice');
+            if(notice && String(error).includes('Content Protection first')){
+                notice.classList.remove('is-hidden');
+            }
+        });
 
     if(await getPreference('watchdogUnlocked')){
         showRowButton('watchdogButton', 'Remove lock', turnOffWatchdog);

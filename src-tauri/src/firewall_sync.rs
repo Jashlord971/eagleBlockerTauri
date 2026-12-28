@@ -81,6 +81,18 @@ pub fn script_for(preferences: &Map<String, Value>, adapter_dns: &[IpAddr]) -> R
     }
 }
 
+const BRAVE_POLICY_KEY: &str = r"HKLM:\SOFTWARE\Policies\BraveSoftware\Brave";
+
+pub fn tor_policy_script(disabled: bool) -> String {
+    if disabled {
+        format!(
+            "New-Item -Path '{BRAVE_POLICY_KEY}' -Force | Out-Null; New-ItemProperty -Path '{BRAVE_POLICY_KEY}' -Name TorDisabled -Value 1 -PropertyType DWord -Force | Out-Null"
+        )
+    } else {
+        format!("Remove-ItemProperty -Path '{BRAVE_POLICY_KEY}' -Name TorDisabled -ErrorAction SilentlyContinue")
+    }
+}
+
 struct Applied {
     script: String,
     at: Instant,
@@ -89,11 +101,12 @@ struct Applied {
 pub struct Syncer {
     machine: Box<dyn Machine>,
     applied: Mutex<Option<Applied>>,
+    tor_policy: Mutex<bool>,
 }
 
 impl Syncer {
     pub fn new(machine: Box<dyn Machine>) -> Syncer {
-        Syncer { machine, applied: Mutex::new(None) }
+        Syncer { machine, applied: Mutex::new(None), tor_policy: Mutex::new(false) }
     }
 
     pub fn real() -> Syncer {
@@ -106,7 +119,16 @@ impl Syncer {
 
     pub fn sync_at(&self, preferences: &Map<String, Value>, now: Instant) -> Result<bool, String> {
         let adapter_dns = if wanted_features(preferences).contains(&Feature::PlainDns) { self.machine.dns_servers() } else { Vec::new() };
-        let script = script_for(preferences, &adapter_dns)?;
+        let mut script = script_for(preferences, &adapter_dns)?;
+        let tor_wanted = wanted_features(preferences).contains(&Feature::Tor);
+        let mut tor_policy = self.tor_policy.lock().map_err(|_| "firewall state is busy".to_string())?;
+        if tor_wanted {
+            script.push('\n');
+            script.push_str(&tor_policy_script(true));
+        } else if *tor_policy {
+            script.push('\n');
+            script.push_str(&tor_policy_script(false));
+        }
         let mut applied = self.applied.lock().map_err(|_| "firewall state is busy".to_string())?;
         if let Some(last) = applied.as_ref() {
             if last.script == script && now.duration_since(last.at) < REAPPLY_EVERY {
@@ -114,14 +136,24 @@ impl Syncer {
             }
         }
         self.machine.run_script(&script)?;
+        *tor_policy = tor_wanted;
         *applied = Some(Applied { script, at: now });
         Ok(true)
     }
 
     pub fn remove(&self) -> Result<(), String> {
-        self.machine.run_script(&firewall_rules::remove_script())?;
+        let mut script = firewall_rules::remove_script();
+        let had_tor_policy = self.tor_policy.lock().map(|applied| *applied).unwrap_or(false);
+        if had_tor_policy {
+            script.push('\n');
+            script.push_str(&tor_policy_script(false));
+        }
+        self.machine.run_script(&script)?;
         if let Ok(mut applied) = self.applied.lock() {
             *applied = None;
+        }
+        if let Ok(mut tor_policy) = self.tor_policy.lock() {
+            *tor_policy = false;
         }
         Ok(())
     }
@@ -279,6 +311,53 @@ mod tests {
     fn fake(dns: &[&str]) -> (Syncer, Arc<Mutex<State>>) {
         let state = Arc::new(Mutex::new(State { dns: dns.iter().map(|text| text.parse().unwrap()).collect(), ..State::default() }));
         (Syncer::new(Box::new(FakeMachine(Arc::clone(&state)))), state)
+    }
+
+    #[test]
+    fn the_brave_tor_policy_is_written_with_the_rules_and_removed_when_protection_goes_off() {
+        let (syncer, state) = fake(&[]);
+        let now = Instant::now();
+        assert_eq!(syncer.sync_at(&on(false, true), now), Ok(true));
+        let first = state.lock().unwrap().scripts.last().cloned().unwrap();
+        assert!(first.contains("TorDisabled -Value 1 -PropertyType DWord"));
+        assert!(first.contains("HKLM:\\SOFTWARE\\Policies\\BraveSoftware\\Brave"));
+        assert_eq!(syncer.sync_at(&on(false, true), now), Ok(false));
+
+        assert_eq!(syncer.sync_at(&on(false, false), now), Ok(true));
+        let off = state.lock().unwrap().scripts.last().cloned().unwrap();
+        assert!(off.contains("Remove-ItemProperty") && off.contains("TorDisabled"));
+        assert!(!off.contains("-Value 1"));
+    }
+
+    #[test]
+    fn a_policy_set_by_someone_else_is_left_alone_when_protection_was_never_on() {
+        let (syncer, state) = fake(&[]);
+        let now = Instant::now();
+        assert_eq!(syncer.sync_at(&on(true, false), now), Ok(true));
+        assert_eq!(syncer.sync_at(&on(false, false), now), Ok(true));
+        for script in state.lock().unwrap().scripts.iter() {
+            assert!(!script.contains("TorDisabled"), "{script}");
+        }
+    }
+
+    #[test]
+    fn removing_the_rules_also_removes_a_tor_policy_this_syncer_wrote() {
+        let (syncer, state) = fake(&[]);
+        syncer.sync_at(&on(false, true), Instant::now()).unwrap();
+        syncer.remove().unwrap();
+        assert!(state.lock().unwrap().scripts.last().unwrap().contains("Remove-ItemProperty"));
+        syncer.remove().unwrap();
+        assert!(!state.lock().unwrap().scripts.last().unwrap().contains("TorDisabled"));
+    }
+
+    #[test]
+    fn a_failed_script_does_not_count_as_a_written_tor_policy() {
+        let (syncer, state) = fake(&[]);
+        state.lock().unwrap().fail = true;
+        assert!(syncer.sync_at(&on(false, true), Instant::now()).is_err());
+        state.lock().unwrap().fail = false;
+        assert_eq!(syncer.sync_at(&on(false, false), Instant::now()), Ok(true));
+        assert!(!state.lock().unwrap().scripts.last().unwrap().contains("TorDisabled"));
     }
 
     fn on(dns: bool, protection: bool) -> Map<String, Value> {
