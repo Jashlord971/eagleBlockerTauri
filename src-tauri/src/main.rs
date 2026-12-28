@@ -1711,6 +1711,7 @@ fn flag_supported_browser_with_vpn_extension(app_clone: tauri::AppHandle, runnin
         match b {
             "Chrome" => Some(("Google Chrome", "chrome.exe")),
             "Edge" => Some(("Microsoft Edge", "msedge.exe")),
+            "Brave" => Some(("Brave", "brave.exe")),
             _ => None,
         }
     };
@@ -2241,7 +2242,11 @@ fn detect_vpn_proxy_all_browsers() -> Result<Vec<serde_json::Value>, String> {
         .map(PathBuf::from)
         .ok_or("LOCALAPPDATA not found")?;
 
-    Ok([("Chrome", r"Google\Chrome\User Data"), ("Edge", r"Microsoft\Edge\User Data")]
+    Ok([
+        ("Chrome", r"Google\Chrome\User Data"),
+        ("Edge", r"Microsoft\Edge\User Data"),
+        ("Brave", r"BraveSoftware\Brave-Browser\User Data"),
+    ]
         .iter()
         .flat_map(|(browser_name, folder)| vpn_extensions_in(&RealProfileFiles, &base.join(folder), browser_name))
         .collect())
