@@ -4,11 +4,9 @@ use std::time::Duration;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde_json::{json, Map, Value};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{LocalFree, HLOCAL};
-use windows::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPT_INTEGER_BLOB};
 
 use crate::account::{self, Account, Files};
+use crate::dpapi::run_crypt;
 
 const DATABASE_URL: &str = "https://eagleblocker-for-pc-default-rtdb.firebaseio.com";
 const REFRESH_URL: &str = "https://securetoken.googleapis.com/v1/token";
@@ -196,22 +194,6 @@ impl Database for Firebase {
 }
 
 pub struct WindowsVault;
-
-fn run_crypt(input: &[u8], protect: bool) -> Result<Vec<u8>, String> {
-    let source = CRYPT_INTEGER_BLOB { cbData: input.len() as u32, pbData: input.as_ptr() as *mut u8 };
-    let mut output = CRYPT_INTEGER_BLOB::default();
-    unsafe {
-        let done = if protect {
-            CryptProtectData(&source, PCWSTR::null(), None, None, None, 0, &mut output)
-        } else {
-            CryptUnprotectData(&source, None, None, None, None, 0, &mut output)
-        };
-        done.map_err(|e| e.to_string())?;
-        let bytes = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
-        let _ = LocalFree(HLOCAL(output.pbData.cast()));
-        Ok(bytes)
-    }
-}
 
 impl Vault for WindowsVault {
     fn protect(&self, secret: &str) -> Result<String, String> {

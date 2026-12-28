@@ -15,6 +15,7 @@ mod cloud;
 mod live_sync;
 mod account_data;
 mod overview_cache;
+mod dpapi;
 #[cfg(test)]
 mod client_keys;
 mod bypass_tools;
