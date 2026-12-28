@@ -10,7 +10,7 @@
       "sourceEntries": 953393,
       "invalidLines": 0,
       "entries": 937160,
-      "bytes": 7497280
+      "bytes": 5398682
     },
     "ads": {
       "project": "The Block List Project",
@@ -20,7 +20,7 @@
       "sourceEntries": 235901,
       "invalidLines": 0,
       "entries": 145575,
-      "bytes": 1164600
+      "bytes": 886575
     },
     "malware": {
       "project": "The Block List Project",
@@ -30,7 +30,7 @@
       "sourceEntries": 2655820,
       "invalidLines": 573,
       "entries": 2443707,
-      "bytes": 19549656
+      "bytes": 13644578
     },
     "gambling": {
       "project": "The Block List Project",
@@ -40,7 +40,8 @@
       "sourceEntries": 342623,
       "invalidLines": 0,
       "entries": 342619,
-      "bytes": 2740952
+      "bytes": 2032897
     }
-  }
+  },
+  "format": "ebl2-rice-block128"
 }
