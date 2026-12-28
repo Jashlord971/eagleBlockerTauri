@@ -241,6 +241,22 @@
         </label>
     </div>
 
+    <div class="pref-row">
+        <div class="label-text">
+            <span>Overlay timeout</span>
+        </div>
+        <div class="timer-icon is-hidden" id="timer-overlayTimeout" data-description="Is undergoing a delay change. Tap the setting to see details.">⏱️</div>
+        <div class="info-icon" data-description="How long you must wait on a warning overlay before its buttons appear. Making it shorter goes through the delay, or a request to your accountability partner. Making it longer applies right away.">💡</div>
+        <select id="overlayTimeout">
+            <option value="0">0 seconds</option>
+            <option value="7000">7 seconds</option>
+            <option value="30000">30 seconds</option>
+            <option value="60000">1 minute</option>
+            <option value="300000">5 minutes</option>
+        </select>
+        <div id="overlayTimeoutNotice" class="row-notice is-hidden"></div>
+    </div>
+
 </div>
 
 <script src="mainConfig.js"></script>

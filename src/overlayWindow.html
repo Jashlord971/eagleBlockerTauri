@@ -12,17 +12,31 @@
   @keyframes spin {
     to { transform: rotate(360deg); }
   }
+  .overlay-waiting #closeBtn,
+  .overlay-waiting #removeExtBtn,
+  .overlay-waiting #altButton {
+    display: none !important;
+  }
+  #waitNotice {
+    display: none;
+    margin-top: 20px;
+    font-size: 18px;
+  }
+  .overlay-waiting #waitNotice {
+    display: block;
+  }
 </style>
 <html>
 <head>
   <meta charset="UTF-8" />
   <title>Overlay</title>
 </head>
-<body style="background: #0047AB; color: white; text-align: center; padding-top: 200px;">
+<body class="overlay-waiting" style="background: #0047AB; color: white; text-align: center; padding-top: 200px;">
 <h1>EagleBlocker Overlay</h1>
 <p id = "warning-paragraph">We have noticed that a restricted application called '<span id="appName">the application</span>' has been opened. Please click close to close both the overlay window and the given app</p>
 
 <div id = "shown">
+  <p id="waitNotice"></p>
   <button id="closeBtn">Close App and Overlay</button>
   <button id="removeExtBtn" style="display: none;">Remove VPN Extensions</button>
   <div id="loading" style="display: none; margin-top: 20px;">

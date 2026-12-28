@@ -23,6 +23,7 @@ mod dns_sinkhole;
 #[allow(dead_code)]
 mod firewall_rules;
 mod firewall_sync;
+mod overlay_guard;
 mod screen_guard;
 mod service;
 mod vpn_extensions;
@@ -74,6 +75,33 @@ static DIALOG_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 static OVERLAY_PROCESSES: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| Mutex::new(HashSet::new()));
 static SHOWN_OVERLAY: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
 static PINNED_FLAG: Lazy<Mutex<Option<(String, String, String)>>> = Lazy::new(|| Mutex::new(None));
+static OVERLAY_CLOCK: Lazy<Mutex<overlay_guard::Clock>> = Lazy::new(|| Mutex::new(overlay_guard::Clock::default()));
+static STARTED_AT: Lazy<std::time::Instant> = Lazy::new(std::time::Instant::now);
+
+fn monotonic_ms() -> u64 {
+    STARTED_AT.elapsed().as_millis() as u64
+}
+
+fn overlay_action_allowed() -> Result<(), String> {
+    OVERLAY_CLOCK.lock().map_err(|e| e.to_string())?.check(monotonic_ms())
+}
+
+fn overlay_timeout_now(app_handle: &tauri::AppHandle) -> u64 {
+    get_app_file_path(app_handle, "savedPreferences.json")
+        .and_then(|path| read_json_map(&path))
+        .map(|prefs| overlay_guard::timeout_from(&prefs))
+        .unwrap_or(overlay_guard::DEFAULT_MS)
+}
+
+#[tauri::command]
+fn get_overlay_timeout(app_handle: tauri::AppHandle) -> u64 {
+    overlay_timeout_now(&app_handle)
+}
+
+#[tauri::command]
+fn overlay_wait_left() -> u64 {
+    OVERLAY_CLOCK.lock().ok().and_then(|clock| clock.wait_left(monotonic_ms())).unwrap_or(0)
+}
 const DEBUG_PORT_VARIABLE: &str = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
 const DELAY_TIMEOUT_KEY: &str = "delayTimeOutAtTimeOfChange";
 
@@ -1633,6 +1661,7 @@ fn disconnect_vpn(window: tauri::Window) -> Result<usize, String> {
     if !is_overlay_label(window.label()) {
         return Err("only the overlay can disconnect a VPN".to_string());
     }
+    overlay_action_allowed()?;
     service::disable_vpn_adapters().map_err(|e| e.to_string())
 }
 
@@ -1647,6 +1676,7 @@ fn can_remove_vpn_extensions(window: tauri::Window) -> bool {
 
 #[tauri::command]
 async fn remove_vpn_extensions(window: tauri::Window, process_name: String) -> Result<usize, String> {
+    overlay_action_allowed()?;
     let exe = {
         let allowed = OVERLAY_PROCESSES.lock().map_err(|e| e.to_string())?;
         closable_process(window.label(), &process_name, &allowed, &own_exe_name())?
@@ -1674,6 +1704,7 @@ fn remove_system_proxy(window: tauri::Window) -> Result<bool, String> {
     if !is_overlay_label(window.label()) {
         return Err("only the overlay can remove the proxy".to_string());
     }
+    overlay_action_allowed()?;
     system_proxy::remove_proxy(&system_proxy::RealProxyRegistry)
 }
 
@@ -2194,6 +2225,7 @@ fn close_flagged_app(window: tauri::Window, app_handle: tauri::AppHandle) -> Res
     if !is_overlay_label(window.label()) {
         return Err("only the overlay can close the flagged app".to_string());
     }
+    overlay_action_allowed()?;
     let target = screen_guard::offender().unwrap_or_default();
     let tab_window = if screen_guard::supports_tab_close(&target) { screen_guard::window() } else { None };
     SCREEN_CLOSING.store(true, Ordering::SeqCst);
@@ -2543,6 +2575,7 @@ fn own_exe_name() -> String {
 
 #[tauri::command]
 fn close_app(window: tauri::Window, process_name: String) -> Result<bool, String> {
+    overlay_action_allowed()?;
     let target_exe = {
         let allowed = OVERLAY_PROCESSES.lock().map_err(|e| e.to_string())?;
         closable_process(window.label(), &process_name, &allowed, &own_exe_name())?
@@ -2627,6 +2660,9 @@ fn close_overlay_window(app_handle: tauri::AppHandle){
     }
     if let Ok(mut pinned) = PINNED_FLAG.lock() {
         *pinned = None;
+    }
+    if let Ok(mut clock) = OVERLAY_CLOCK.lock() {
+        clock.closed();
     }
     OVERLAY_OPEN.store(false, Ordering::SeqCst);
 }
@@ -3761,6 +3797,11 @@ fn show_overlay(app_handle: &tauri::AppHandle, arguments: serde_json::Value) -> 
         *pinned = Some((code.clone(), display.clone(), process.clone()));
     }
 
+    let timeout = overlay_timeout_now(app_handle);
+    if let Ok(mut clock) = OVERLAY_CLOCK.lock() {
+        clock.opened(&url, monotonic_ms(), timeout);
+    }
+
     let page_changed = match SHOWN_OVERLAY.lock() {
         Ok(mut shown) => {
             let changed = overlay_page_changed(shown.as_deref(), &url);
@@ -4179,6 +4220,8 @@ fn main() {
             get_block_data_for_block_websites,
             activate_app_and_settings_protection,
             close_flagged_app,
+            overlay_wait_left,
+            get_overlay_timeout,
             get_flagged_picture,
             turn_off_screen_protection,
             account::get_account,
