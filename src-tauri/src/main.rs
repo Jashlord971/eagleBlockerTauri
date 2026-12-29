@@ -40,6 +40,7 @@ mod overlay_guard;
 mod overlay_message;
 mod screen_guard;
 mod service;
+mod trusted_clock;
 mod vpn_extensions;
 
 use tauri::WindowEvent;
@@ -2904,8 +2905,9 @@ fn clock_moved_back(clock_now: u64, expected: u64) -> bool {
     clock_now.saturating_add(CLOCK_JUMP_TOLERANCE_MS) < expected
 }
 
-fn time_left(start: u64, delay: u64, now: u64) -> u64 {
-    start.saturating_add(delay).saturating_sub(now)
+fn clock_now() -> trusted_clock::Mark {
+    let wall_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    trusted_clock::Mark { wall_ms, ticks_ms: milliseconds_since_boot() }
 }
 
 fn shift_timer_start(prefs: &mut Map<String, Value>, setting_id: &str, by: u64) {
@@ -3005,6 +3007,7 @@ fn start_timer(setting_id: String, remaining_time: Option<u64>, target_timeout: 
 
     let mut should_persist = remaining_time.is_none();
     let mut start_ts_to_use = now_ms;
+    let mut start_ticks_to_use = milliseconds_since_boot();
 
     if let Some(rem) = remaining_time {
         if let Some(entry) = existing_entry {
@@ -3022,7 +3025,9 @@ fn start_timer(setting_id: String, remaining_time: Option<u64>, target_timeout: 
         } 
         else {
             let saved_delay = get_delay_time_out(app_handle.clone()).unwrap_or(effective_delay);
-            start_ts_to_use = now_ms.saturating_sub(saved_delay.saturating_sub(rem));
+            let begun = trusted_clock::start_at(clock_now(), saved_delay.saturating_sub(rem));
+            start_ts_to_use = begun.wall_ms;
+            start_ticks_to_use = begun.ticks_ms.unwrap_or(0);
             should_persist = true;
             println!(
                 "start_countdown_timer: resuming '{}' without existing entry; reconstructing startTimeStamp={}",
@@ -3040,6 +3045,10 @@ fn start_timer(setting_id: String, remaining_time: Option<u64>, target_timeout: 
             m.insert(
                 "startTimeStamp".to_string(),
                 serde_json::Value::Number(serde_json::Number::from(start_ts_to_use)),
+            );
+            m.insert(
+                trusted_clock::TICKS_KEY.to_string(),
+                serde_json::Value::Number(serde_json::Number::from(start_ticks_to_use)),
             );
             if let Some(tn) = target_timeout {
                 m.insert("targetTimeout".to_string(), serde_json::Value::Number(serde_json::Number::from(tn)));
@@ -3258,11 +3267,10 @@ fn get_change_status(setting_id: String, app_handle: tauri::AppHandle) -> Result
 
         if let Some(key) = matched_key {
             if let Some(entry) = timer_map.get(&key) {
-                let start_ts = entry
-                    .get("startTimeStamp")
-                    .and_then(|v| v.as_u64())
-                    .or_else(|| entry.get("startTimeStamp").and_then(|v| v.as_str()).and_then(|s| s.parse::<u64>().ok()))
-                    .unwrap_or(now_ms);
+                let start = entry
+                    .as_object()
+                    .and_then(trusted_clock::start_of)
+                    .unwrap_or(trusted_clock::Start { wall_ms: now_ms, ticks_ms: None });
 
                  let delay_ms = entry
                     .get(DELAY_TIMEOUT_KEY)
@@ -3274,8 +3282,7 @@ fn get_change_status(setting_id: String, app_handle: tauri::AppHandle) -> Result
                     })
                     .unwrap_or(current_timeout);
 
-                let end_ts = start_ts.saturating_add(delay_ms);
-                let remaining = if end_ts > now_ms { end_ts - now_ms } else { 0u64 };
+                let remaining = trusted_clock::remaining(start, delay_ms, clock_now());
 
                 let new_value = entry
                     .get("targetTimeout")
@@ -3487,8 +3494,6 @@ fn reactivate_timers(app_handle: &tauri::AppHandle) -> Result<(), String> {
     let path = get_app_file_path(app_handle, "savedPreferences.json")?;
     let prefs = read_json_map(&path)?;
 
-    let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
-
     if let Some(Value::Object(timer_map)) = prefs.get("timerInfo") {
         for (setting_id, entry_val) in timer_map.iter() {
             if let Some(entry) = entry_val.as_object() {
@@ -3510,7 +3515,8 @@ fn reactivate_timers(app_handle: &tauri::AppHandle) -> Result<(), String> {
                     continue;
                 }
 
-                let remaining = time_left(start_ts, delay_ms, now_ms);
+                let start = trusted_clock::start_of(entry).unwrap_or(trusted_clock::Start { wall_ms: start_ts, ticks_ms: None });
+                let remaining = trusted_clock::remaining(start, delay_ms, clock_now());
                 if remaining > 0 {
                     println!("reactivate_timers: restarting timer '{}' with {} ms remaining", setting_id, remaining);
 
@@ -5100,8 +5106,6 @@ mod tests {
         assert_eq!(clock_jump(0, 5_000), 0);
         assert!(clock_moved_back(day, 5 * day));
         assert!(!clock_moved_back(day, day + 1_000));
-        assert_eq!(time_left(9 * day, 3 * day, day), 11 * day);
-        assert_eq!(time_left(day, 3 * day, 5 * day), 0);
 
         let mut prefs = Map::new();
         prefs.insert("timerInfo".to_string(), json!({ "blockSettingsSwitch": { "startTimeStamp": 1_000 } }));
