@@ -19,7 +19,7 @@
     .bar > div { background: #28a745; height: 100%; width: 0; transition: width 1s linear; }
     #back { background: transparent; padding-left: 0; }
     #message { min-height: 20px; }
-    [hidden] { display: none; }
+    [hidden], #options button[hidden] { display: none; }
   </style>
 </head>
 <body>
@@ -29,6 +29,7 @@
   <button id="signInButton" hidden>Sign in with Google</button>
 
   <nav id="options">
+    <button id="accountOption" data-view="account" hidden>Account</button>
     <button data-view="partner">Add accountability partner</button>
     <button data-view="mentees">View accountability mentees</button>
     <button data-view="notifications">Notifications</button>
@@ -37,6 +38,13 @@
     <button data-view="support">Request support</button>
     <button id="logoutButton" class="danger">Logout</button>
   </nav>
+
+  <div id="view-account" hidden>
+    <section>
+      <h2>Signed in as</h2>
+      <p id="accountEmail"></p>
+    </section>
+  </div>
 
   <div id="view-pending" hidden>
     <section>

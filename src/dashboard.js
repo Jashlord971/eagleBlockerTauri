@@ -175,6 +175,7 @@ function fill(id, rows, empty) {
 const supportAddress = 'techyg971@gmail.com';
 
 const viewTitles = {
+    account: 'Account',
     pending: 'Pending changes',
     partner: 'My accountability partner',
     mentees: 'People I hold accountable',
@@ -201,7 +202,7 @@ async function showView(name) {
     });
     byId('signInButton').hidden = !needsSignIn;
     say(needsSignIn ? 'Sign in with Google to use this.' : '');
-    if (needsSignIn || !name || name === 'support') return;
+    if (needsSignIn || !name || name === 'support' || name === 'account') return;
     say('Loading...');
     await (name === 'pending' ? loadPending() : load());
     say('');
@@ -349,6 +350,10 @@ async function init() {
 
     const account = await invoke('get_account');
     signedIn = Boolean(account && account.uid);
+    if (account && account.email) {
+        byId('accountEmail').textContent = account.email;
+        byId('accountOption').hidden = false;
+    }
     const view = new URLSearchParams(window.location.search).get('view');
     if (viewTitles[view]) await run(() => showView(view));
 }
