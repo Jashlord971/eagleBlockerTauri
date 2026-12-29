@@ -273,6 +273,79 @@ async function initializeOverlayTimeout(){
     });
 }
 
+async function initializeChangeApproval(){
+    const key = 'changeApproval';
+    const codes = {ask: 0, delay: 1, partner: 2};
+    const radios = Array.from(document.querySelectorAll('input[name="changeApprovalChoice"]'));
+    const confirm = document.getElementById('changeApprovalConfirm');
+    const notice = document.getElementById('changeApprovalNotice');
+    const partnerRadio = document.getElementById('changeApprovalPartner');
+    if(radios.length === 0 || !confirm){
+        return;
+    }
+
+    const account = await invoke('get_account').catch(() => null);
+    partnerRadio.disabled = !(account && account.uid);
+    let current = await invoke('get_change_approval');
+
+    const say = text => {
+        notice.textContent = text || '';
+        notice.hidden = !text;
+    };
+    const chosen = () => radios.find(radio => radio.checked);
+    const select = value => radios.forEach(radio => {
+        radio.checked = radio.value === value;
+    });
+    const updateConfirm = () => {
+        const picked = chosen();
+        confirm.disabled = !picked || picked.value === current;
+    };
+    const refresh = async () => {
+        current = await invoke('get_change_approval');
+        select(current);
+        updateConfirm();
+    };
+
+    await refresh();
+    if(partnerRadio.disabled){
+        say('Sign in with Google to choose your accountability partner.');
+    }
+    window.__TAURI__.event.listen('preferences-updated', refresh);
+    radios.forEach(radio => radio.addEventListener('change', () => {
+        say(partnerRadio.disabled ? 'Sign in with Google to choose your accountability partner.' : '');
+        updateConfirm();
+    }));
+
+    confirm.addEventListener('click', async () => {
+        const picked = chosen();
+        if(!picked || picked.value === current){
+            return;
+        }
+        say('');
+        if(current === 'partner'){
+            const status = await invoke('get_change_status', {settingId: key}).catch(() => null);
+            select(current);
+            updateConfirm();
+            const title = status && status.isChanging ? 'Delay Status' : 'Change how changes are approved';
+            const target = status && status.isChanging ? undefined : codes[picked.value];
+            await invoke('open_dialog', {kind: 'confirm', key, displayName: '', title, target})
+                .catch(error => say(String(error)));
+            return;
+        }
+        try{
+            await invoke('set_change_approval', {value: picked.value});
+            current = picked.value;
+            updateConfirm();
+            say('Saved.');
+        }
+        catch(error){
+            select(current);
+            updateConfirm();
+            say(String(error));
+        }
+    });
+}
+
 async function initializeBlockNewInstallations(){
     const key = 'blockNewInstallations';
     const toggle = document.getElementById(key);
@@ -362,6 +435,7 @@ async function init(){
     window.__TAURI__.event.listen('timer-updated', () => window.location.reload());
     void initializeOverlayTimeout();
     void initializeBlockNewInstallations();
+    void initializeChangeApproval();
     void initializeOverlayMessage();
     initializeCancelButton(confirmBtn, progressContainer, delayTimesDialog);
 

@@ -32,6 +32,7 @@ mod dns_sinkhole;
 #[allow(dead_code)]
 mod firewall_rules;
 mod firewall_sync;
+mod change_approval;
 mod installed_apps;
 mod new_installs;
 mod overlay_guard;
@@ -2837,7 +2838,7 @@ fn handle_delay_changes(setting_id: String, value: Option<serde_json::Value>,app
     let target = value.as_ref().and_then(Value::as_u64);
     let action = actions::of(&setting_id, target).ok_or("that change is not one that can be asked for")?;
     actions::perform(&action, &mut AppEffects { app_handle: &app_handle })?;
-    if matches!(action, actions::Action::Unlock { .. } | actions::Action::TurnOff { .. }) {
+    if matches!(action, actions::Action::Unlock { .. } | actions::Action::TurnOff { .. } | actions::Action::SetApproval(_)) {
         let _ = app_handle.emit_all("preferences-updated", json!({}));
     }
 
@@ -3355,6 +3356,20 @@ fn pending_entry(setting_id: &str, status: &Value, asked_target: Option<u64>) ->
             .or_else(|| status.get("currentTimeout").and_then(Value::as_u64))
             .map_or(Value::Null, Value::from),
     }))
+}
+
+#[tauri::command]
+fn get_change_approval(app_handle: tauri::AppHandle) -> Result<String, String> {
+    let prefs = read_preferences_file(&get_preferences_path(&app_handle)?)?;
+    Ok(change_approval::choice_in(&prefs).to_string())
+}
+
+#[tauri::command]
+fn set_change_approval(value: String, app_handle: tauri::AppHandle) -> Result<(), String> {
+    let prefs = read_preferences_file(&get_preferences_path(&app_handle)?)?;
+    let signed_in = account::load(&RealMachine, &account::paths(&app_handle)?.account).is_some_and(|account| account.uid.is_some());
+    let choice = change_approval::may_set(change_approval::choice_in(&prefs), &value, signed_in)?;
+    store_preference(change_approval::KEY.to_string(), json!(choice), app_handle)
 }
 
 #[tauri::command]
@@ -4135,6 +4150,8 @@ fn main() {
             revoke_instant_delete,
             get_all_installed_apps,
             pending_changes,
+            get_change_approval,
+            set_change_approval,
             get_delay_time_out,
             request_change,
             accountability::cancel_request,

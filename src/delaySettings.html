@@ -119,7 +119,7 @@
             cursor: pointer;
         }
 
-        #confirmBtn, #overlayTimeoutConfirm {
+        #confirmBtn, #overlayTimeoutConfirm, #changeApprovalConfirm {
             background-color: #28a745; /* Regular green */
             color: white;
             cursor: pointer;
@@ -127,7 +127,7 @@
             transition: background-color 0.3s ease, opacity 0.3s ease;
         }
 
-        #confirmBtn:disabled, #overlayTimeoutConfirm:disabled {
+        #confirmBtn:disabled, #overlayTimeoutConfirm:disabled, #changeApprovalConfirm:disabled {
             background-color: #a9d6b5; /* Lighter green */
             color: white;
             cursor: not-allowed;
@@ -202,6 +202,20 @@
 
     <div class="button-group">
         <button id="overlayTimeoutConfirm" disabled>Confirm</button>
+    </div>
+</div>
+
+<div class="modal-content">
+    <h2>How changes are approved</h2>
+    <p>When you change something that needs approval, choose how it is approved. Leave it on "Ask me every time" to be asked each time. Choosing the time delay or your accountability partner skips that question. Moving away from your accountability partner needs the delay or your partner's approval.</p>
+    <div class="radio-group">
+        <label class="radio-option"><input type="radio" name="changeApprovalChoice" value="ask">Not set: ask me every time</label>
+        <label class="radio-option"><input type="radio" name="changeApprovalChoice" value="delay">Time delay</label>
+        <label class="radio-option"><input type="radio" name="changeApprovalChoice" value="partner" id="changeApprovalPartner">Accountability partner</label>
+    </div>
+    <p id="changeApprovalNotice" class="error" hidden></p>
+    <div class="button-group">
+        <button id="changeApprovalConfirm" disabled>Confirm</button>
     </div>
 </div>
 

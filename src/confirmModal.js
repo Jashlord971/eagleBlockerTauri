@@ -71,6 +71,7 @@ function configureConfirmCopy(rawSettingId, preferredName = '') {
         logout: ['Log out', 'You will be signed out once the delay has passed. Protection stays on.'],
         delayTimeOut: ['Shorten the delay', 'The shorter delay starts once the current delay has passed.'],
         overlayTimeout: ['Shorten the overlay timeout', 'The shorter timeout starts once the delay has passed.'],
+        changeApproval: ['Change how changes are approved', 'The new choice starts once the delay has passed or your partner approves it.'],
         dnsLenient: ['Request less strict DNS', 'Once the delay has passed you will be able to switch to the less strict level. Your DNS stays strict until then.'],
     };
     if (namedChanges[rawSettingId]) {
@@ -141,6 +142,17 @@ function offerChoices(signedIn){
         }
     };
 
+    const preferred = async () => {
+        if(settingId === 'changeApproval'){
+            return null;
+        }
+        const choice = await invoke('get_change_approval').catch(() => 'ask');
+        if(choice === 'delay'){
+            return 'delay';
+        }
+        return choice === 'partner' && signedIn ? 'partner' : null;
+    };
+
     if(signedIn){
         body.textContent = `${byId('confirmTitle').textContent}: do you want to wait for the time delay, or ask your accountability partner?`;
         confirmBtn.textContent = 'Time delay';
@@ -148,6 +160,11 @@ function offerChoices(signedIn){
         partnerBtn.addEventListener('click', () => choose('partner'));
     }
     confirmBtn.addEventListener('click', () => choose('delay'));
+    void preferred().then(method => {
+        if(method){
+            void choose(method);
+        }
+    });
 }
 
 function showWaiting(){

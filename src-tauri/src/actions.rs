@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use crate::{app_rules, approval, overlay_guard, site_rules};
+use crate::{app_rules, approval, change_approval, overlay_guard, site_rules};
 
 const OVERLAY_SWITCH: &str = "overlayRestrictedContent";
 
@@ -31,6 +31,7 @@ pub enum Action {
     ShortenOverlayTimeout(u64),
     Unlock { flag: &'static str, wording: &'static str },
     TurnOff { key: &'static str, wording: &'static str },
+    SetApproval(&'static str),
     Allow { list: &'static str, item: String, wording: &'static str },
     LogOut,
 }
@@ -60,6 +61,12 @@ pub fn of(setting_id: &str, target: Option<u64>) -> Option<Action> {
         return target
             .filter(|ms| overlay_guard::option_of(&Value::from(*ms)).is_some())
             .map(Action::ShortenOverlayTimeout);
+    }
+    if setting_id == change_approval::KEY {
+        return target
+            .and_then(change_approval::choice_of)
+            .filter(|choice| *choice != change_approval::PARTNER)
+            .map(Action::SetApproval);
     }
     if target.is_some() {
         return None;
@@ -95,6 +102,7 @@ impl Action {
             Action::ShortenOverlayTimeout(ms) => steps(overlay_guard::change_steps(Value::from(*ms))),
             Action::Unlock { flag, .. } => vec![Write::Preference(flag, Value::Bool(true))],
             Action::TurnOff { key, .. } => vec![Write::Preference(key, Value::Bool(false))],
+            Action::SetApproval(choice) => vec![Write::Preference(change_approval::KEY, Value::from(*choice))],
             Action::Allow { list, item, .. } => vec![Write::Allow(list, item.clone())],
             Action::LogOut => vec![Write::SignOut],
         }
@@ -107,6 +115,8 @@ impl Action {
             Action::ShortenOverlayTimeout(ms) => format!("shorten the overlay timeout to {}", duration(*ms)),
             Action::Unlock { wording, .. } => wording.to_string(),
             Action::TurnOff { wording, .. } => wording.to_string(),
+            Action::SetApproval(change_approval::DELAY) => "change how changes are approved to the time delay".to_string(),
+            Action::SetApproval(_) => "change how changes are approved to asking you every time".to_string(),
             Action::Allow { item, wording, .. } => format!("{wording} {item}"),
             Action::LogOut => "log out".to_string(),
         }
@@ -187,6 +197,8 @@ mod tests {
             ("screenCaptureProtection", None, "turn off screen protection", 1),
             ("overlayRestrictedContent", None, "turn off the restricted content overlay", 1),
             ("blockNewInstallations", None, "turn off blocking of new installations", 1),
+            ("changeApproval", Some(1), "change how changes are approved to the time delay", 1),
+            ("changeApproval", Some(0), "change how changes are approved to asking you every time", 1),
             ("allowedForUnblockWebsites-->a.com", None, "unblock the website a.com", 1),
             ("allowedForUnblockApps-->game.exe", None, "unblock the app game.exe", 1),
             ("whitelistedWebsites-->a.com", None, "whitelist the website a.com", 1),
