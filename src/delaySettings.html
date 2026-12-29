@@ -63,7 +63,7 @@
             cursor: pointer;
         }
 
-        #confirmBtn {
+        #confirmBtn, #overlayTimeoutConfirm {
             background-color: #28a745; /* Regular green */
             color: white;
             cursor: pointer;
@@ -71,7 +71,7 @@
             transition: background-color 0.3s ease, opacity 0.3s ease;
         }
 
-        #confirmBtn:disabled {
+        #confirmBtn:disabled, #overlayTimeoutConfirm:disabled {
             background-color: #a9d6b5; /* Lighter green */
             color: white;
             cursor: not-allowed;
@@ -133,14 +133,18 @@
 <div class="modal-content">
     <h2>Overlay timeout</h2>
     <p>How long you must wait on a warning overlay before its buttons appear. Making it shorter goes through the delay, or your accountability partner.</p>
-    <select id="overlayTimeout">
-        <option value="0">0 seconds</option>
-        <option value="7000">7 seconds</option>
-        <option value="30000">30 seconds</option>
-        <option value="60000">1 minute</option>
-        <option value="300000">5 minutes</option>
-    </select>
+    <div class="radio-group" id="overlayTimeout">
+        <label class="radio-option"><input type="radio" name="overlayTimeoutChoice" value="0">0 seconds</label>
+        <label class="radio-option"><input type="radio" name="overlayTimeoutChoice" value="7000">7 seconds</label>
+        <label class="radio-option"><input type="radio" name="overlayTimeoutChoice" value="30000">30 seconds</label>
+        <label class="radio-option"><input type="radio" name="overlayTimeoutChoice" value="60000">1 minute</label>
+        <label class="radio-option"><input type="radio" name="overlayTimeoutChoice" value="300000">5 minutes</label>
+    </div>
     <p id="overlayTimeoutNotice" hidden></p>
+
+    <div class="button-group">
+        <button id="overlayTimeoutConfirm" disabled>Confirm</button>
+    </div>
 </div>
 
 <div class="modal-content">

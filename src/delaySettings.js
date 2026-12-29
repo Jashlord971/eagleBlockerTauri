@@ -161,23 +161,37 @@ function showProgressBar(timeRemaining, currentTimeout){
 
 async function initializeOverlayTimeout(){
     const key = 'overlayTimeout';
-    const select = document.getElementById(key);
+    const radios = Array.from(document.querySelectorAll('input[name="overlayTimeoutChoice"]'));
+    const confirm = document.getElementById('overlayTimeoutConfirm');
     const notice = document.getElementById('overlayTimeoutNotice');
-    if(!select){
+    if(radios.length === 0 || !confirm){
         return;
     }
 
     let current = await invoke('get_overlay_timeout');
-    select.value = String(current);
 
     const say = text => {
         notice.textContent = text || '';
         notice.hidden = !text;
     };
 
+    const chosen = () => radios.find(radio => radio.checked);
+
+    const select = value => {
+        radios.forEach(radio => {
+            radio.checked = radio.value === String(value);
+        });
+    };
+
+    const updateConfirm = () => {
+        const picked = chosen();
+        confirm.disabled = !picked || Number(picked.value) === current;
+    };
+
     const refresh = async () => {
         current = await invoke('get_overlay_timeout');
-        select.value = String(current);
+        select(current);
+        updateConfirm();
         const status = await invoke('get_change_status', {settingId: key}).catch(() => null);
         if(status && status.isChanging){
             say('A change to this setting is waiting on its delay or approval. Pick a value to see its status.');
@@ -190,15 +204,25 @@ async function initializeOverlayTimeout(){
     await refresh();
     window.__TAURI__.event.listen('preferences-updated', refresh);
 
-    select.addEventListener('change', async () => {
-        const target = Number(select.value);
+    radios.forEach(radio => radio.addEventListener('change', () => {
+        say('');
+        updateConfirm();
+    }));
+
+    confirm.addEventListener('click', async () => {
+        const picked = chosen();
+        if(!picked){
+            return;
+        }
+        const target = Number(picked.value);
         say('');
         if(target === current){
             return;
         }
         const status = await invoke('get_change_status', {settingId: key}).catch(() => null);
         if(status && status.isChanging){
-            select.value = String(current);
+            select(current);
+            updateConfirm();
             openStatus();
             return;
         }
@@ -206,15 +230,18 @@ async function initializeOverlayTimeout(){
             try{
                 await invoke('save_preference', {key, value: target});
                 current = target;
+                updateConfirm();
             }
             catch(error){
                 console.log(error);
-                select.value = String(current);
+                select(current);
+                updateConfirm();
                 say('That change could not be saved.');
             }
             return;
         }
-        select.value = String(current);
+        select(current);
+        updateConfirm();
         try{
             await invoke('open_dialog', {kind: 'confirm', key, displayName: '', title: 'Shorten the overlay timeout', target});
         }
