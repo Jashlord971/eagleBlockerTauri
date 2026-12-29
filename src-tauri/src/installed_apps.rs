@@ -330,7 +330,7 @@ fn icon_for(exe: &str) -> Option<String> {
     icon
 }
 
-pub fn list() -> Vec<InstalledApp> {
+pub fn names() -> Vec<InstalledApp> {
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 
     let initialised = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
@@ -338,7 +338,11 @@ pub fn list() -> Vec<InstalledApp> {
     if initialised {
         unsafe { CoUninitialize() };
     }
-    let mut apps = pick_apps(shortcuts);
+    pick_apps(shortcuts)
+}
+
+pub fn list() -> Vec<InstalledApp> {
+    let mut apps = names();
     for app in apps.iter_mut() {
         app.icon = icon_for(&app.path);
     }

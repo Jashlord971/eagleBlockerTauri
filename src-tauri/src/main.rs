@@ -33,6 +33,7 @@ mod dns_sinkhole;
 mod firewall_rules;
 mod firewall_sync;
 mod installed_apps;
+mod new_installs;
 mod overlay_guard;
 mod overlay_message;
 mod screen_guard;
@@ -341,7 +342,7 @@ fn apply_preference(preferences: &mut Map<String, Value>, key: &str, value: Valu
 
 fn ui_may_save(current_delay: u64, key: &str, value: &Value) -> bool {
     match key {
-        "enableProtectiveDNS" | "enforceSafeSearch" | "blockSettingsSwitch" | "overlayRestrictedContent" | WATCHDOG_KEY | SCREEN_KEY => {
+        "enableProtectiveDNS" | "enforceSafeSearch" | "blockSettingsSwitch" | "overlayRestrictedContent" | new_installs::SWITCH | WATCHDOG_KEY | SCREEN_KEY => {
             *value == Value::Bool(true)
         }
         DELAY_SETTINGS => value.as_u64().is_some_and(|delay| delay > current_delay),
@@ -2426,6 +2427,28 @@ fn detect_vpn_proxy_all_browsers() -> Result<Vec<serde_json::Value>, String> {
         .collect())
 }
 
+const NEW_INSTALL_SCAN_SECS: u64 = 30;
+
+fn scan_new_installs(app_handle: &tauri::AppHandle) -> Result<(), String> {
+    let enabled = read_preferences_for_key(app_handle, new_installs::SWITCH).unwrap_or(false);
+    let installed = installed_apps::names();
+    let path = get_app_file_path(app_handle, "blockData.json")?;
+    let mut data = read_json_map(&path)?;
+    if new_installs::reconcile(enabled, &installed, &mut data) {
+        write_json_map(&path, &data)?;
+    }
+    Ok(())
+}
+
+fn watch_new_installs(app_handle: tauri::AppHandle) {
+    std::thread::spawn(move || loop {
+        if let Err(e) = scan_new_installs(&app_handle) {
+            eprintln!("new installs scan failed: {}", e);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(NEW_INSTALL_SCAN_SECS));
+    });
+}
+
 fn perform_sync_recovery(app_handle: &tauri::AppHandle) -> Result<(), String> {
     let app_handle = app_handle.clone();
     std::thread::spawn(move || {
@@ -2810,7 +2833,7 @@ fn handle_delay_changes(setting_id: String, value: Option<serde_json::Value>,app
     let target = value.as_ref().and_then(Value::as_u64);
     let action = actions::of(&setting_id, target).ok_or("that change is not one that can be asked for")?;
     actions::perform(&action, &mut AppEffects { app_handle: &app_handle })?;
-    if matches!(action, actions::Action::Unlock { .. } | actions::Action::TurnOffOverlay) {
+    if matches!(action, actions::Action::Unlock { .. } | actions::Action::TurnOff { .. }) {
         let _ = app_handle.emit_all("preferences-updated", json!({}));
     }
 
@@ -3981,6 +4004,7 @@ fn main() {
             ensure_service_running(app_handle.clone());
             start_local_dns_if_on(app_handle.clone());
             start_screen_guard(app_handle.clone());
+            watch_new_installs(app_handle.clone());
             account::watch_device(app_handle.clone());
             live_sync::start(app_handle.clone());
             if let Err(e) = turn_on_settings_and_app_protection(app_handle.clone()) {
@@ -4478,7 +4502,7 @@ mod tests {
 
     #[test]
     fn ui_can_only_make_settings_stricter() {
-        for switch in ["enableProtectiveDNS", "enforceSafeSearch", "blockSettingsSwitch", WATCHDOG_KEY] {
+        for switch in ["enableProtectiveDNS", "enforceSafeSearch", "blockSettingsSwitch", "blockNewInstallations", WATCHDOG_KEY] {
             assert!(ui_may_save(1000, switch, &json!(true)));
             assert!(!ui_may_save(1000, switch, &json!(false)));
         }

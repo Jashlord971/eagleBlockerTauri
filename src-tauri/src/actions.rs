@@ -4,6 +4,11 @@ use crate::{app_rules, approval, overlay_guard, site_rules};
 
 const OVERLAY_SWITCH: &str = "overlayRestrictedContent";
 
+const PLAIN_SWITCHES: [(&str, &str); 2] = [
+    (OVERLAY_SWITCH, "turn off the restricted content overlay"),
+    (crate::new_installs::SWITCH, "turn off blocking of new installations"),
+];
+
 const SWITCHES: [(&str, &str, &str); 6] = [
     ("enforceSafeSearch", crate::SAFE_SEARCH_UNLOCKED, "turn off Safe Search"),
     ("enableProtectiveDNS", crate::DNS_UNLOCKED, "turn off Protective DNS"),
@@ -25,7 +30,7 @@ pub enum Action {
     ShortenDelay(u64),
     ShortenOverlayTimeout(u64),
     Unlock { flag: &'static str, wording: &'static str },
-    TurnOffOverlay,
+    TurnOff { key: &'static str, wording: &'static str },
     Allow { list: &'static str, item: String, wording: &'static str },
     LogOut,
 }
@@ -62,8 +67,8 @@ pub fn of(setting_id: &str, target: Option<u64>) -> Option<Action> {
     if setting_id == approval::LOGOUT {
         return Some(Action::LogOut);
     }
-    if setting_id == OVERLAY_SWITCH {
-        return Some(Action::TurnOffOverlay);
+    if let Some((key, wording)) = PLAIN_SWITCHES.iter().find(|(id, _)| *id == setting_id) {
+        return Some(Action::TurnOff { key, wording });
     }
     if let Some((_, flag, wording)) = SWITCHES.iter().find(|(id, _, _)| *id == setting_id) {
         return Some(Action::Unlock { flag, wording });
@@ -89,7 +94,7 @@ impl Action {
             Action::ShortenDelay(ms) => steps(crate::delay_change_steps(Value::from(*ms))),
             Action::ShortenOverlayTimeout(ms) => steps(overlay_guard::change_steps(Value::from(*ms))),
             Action::Unlock { flag, .. } => vec![Write::Preference(flag, Value::Bool(true))],
-            Action::TurnOffOverlay => vec![Write::Preference(OVERLAY_SWITCH, Value::Bool(false))],
+            Action::TurnOff { key, .. } => vec![Write::Preference(key, Value::Bool(false))],
             Action::Allow { list, item, .. } => vec![Write::Allow(list, item.clone())],
             Action::LogOut => vec![Write::SignOut],
         }
@@ -101,7 +106,7 @@ impl Action {
             Action::ShortenOverlayTimeout(0) => "shorten the overlay timeout to nothing".to_string(),
             Action::ShortenOverlayTimeout(ms) => format!("shorten the overlay timeout to {}", duration(*ms)),
             Action::Unlock { wording, .. } => wording.to_string(),
-            Action::TurnOffOverlay => "turn off the restricted content overlay".to_string(),
+            Action::TurnOff { wording, .. } => wording.to_string(),
             Action::Allow { item, wording, .. } => format!("{wording} {item}"),
             Action::LogOut => "log out".to_string(),
         }
@@ -181,6 +186,7 @@ mod tests {
             ("watchdogService", None, "turn off Settings and App Protection", 1),
             ("screenCaptureProtection", None, "turn off screen protection", 1),
             ("overlayRestrictedContent", None, "turn off the restricted content overlay", 1),
+            ("blockNewInstallations", None, "turn off blocking of new installations", 1),
             ("allowedForUnblockWebsites-->a.com", None, "unblock the website a.com", 1),
             ("allowedForUnblockApps-->game.exe", None, "unblock the app game.exe", 1),
             ("whitelistedWebsites-->a.com", None, "whitelist the website a.com", 1),

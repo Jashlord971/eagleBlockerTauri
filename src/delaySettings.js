@@ -252,6 +252,37 @@ async function initializeOverlayTimeout(){
     });
 }
 
+async function initializeBlockNewInstallations(){
+    const key = 'blockNewInstallations';
+    const toggle = document.getElementById(key);
+    if(!toggle){
+        return;
+    }
+
+    const refresh = async () => {
+        toggle.checked = await invoke('read_preference', {key});
+    };
+
+    await refresh();
+    window.__TAURI__.event.listen('preferences-updated', refresh);
+
+    toggle.addEventListener('change', async () => {
+        if(await invoke('read_preference', {key})){
+            toggle.checked = true;
+            invoke('open_dialog', {kind: 'confirm', key, displayName: '', title: 'Delay Status'})
+                .catch(error => console.error('open status failed', error));
+            return;
+        }
+        try{
+            await invoke('save_preference', {key, value: true});
+        }
+        catch(error){
+            console.log(error);
+            toggle.checked = false;
+        }
+    });
+}
+
 async function initializeOverlayMessage(){
     const box = document.getElementById('overlayMessage');
     const count = document.getElementById('overlayMessageCount');
@@ -309,6 +340,7 @@ async function init(){
     initializeConfirmButton(confirmBtn);
     window.__TAURI__.event.listen('timer-updated', () => window.location.reload());
     void initializeOverlayTimeout();
+    void initializeBlockNewInstallations();
     void initializeOverlayMessage();
     initializeCancelButton(confirmBtn, progressContainer, delayTimesDialog);
 
