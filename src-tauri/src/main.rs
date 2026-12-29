@@ -284,28 +284,8 @@ const RUN_VALUE_NAME: &str = "EagleBlocker";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_KEY_ALL_USERS: &str = r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run";
 
-fn instance_data_dir(path: PathBuf, instance: Option<String>) -> PathBuf {
-    match instance {
-        Some(name) if !name.is_empty() => {
-            let mut folder = path.into_os_string();
-            folder.push(format!(".{name}"));
-            PathBuf::from(folder)
-        }
-        _ => path,
-    }
-}
-
-fn instance_name() -> Option<String> {
-    if cfg!(feature = "multiple-instances") {
-        env::var("EAGLE_INSTANCE").ok().filter(|name| !name.is_empty())
-    } else {
-        None
-    }
-}
-
 fn data_dir(app_handle: &tauri::AppHandle) -> Result<PathBuf, String> {
-    let path = app_data_dir(&app_handle.config()).ok_or("No app data dir")?;
-    Ok(instance_data_dir(path, instance_name()))
+    app_data_dir(&app_handle.config()).ok_or_else(|| "No app data dir".to_string())
 }
 
 fn get_preferences_path(app_handle: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -464,13 +444,9 @@ fn get_from_service_with_retries(name: &str) -> Result<Option<String>, service::
     }
 }
 
-fn service_holds<'a>(name: &'a str, instance: Option<&str>, installed: impl FnOnce() -> bool) -> Option<&'a str> {
-    (instance.is_none() && service::tracks(name) && installed()).then_some(name)
-}
-
 fn service_file_name(path: &PathBuf) -> Option<&str> {
     let name = path.file_name().and_then(|n| n.to_str())?;
-    service_holds(name, instance_name().as_deref(), service::installed)
+    (service::tracks(name) && service::installed()).then_some(name)
 }
 
 trait Machine {
@@ -2508,10 +2484,7 @@ fn resolve_prod_exe_path() -> Result<String, String> {
     resolve_app_exe_path()
 }
 
-fn startup_entry_needs_writing(instance: Option<&str>, existing: Option<&str>, exe: &str, exists: impl Fn(&str) -> bool) -> bool {
-    if instance.is_some() {
-        return false;
-    }
+fn startup_entry_needs_writing(existing: Option<&str>, exe: &str, exists: impl Fn(&str) -> bool) -> bool {
     match existing {
         None => true,
         Some(value) => {
@@ -2528,7 +2501,7 @@ fn enable_autostart(app_handle: tauri::AppHandle) -> Result<bool, String> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let (key, _) = hkcu.create_subkey(RUN_KEY).map_err(|e| e.to_string())?;
     let existing = key.get_value::<String, _>(RUN_VALUE_NAME).ok();
-    if startup_entry_needs_writing(instance_name().as_deref(), existing.as_deref(), &exe, |target| Path::new(target).exists()) {
+    if startup_entry_needs_writing(existing.as_deref(), &exe, |target| Path::new(target).exists()) {
         key.set_value(RUN_VALUE_NAME, &quoted).map_err(|e| e.to_string())?;
     }
 
@@ -4028,10 +4001,8 @@ impl ProcessEnvironment for RealEnvironment {
     }
 }
 
-fn clear_debug_port_variable(environment: &dyn ProcessEnvironment, keep: bool) {
-    if !keep {
-        environment.remove_var(DEBUG_PORT_VARIABLE);
-    }
+fn clear_debug_port_variable(environment: &dyn ProcessEnvironment) {
+    environment.remove_var(DEBUG_PORT_VARIABLE);
 }
 
 fn main() {
@@ -4039,7 +4010,7 @@ fn main() {
         std::process::exit(code);
     }
 
-    clear_debug_port_variable(&RealEnvironment, cfg!(feature = "multiple-instances"));
+    clear_debug_port_variable(&RealEnvironment);
 
     let lock_addr = match get_user_specific_lock_port() {
         Ok(addr) => addr,
@@ -4052,8 +4023,7 @@ fn main() {
     println!("Using lock address: {}", lock_addr);
     
     let _lock = match TcpListener::bind(&lock_addr) {
-        Ok(l) => Some(l),
-        Err(_) if cfg!(feature = "multiple-instances") => None,
+        Ok(l) => l,
         Err(_) => {
             println!("Another instance is already running for this user; exiting.");
             return;
@@ -4860,12 +4830,12 @@ mod tests {
         let everything_exists = |_: &str| true;
         let nothing_exists = |_: &str| false;
 
-        assert!(startup_entry_needs_writing(None, None, exe, everything_exists));
-        assert!(startup_entry_needs_writing(None, Some(other), exe, nothing_exists));
-        assert!(!startup_entry_needs_writing(None, Some(other), exe, everything_exists));
-        assert!(startup_entry_needs_writing(None, Some(&format!("\"{}\"", exe)), exe, everything_exists));
-        assert!(startup_entry_needs_writing(None, Some(&format!("\"{}\"", exe.to_uppercase())), exe, everything_exists));
-        assert!(startup_entry_needs_writing(None, Some(""), exe, nothing_exists));
+        assert!(startup_entry_needs_writing(None, exe, everything_exists));
+        assert!(startup_entry_needs_writing(Some(other), exe, nothing_exists));
+        assert!(!startup_entry_needs_writing(Some(other), exe, everything_exists));
+        assert!(startup_entry_needs_writing(Some(&format!("\"{}\"", exe)), exe, everything_exists));
+        assert!(startup_entry_needs_writing(Some(&format!("\"{}\"", exe.to_uppercase())), exe, everything_exists));
+        assert!(startup_entry_needs_writing(Some(""), exe, nothing_exists));
     }
 
     #[test]
@@ -4993,21 +4963,9 @@ mod tests {
             DEBUG_PORT_VARIABLE.to_string(),
             "--remote-debugging-port=9999".to_string(),
         )])));
-        clear_debug_port_variable(&environment, true);
         assert!(environment.0.lock().unwrap().contains_key(DEBUG_PORT_VARIABLE));
-        clear_debug_port_variable(&environment, false);
+        clear_debug_port_variable(&environment);
         assert!(!environment.0.lock().unwrap().contains_key(DEBUG_PORT_VARIABLE));
-    }
-
-    #[test]
-    fn a_test_copy_never_writes_the_startup_entry() {
-        let exe = r"C:\Users\someone\build\eagleblocker.exe";
-        let everything_exists = |_: &str| true;
-        let nothing_exists = |_: &str| false;
-
-        assert!(!startup_entry_needs_writing(Some("claudetest"), None, exe, everything_exists));
-        assert!(!startup_entry_needs_writing(Some("claudetest"), Some("\"C:\\gone.exe\""), exe, nothing_exists));
-        assert!(!startup_entry_needs_writing(Some("claudetest"), Some(&format!("\"{}\"", exe)), exe, everything_exists));
     }
 
     #[test]
@@ -5150,37 +5108,6 @@ mod tests {
         shift_timer_start(&mut prefs, "blockSettingsSwitch", 4 * day);
         shift_timer_start(&mut prefs, "missing", day);
         assert_eq!(prefs["timerInfo"], json!({ "blockSettingsSwitch": { "startTimeStamp": 1_000 + 4 * day } }));
-    }
-
-    #[test]
-    fn the_service_keeps_the_files_of_the_normal_install() {
-        assert_eq!(service_holds("savedPreferences.json", None, || true), Some("savedPreferences.json"));
-        assert_eq!(service_holds("blockData.json", None, || true), Some("blockData.json"));
-    }
-
-    #[test]
-    fn a_named_instance_keeps_its_files_to_itself() {
-        assert_eq!(service_holds("savedPreferences.json", Some("devA"), || true), None);
-        assert_eq!(service_holds("blockData.json", Some("devB"), || true), None);
-    }
-
-    #[test]
-    fn files_the_service_does_not_track_or_a_missing_service_are_left_alone() {
-        assert_eq!(service_holds("account.json", None, || true), None);
-        assert_eq!(service_holds("savedPreferences.json", None, || false), None);
-    }
-
-    #[test]
-    fn a_named_instance_does_not_even_ask_whether_the_service_is_installed() {
-        assert_eq!(service_holds("savedPreferences.json", Some("devA"), || panic!("asked")), None);
-    }
-
-    #[test]
-    fn a_named_instance_gets_its_own_data_folder() {
-        let base = PathBuf::from(r"C:\data\app");
-        assert_eq!(instance_data_dir(base.clone(), None), base);
-        assert_eq!(instance_data_dir(base.clone(), Some(String::new())), base);
-        assert_eq!(instance_data_dir(base, Some("test".into())), PathBuf::from(r"C:\data\app.test"));
     }
 
     #[test]

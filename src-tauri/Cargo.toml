@@ -56,7 +56,6 @@ getrandom = "0.2"
 [features]
 # This feature is used for production builds or when a dev server is not specified, DO NOT REMOVE!!
 custom-protocol = ["tauri/custom-protocol"]
-multiple-instances = []
 
 [profile.dev.package."*"]
 opt-level = 2
