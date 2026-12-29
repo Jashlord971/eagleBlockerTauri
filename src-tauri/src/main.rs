@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod account;
+mod account_deletion;
 mod accountability;
 mod actions;
 use actions::unlock_flag;
@@ -4155,6 +4156,7 @@ fn main() {
             get_delay_time_out,
             request_change,
             accountability::cancel_request,
+            account_deletion::delete_account,
             cancel_countdown_timer,
             get_delay_change_status,
             stop_settings_and_app_protection,

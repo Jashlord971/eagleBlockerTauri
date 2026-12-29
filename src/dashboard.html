@@ -20,6 +20,12 @@
     #back { background: transparent; padding-left: 0; }
     #message { min-height: 20px; }
     [hidden], #options button[hidden] { display: none; }
+    #deleteDialog { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.7); display: flex; align-items: center; justify-content: center; }
+    #deleteDialog[hidden] { display: none; }
+    #deleteBox { background: #002f6c; border-radius: 10px; padding: 24px; max-width: 460px; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.5); }
+    #deleteBox h2 { margin-top: 0; color: #fff; }
+    #deleteBox p { color: #fff; }
+    #deleteBox button { margin-right: 8px; }
   </style>
 </head>
 <body>
@@ -38,6 +44,16 @@
     <button data-view="support">Request support</button>
     <button id="logoutButton" class="danger">Logout</button>
   </nav>
+
+  <div id="deleteDialog" hidden>
+    <div id="deleteBox" role="dialog" aria-modal="true" aria-labelledby="deleteHeading">
+      <h2 id="deleteHeading"></h2>
+      <p id="deleteText"></p>
+      <button id="deleteSettingsButton" hidden>Open Settings</button>
+      <button id="deleteConfirmButton" class="danger" hidden>Delete my account and data</button>
+      <button id="deleteCancelButton">Cancel</button>
+    </div>
+  </div>
 
   <div id="view-account" hidden>
     <section>

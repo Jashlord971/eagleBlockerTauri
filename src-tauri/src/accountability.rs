@@ -456,7 +456,7 @@ fn new_id() -> Result<String, String> {
     Ok(format!("{}{}", now_ms(), URL_SAFE_NO_PAD.encode(bytes)))
 }
 
-fn with_cloud<T>(
+pub(crate) fn with_cloud<T>(
     app_handle: &tauri::AppHandle,
     action: impl FnOnce(&dyn Database, &Me, &mut State) -> Result<T, String>,
 ) -> Result<T, String> {

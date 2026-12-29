@@ -208,6 +208,41 @@ async function showView(name) {
     say('');
 }
 
+const DELETE_NOTICE_DAYS = 15;
+
+function openDeleteDialog(heading, text, { settings, confirm }) {
+    byId('deleteHeading').textContent = heading;
+    byId('deleteText').textContent = text;
+    byId('deleteSettingsButton').hidden = !settings;
+    byId('deleteConfirmButton').hidden = !confirm;
+    byId('deleteDialog').hidden = false;
+}
+
+function closeDeleteDialog() {
+    byId('deleteDialog').hidden = true;
+}
+
+async function startDeletion() {
+    if (!signedIn) {
+        say('You are not signed in, so nothing is stored online to delete.');
+        return;
+    }
+    const delay = await invoke('get_delay_time_out');
+    if (delay !== 0) {
+        openDeleteDialog(
+            'Set the time delay to 0 first',
+            'To delete your account, the time delay must be 0 seconds. Open Settings, change the delay to 0 seconds, then come back and try again.',
+            { settings: true, confirm: false },
+        );
+        return;
+    }
+    openDeleteDialog(
+        'Delete your account and data?',
+        `You will be signed out now. Your account and everything saved online will be permanently deleted ${DELETE_NOTICE_DAYS} days from today.`,
+        { settings: false, confirm: true },
+    );
+}
+
 function capitalised(text) {
     return text.charAt(0).toUpperCase() + text.slice(1);
 }
@@ -340,7 +375,14 @@ async function init() {
         if (!byId('view-pending').hidden) void run(loadPending);
     });
     window.__TAURI__.event.listen('logout-failed', event => say(`Still signed in: ${event.payload}`));
-    wire('deleteButton', async () => say('Deleting your account is not available yet.'));
+    wire('deleteButton', startDeletion);
+    byId('deleteCancelButton').addEventListener('click', closeDeleteDialog);
+    byId('deleteSettingsButton').addEventListener('click', () => window.location.assign('delaySettings.html'));
+    wire('deleteConfirmButton', async () => {
+        const deadline = await invoke('delete_account');
+        closeDeleteDialog();
+        say(`Signed out. Your account will be deleted on ${new Date(deadline).toLocaleDateString()}.`);
+    });
     wire('supportButton', () => window.__TAURI__.shell.open(`mailto:${supportAddress}?subject=Eagle%20Blocker%20support`));
     byId('supportAddress').textContent = supportAddress;
     byId('back').addEventListener('click', () => run(() => showView(null)));
