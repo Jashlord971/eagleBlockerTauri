@@ -13,7 +13,7 @@
     "emails": {
       "$emailKey": {
         ".read": "auth != null",
-        ".write": "auth != null && auth.token.email_verified === true && $emailKey === auth.token.email.toLowerCase().replace('.', ',') && newData.val() === auth.uid"
+        ".write": "auth != null && auth.token.email_verified === true && newData.val() === auth.uid && ($emailKey === auth.token.email.toLowerCase().replace('.', ',') || (auth.token.email.toLowerCase().matches(/^[^@]+@(gmail|googlemail)\\.com$/) && $emailKey === auth.token.email.toLowerCase().replace('.', '').replace('@googlemailcom', '@gmailcom')))"
       }
     },
     "invites": {

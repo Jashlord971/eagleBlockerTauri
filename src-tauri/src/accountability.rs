@@ -80,7 +80,7 @@ pub struct Overview {
     pub notifications: Vec<Value>,
 }
 
-fn email_key(email: &str) -> Result<String, String> {
+fn checked_email(email: &str) -> Result<String, String> {
     let email = email.trim().to_lowercase();
     let valid = email.len() <= 254
         && email.split_once('@').is_some_and(|(name, domain)| !name.is_empty() && domain.contains('.'))
@@ -88,7 +88,39 @@ fn email_key(email: &str) -> Result<String, String> {
     if !valid {
         return Err("Please enter a valid email address".to_string());
     }
-    Ok(email.replace('.', ","))
+    Ok(email)
+}
+
+fn email_key(email: &str) -> Result<String, String> {
+    Ok(checked_email(email)?.replace('.', ","))
+}
+
+fn canonical_key(email: &str) -> Result<String, String> {
+    let email = checked_email(email)?;
+    let Some((local, domain)) = email.split_once('@') else {
+        return Err("Please enter a valid email address".to_string());
+    };
+    if domain != "gmail.com" && domain != "googlemail.com" {
+        return Ok(email.replace('.', ","));
+    }
+    let local = local.split('+').next().unwrap_or_default().replace('.', "");
+    if local.is_empty() {
+        return Err("Please enter a valid email address".to_string());
+    }
+    Ok(format!("{local}@gmailcom"))
+}
+
+fn find_uid(database: &dyn Database, me: &Me, email: &str) -> Result<Option<String>, String> {
+    let canonical = canonical_key(email)?;
+    let exact = email_key(email)?;
+    let keys = if canonical == exact { vec![canonical] } else { vec![canonical, exact] };
+    for key in keys {
+        let found = database.get(&format!("emails/{key}"), &me.token)?;
+        if let Some(uid) = found.as_str() {
+            return Ok(Some(uid.to_string()));
+        }
+    }
+    Ok(None)
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -128,8 +160,7 @@ pub fn invite(
     id: &str,
     now: u64,
 ) -> Result<(), String> {
-    let key = email_key(email)?;
-    if key == email_key(&me.email)? {
+    if canonical_key(email)? == canonical_key(&me.email)? {
         return Err("You cannot be your own accountability partner".to_string());
     }
     if partner_of(database, me, &me.uid)?.is_some() {
@@ -138,8 +169,7 @@ pub fn invite(
     if within(state.invite.as_ref().map(|invite| invite.at), now, RATE_LIMIT_MS) {
         return Err("You can send one partner request every 6 hours. Please try again later".to_string());
     }
-    let found = database.get(&format!("emails/{key}"), &me.token)?;
-    let partner = found.as_str().ok_or("Nobody has signed in to Eagle Blocker with that email yet")?;
+    let partner = find_uid(database, me, email)?.ok_or("Nobody has signed in to Eagle Blocker with that email yet")?;
     let mut changes = Map::new();
     changes.insert(format!("invites/{}/{partner}", me.uid), json!(true));
     changes.insert(format!("notifications/{partner}/{id}"), Value::Object(notification(me, ADD_PARTNER, true)));
@@ -313,6 +343,14 @@ pub fn sync(database: &dyn Database, me: &Me, state: &mut State, shared: &Value)
     let mut mine = Map::new();
     mine.insert(email_key(&me.email)?, json!(me.uid));
     database.update("emails", &me.token, &Value::Object(mine))?;
+    let canonical = canonical_key(&me.email)?;
+    if canonical != email_key(&me.email)? {
+        let mut normalised = Map::new();
+        normalised.insert(canonical, json!(me.uid));
+        if let Err(e) = database.update("emails", &me.token, &Value::Object(normalised)) {
+            eprintln!("the normalised email entry was not saved: {}", e);
+        }
+    }
 
     let partner = partner_of(database, me, &me.uid)?;
     let mut published = Map::new();
@@ -705,6 +743,117 @@ mod tests {
         fn refresh(&self, _: &str) -> Result<Session, String> {
             Ok(Session { id_token: "token".to_string(), refresh_token: "next".to_string() })
         }
+    }
+
+    struct RejectsNormalisedEmails(FakeDatabase);
+
+    impl Database for RejectsNormalisedEmails {
+        fn get(&self, path: &str, token: &str) -> Result<Value, String> {
+            self.0.get(path, token)
+        }
+
+        fn update(&self, path: &str, token: &str, changes: &Value) -> Result<(), String> {
+            if changes.to_string().contains("@gmailcom") {
+                return Err("the database could not be written".to_string());
+            }
+            self.0.update(path, token, changes)
+        }
+
+        fn refresh(&self, token: &str) -> Result<Session, String> {
+            self.0.refresh(token)
+        }
+    }
+
+    fn gmail_user(uid: &str, email: &str) -> Me {
+        Me { uid: uid.to_string(), email: email.to_string(), token: "token".to_string() }
+    }
+
+    #[test]
+    fn gmail_addresses_are_matched_whatever_the_dots_tags_and_case() {
+        for typed in [
+            "jashmond@gmail.com",
+            "jash.mond@gmail.com",
+            "J.A.S.H.Mond@Gmail.com",
+            "jash.mond+anything@gmail.com",
+            " jashmond@googlemail.com ",
+        ] {
+            assert_eq!(canonical_key(typed).unwrap(), "jashmond@gmailcom", "{typed}");
+        }
+    }
+
+    #[test]
+    fn other_addresses_keep_their_dots_and_tags() {
+        assert_eq!(canonical_key("Pat.Lee@Example.com").unwrap(), "pat,lee@example,com");
+        assert_ne!(canonical_key("pat.lee@example.com").unwrap(), canonical_key("patlee@example.com").unwrap());
+        assert_ne!(canonical_key("pat+a@example.com").unwrap(), canonical_key("pat@example.com").unwrap());
+    }
+
+    #[test]
+    fn a_gmail_address_with_nothing_before_the_tag_is_refused() {
+        for bad in ["+tag@gmail.com", "...@gmail.com", "@gmail.com", "a@gmail"] {
+            assert!(canonical_key(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_partner_is_found_by_any_spelling_of_their_gmail_address() {
+        let database = FakeDatabase::with(json!({ "emails": { "jashmond@gmailcom": "jash" } }));
+        let mut mine = state("sam");
+        invite(&database, &me("sam"), &mut mine, "Jash.Mond+test@googlemail.com", "n1", 0).unwrap();
+        assert_eq!(database.at("invites/sam/jash"), json!(true));
+    }
+
+    #[test]
+    fn a_partner_saved_before_normalising_is_still_found_by_their_exact_address() {
+        let database = FakeDatabase::with(json!({ "emails": { "jash,mond@gmail,com": "jash" } }));
+        let mut mine = state("sam");
+        invite(&database, &me("sam"), &mut mine, "jash.mond@gmail.com", "n1", 0).unwrap();
+        assert_eq!(database.at("invites/sam/jash"), json!(true));
+    }
+
+    #[test]
+    fn nobody_is_found_for_an_address_that_was_never_registered() {
+        let database = FakeDatabase::with(json!({ "emails": { "jashmond@gmailcom": "jash" } }));
+        let error = invite(&database, &me("sam"), &mut state("sam"), "someone.else@gmail.com", "n1", 0).unwrap_err();
+        assert!(error.contains("Nobody has signed in"));
+    }
+
+    #[test]
+    fn another_spelling_of_your_own_address_is_still_you() {
+        let database = FakeDatabase::with(json!({ "emails": { "jashmond@gmailcom": "jash" } }));
+        let me = gmail_user("jash", "jash.mond@gmail.com");
+        for typed in ["jashmond@gmail.com", "jash.mond+x@gmail.com", "JASHMOND@googlemail.com"] {
+            let error = invite(&database, &me, &mut state("jash"), typed, "n1", 0).unwrap_err();
+            assert!(error.contains("your own"), "{typed}");
+        }
+    }
+
+    #[test]
+    fn signing_in_saves_both_the_exact_and_the_normalised_entry() {
+        let database = FakeDatabase::default();
+        let me = gmail_user("jash", "Jash.Mond@gmail.com");
+        sync(&database, &me, &mut state("jash"), &json!({})).unwrap();
+        assert_eq!(database.at("emails/jash,mond@gmail,com"), json!("jash"));
+        assert_eq!(database.at("emails/jashmond@gmailcom"), json!("jash"));
+    }
+
+    #[test]
+    fn signing_in_still_works_while_the_rules_refuse_the_normalised_entry() {
+        let database = RejectsNormalisedEmails(FakeDatabase::default());
+        let me = gmail_user("jash", "jash.mond@gmail.com");
+        sync(&database, &me, &mut state("jash"), &json!({})).unwrap();
+        assert_eq!(database.0.at("emails/jash,mond@gmail,com"), json!("jash"));
+        assert_eq!(database.0.at("emails/jashmond@gmailcom"), Value::Null);
+    }
+
+    #[test]
+    fn people_are_still_found_by_their_exact_address_while_the_rules_refuse_the_normalised_entry() {
+        let database = RejectsNormalisedEmails(FakeDatabase::default());
+        sync(&database, &gmail_user("jash", "jash.mond@gmail.com"), &mut state("jash"), &json!({})).unwrap();
+        let mut mine = state("sam");
+        invite(&database, &me("sam"), &mut mine, "jash.mond@gmail.com", "n1", 0).unwrap();
+        assert_eq!(database.0.at("invites/sam/jash"), json!(true));
+        assert!(invite(&database, &me("sam"), &mut state("sam"), "jashmond@gmail.com", "n2", 0).is_err());
     }
 
     fn me(name: &str) -> Me {

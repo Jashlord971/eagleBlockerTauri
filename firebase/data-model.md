@@ -24,7 +24,7 @@ flowchart LR
       "pendingChanges": [ { "settingId": "", "waitingFor": "delay | partner", "startedAt": 0, "endsAt": 0, "target": 0 } ]
     }
   },
-  "emails": { "<email with . as ,>": "<uid>" },
+  "emails": { "<email with . as ,>": "<uid>", "<gmail address without dots, + tag or googlemail, with @gmailcom>": "<uid>" },
   "invites": { "<menteeUid>": { "<partnerUid>": true } },
   "partnerships": { "<menteeUid>": { "partnerUid": "", "partnerEmail": "" } },
   "mentees": { "<partnerUid>": { "<menteeUid>": "<email>" } },
