@@ -462,9 +462,13 @@ fn get_from_service_with_retries(name: &str) -> Result<Option<String>, service::
     }
 }
 
+fn service_holds<'a>(name: &'a str, instance: Option<&str>, installed: impl FnOnce() -> bool) -> Option<&'a str> {
+    (instance.is_none() && service::tracks(name) && installed()).then_some(name)
+}
+
 fn service_file_name(path: &PathBuf) -> Option<&str> {
     let name = path.file_name().and_then(|n| n.to_str())?;
-    (service::tracks(name) && service::installed()).then_some(name)
+    service_holds(name, instance_name().as_deref(), service::installed)
 }
 
 trait Machine {
@@ -5127,6 +5131,29 @@ mod tests {
         shift_timer_start(&mut prefs, "blockSettingsSwitch", 4 * day);
         shift_timer_start(&mut prefs, "missing", day);
         assert_eq!(prefs["timerInfo"], json!({ "blockSettingsSwitch": { "startTimeStamp": 1_000 + 4 * day } }));
+    }
+
+    #[test]
+    fn the_service_keeps_the_files_of_the_normal_install() {
+        assert_eq!(service_holds("savedPreferences.json", None, || true), Some("savedPreferences.json"));
+        assert_eq!(service_holds("blockData.json", None, || true), Some("blockData.json"));
+    }
+
+    #[test]
+    fn a_named_instance_keeps_its_files_to_itself() {
+        assert_eq!(service_holds("savedPreferences.json", Some("devA"), || true), None);
+        assert_eq!(service_holds("blockData.json", Some("devB"), || true), None);
+    }
+
+    #[test]
+    fn files_the_service_does_not_track_or_a_missing_service_are_left_alone() {
+        assert_eq!(service_holds("account.json", None, || true), None);
+        assert_eq!(service_holds("savedPreferences.json", None, || false), None);
+    }
+
+    #[test]
+    fn a_named_instance_does_not_even_ask_whether_the_service_is_installed() {
+        assert_eq!(service_holds("savedPreferences.json", Some("devA"), || panic!("asked")), None);
     }
 
     #[test]
