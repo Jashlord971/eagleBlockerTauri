@@ -1,5 +1,31 @@
 const { invoke } = window.__TAURI__.tauri;
 const settingId = 'delayTimeOut';
+const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_CUSTOM_DAYS = 1000;
+
+function customDelayProblem(text){
+    const days = parseFloat(text);
+    if(isNaN(days) || days <= 0){
+        return 'Please enter a valid custom delay in days.';
+    }
+    if(days > MAX_CUSTOM_DAYS){
+        return 'The longest custom delay is ' + MAX_CUSTOM_DAYS + ' days.';
+    }
+    return null;
+}
+
+function showDelayError(text){
+    const element = document.getElementById('delayError');
+    if(!element){
+        return;
+    }
+    element.textContent = text || '';
+    element.hidden = !text;
+}
+
+function errorText(error){
+    return error && error.message ? error.message : String(error);
+}
 
 async function validateForm() {
     return shouldDisableConfirmButton()
@@ -25,6 +51,7 @@ async function getCurrentDelayTimeout(){
 }
 
 function shouldDisableConfirmButton() {
+    showDelayError('');
     const selected = document.querySelector('input[name="delay"]:checked');
     if (!selected) {
         return Promise.resolve(true);
@@ -43,12 +70,13 @@ function shouldDisableConfirmButton() {
                 }
             }
 
-            const customDays = parseFloat(document.getElementById('customDays')['value']);
-            if (isNaN(customDays) || customDays <= 0) {
+            const typed = document.getElementById('customDays')['value'];
+            const problem = customDelayProblem(typed);
+            if (problem) {
+                showDelayError(typed.trim() === '' ? '' : problem);
                 return true;
             }
-            const millis = customDays * 24 * 60 * 60 * 1000;
-            return millis === delayTimeoutValue;
+            return Math.round(parseFloat(typed) * DAY_MS) === delayTimeoutValue;
         })
         .catch(error => {
             console.log("Encountered error while disabling confirmation button");
@@ -62,19 +90,15 @@ function getSelectedValue(selectedValues){
     if(!selectedValues){
         return null;
     }
-    const selectedValue = eval(selectedValues['value']);
-    if (selectedValue === 'custom') {
-        const customDays = document.getElementById('customDays');
-        const days = parseFloat(customDays['value']);
-        if (isNaN(days) || days <= 0) {
-            alert("Please enter a valid custom delay in days.");
-            return;
+    if(selectedValues['value'] === 'custom'){
+        const typed = document.getElementById('customDays')['value'];
+        const problem = customDelayProblem(typed);
+        if(problem){
+            throw new Error(problem);
         }
-        return days * 24 * 60 * 60 * 1000;
+        return Math.round(parseFloat(typed) * DAY_MS);
     }
-    else {
-        return parseInt(selectedValue);
-    }
+    return parseInt(eval(selectedValues['value']));
 }
 
 function initializeConfirmButton(confirmBtn){
@@ -83,31 +107,28 @@ function initializeConfirmButton(confirmBtn){
     }
 
     confirmBtn.addEventListener('click', async () => {
-        const selector = 'input[name="delay"]:checked';
-        const selectedValues = document.querySelector(selector);
-        const selectedValue = getSelectedValue(selectedValues);
-
-        return getCurrentDelayTimeout()
-            .then(delayTimeoutValue => {
-                if(selectedValue === delayTimeoutValue){
-                    return;
-                }
-                if (selectedValue > delayTimeoutValue) {
-                    setDelayTimeOut(selectedValue)
-                        .then(() => {
-                            confirmBtn.disabled = true;
-                            location.reload();
-                        });
-                }
-                else {
-                    openDelayDialog(Math.round(selectedValue))
-                        .catch(error => alert(String(error)));
-                }
-            })
-            .catch(error => {
-                console.log("Encountered error while disabling confirmation button");
-                console.log(error);
-            });
+        showDelayError('');
+        try{
+            const selectedValue = getSelectedValue(document.querySelector('input[name="delay"]:checked'));
+            if(selectedValue === null){
+                return;
+            }
+            const delayTimeoutValue = await getCurrentDelayTimeout();
+            if(selectedValue === delayTimeoutValue){
+                return;
+            }
+            if(selectedValue > delayTimeoutValue){
+                await setDelayTimeOut(selectedValue);
+                confirmBtn.disabled = true;
+                location.reload();
+            }
+            else{
+                await openDelayDialog(selectedValue);
+            }
+        }
+        catch(error){
+            showDelayError(errorText(error));
+        }
     });
 }
 

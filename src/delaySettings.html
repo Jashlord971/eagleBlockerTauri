@@ -40,6 +40,10 @@
             margin-right: 10px;
         }
 
+        .error {
+            color: #FFA500;
+        }
+
         .custom-input {
             margin-left: 28px;
             margin-top: 5px;
@@ -157,9 +161,11 @@
             Custom (in days)
         </label>
         <div class="custom-input" id="customInput" style="display: none;">
-            <input type="number" min="1" step="1" id="customDays" placeholder="e.g. 20"> days
+            <input type="number" min="1" max="1000" step="1" id="customDays" placeholder="e.g. 20"> days
         </div>
     </div>
+
+    <p id="delayError" class="error" hidden></p>
 
     <div class="button-group">
         <button id="waitingButton" hidden>Waiting for your partner</button>
