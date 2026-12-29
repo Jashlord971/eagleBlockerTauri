@@ -3345,6 +3345,11 @@ fn pending_entry(setting_id: &str, status: &Value, asked_target: Option<u64>) ->
         "summary": summary,
         "awaitingPartner": status.get("awaitingPartner").and_then(Value::as_bool).unwrap_or(false),
         "timeRemaining": status.get("timeRemaining").cloned().unwrap_or(Value::Null),
+        "totalDelay": status
+            .get("delayTimeOutAtTimeOfChange")
+            .and_then(Value::as_u64)
+            .or_else(|| status.get("currentTimeout").and_then(Value::as_u64))
+            .map_or(Value::Null, Value::from),
     }))
 }
 
@@ -4550,11 +4555,18 @@ mod tests {
 
     #[test]
     fn a_delay_in_progress_is_listed_with_what_it_will_do_and_the_time_left() {
-        let status = json!({ "isChanging": true, "timeRemaining": 90_000, "newValue": 3_600_000 });
+        let status = json!({ "isChanging": true, "timeRemaining": 90_000, "newValue": 3_600_000, "currentTimeout": 180_000 });
         let entry = pending_entry("delayTimeOut", &status, None).unwrap();
+        assert_eq!(entry["totalDelay"], json!(180_000));
         assert_eq!(entry["summary"], json!("shorten the delay to 1 hour"));
         assert_eq!(entry["timeRemaining"], json!(90_000));
         assert_eq!(entry["awaitingPartner"], json!(false));
+    }
+
+    #[test]
+    fn the_delay_the_change_started_under_is_preferred_for_the_total() {
+        let status = json!({ "isChanging": true, "timeRemaining": 1, "delayTimeOutAtTimeOfChange": 600_000, "currentTimeout": 180_000 });
+        assert_eq!(pending_entry("enforceSafeSearch", &status, None).unwrap()["totalDelay"], json!(600_000));
     }
 
     #[test]

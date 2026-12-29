@@ -15,6 +15,8 @@
     button:disabled { opacity: 0.6; cursor: default; }
     input { padding: 6px; width: 260px; max-width: 100%; }
     #options button { display: block; width: 100%; box-sizing: border-box; margin: 0 0 16px; padding: 20px; text-align: left; background: #002f6c; color: white; border-radius: 10px; box-shadow: 0 0 10px rgba(0,0,0,0.25); font-size: 15px; }
+    .bar { background: #ddd; height: 10px; border-radius: 5px; margin: 6px 0; overflow: hidden; }
+    .bar > div { background: #28a745; height: 100%; width: 0; transition: width 1s linear; }
     #back { background: transparent; padding-left: 0; }
     #message { min-height: 20px; }
     [hidden] { display: none; }
@@ -27,10 +29,10 @@
   <button id="signInButton" hidden>Sign in with Google</button>
 
   <nav id="options">
-    <button data-view="pending">Pending changes</button>
     <button data-view="partner">Add accountability partner</button>
     <button data-view="mentees">View accountability mentees</button>
     <button data-view="notifications">Notifications</button>
+    <button data-view="pending">Pending changes</button>
     <button id="deleteButton" class="danger">Delete account and data</button>
     <button data-view="support">Request support</button>
     <button id="logoutButton" class="danger">Logout</button>

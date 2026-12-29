@@ -191,6 +191,7 @@ function byId(id) {
 }
 
 async function showView(name) {
+    if (name !== 'pending') stopPendingClock();
     const needsSignIn = signedInViews.includes(name) && !signedIn;
     byId('options').hidden = Boolean(name);
     byId('back').hidden = !name;
@@ -210,15 +211,65 @@ function capitalised(text) {
     return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
+let pendingClock = null;
+
+function stopPendingClock() {
+    if (pendingClock) {
+        clearInterval(pendingClock);
+        pendingClock = null;
+    }
+}
+
+function clock(ms) {
+    const seconds = Math.ceil(ms / 1000);
+    const days = Math.floor(seconds / 86400);
+    const two = value => String(value).padStart(2, '0');
+    const time = `${two(Math.floor((seconds % 86400) / 3600))}:${two(Math.floor((seconds % 3600) / 60))}:${two(seconds % 60)}`;
+    return days > 0 ? `${days}d ${time}` : time;
+}
+
+function percentDone(remaining, total) {
+    if (!total) return 0;
+    return Math.min(100, Math.max(0, 100 - Math.floor((remaining / total) * 100)));
+}
+
+function updatePendingBars() {
+    let finished = false;
+    document.querySelectorAll('#pendingList li[data-end]').forEach(row => {
+        const remaining = Math.max(Number(row.dataset.end) - Date.now(), 0);
+        row.querySelector('.time-left').textContent = remaining > 0 ? clock(remaining) : 'applying now';
+        row.querySelector('.bar > div').style.width = `${percentDone(remaining, Number(row.dataset.total))}%`;
+        if (remaining <= 0) finished = true;
+    });
+    if (finished) {
+        stopPendingClock();
+        setTimeout(() => void run(loadPending), 2000);
+    }
+}
+
 function pendingRow(change) {
     const row = document.createElement('li');
     row.appendChild(element('span', capitalised(change.summary)));
-    const waiting = change.awaitingPartner
-        ? 'Waiting for your accountability partner.'
-        : change.timeRemaining > 0
-            ? `${duration(change.timeRemaining)} left on the delay.`
-            : 'The delay is over. It applies shortly.';
-    row.appendChild(element('div', waiting));
+    const cancel = button('Cancel change', async () => {
+        await invoke(change.awaitingPartner ? 'cancel_request' : 'cancel_countdown_timer', { settingId: change.settingId });
+        await loadPending();
+    }, 'danger');
+    if (change.awaitingPartner) {
+        row.appendChild(element('div', 'Waiting for your accountability partner.'));
+    } else if (change.timeRemaining > 0) {
+        row.dataset.end = String(Date.now() + change.timeRemaining);
+        row.dataset.total = String(change.totalDelay || change.timeRemaining);
+        const label = element('div', 'Time remaining: ');
+        label.appendChild(element('span', clock(change.timeRemaining), 'time-left'));
+        row.appendChild(label);
+        const bar = document.createElement('div');
+        bar.className = 'bar';
+        bar.appendChild(document.createElement('div'));
+        row.appendChild(bar);
+    } else {
+        row.appendChild(element('div', 'The delay is over. It applies shortly.'));
+    }
+    row.appendChild(cancel);
     row.appendChild(button('View details', () => openDelayedAction(change.settingId, 'Delay Status')));
     return row;
 }
@@ -235,6 +286,11 @@ async function loadPending() {
             .forEach(note => rows.push(notificationRow(note)));
     }
     fill('pendingList', rows, 'Nothing is waiting.');
+    stopPendingClock();
+    if (document.querySelector('#pendingList li[data-end]')) {
+        updatePendingBars();
+        pendingClock = setInterval(updatePendingBars, 1000);
+    }
 }
 
 function openDelayedAction(key, title) {
@@ -278,6 +334,9 @@ async function init() {
     window.__TAURI__.event.listen('accountability-updated', () => {
         if (signedIn && signedInViews.some(name => !byId(`view-${name}`).hidden)) void run(load);
         else if (!byId('view-pending').hidden) void run(loadPending);
+    });
+    window.__TAURI__.event.listen('timer-updated', () => {
+        if (!byId('view-pending').hidden) void run(loadPending);
     });
     window.__TAURI__.event.listen('logout-failed', event => say(`Still signed in: ${event.payload}`));
     wire('deleteButton', async () => say('Deleting your account is not available yet.'));
