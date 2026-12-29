@@ -494,6 +494,15 @@ pub fn waiting(app_handle: &tauri::AppHandle, setting_id: &str) -> bool {
         .is_some_and(|(uid, path)| asked_about(&load_state(&crate::RealMachine, &path, &uid), setting_id))
 }
 
+pub fn awaited(app_handle: &tauri::AppHandle) -> Vec<Change> {
+    current_uid(app_handle)
+        .ok()
+        .flatten()
+        .zip(crate::get_app_file_path(app_handle, STATE_FILE).ok())
+        .map(|(uid, path)| load_state(&crate::RealMachine, &path, &uid).changes.into_values().collect())
+        .unwrap_or_default()
+}
+
 pub fn forget(app_handle: &tauri::AppHandle, setting_id: &str) -> Result<Vec<String>, String> {
     let Some(uid) = current_uid(app_handle)? else {
         return Ok(Vec::new());

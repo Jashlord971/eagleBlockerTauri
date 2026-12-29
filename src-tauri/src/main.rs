@@ -3332,6 +3332,47 @@ fn get_change_status(setting_id: String, app_handle: tauri::AppHandle) -> Result
     Ok(payload)
 }
 
+fn pending_entry(setting_id: &str, status: &Value, asked_target: Option<u64>) -> Option<Value> {
+    if !status.get("isChanging").and_then(Value::as_bool).unwrap_or(false) {
+        return None;
+    }
+    let target = asked_target.or_else(|| status.get("newValue").and_then(Value::as_u64));
+    let summary = actions::of(setting_id, target)
+        .map(|action| action.describe())
+        .unwrap_or_else(|| setting_id.to_string());
+    Some(json!({
+        "settingId": setting_id,
+        "summary": summary,
+        "awaitingPartner": status.get("awaitingPartner").and_then(Value::as_bool).unwrap_or(false),
+        "timeRemaining": status.get("timeRemaining").cloned().unwrap_or(Value::Null),
+    }))
+}
+
+#[tauri::command]
+fn pending_changes(app_handle: tauri::AppHandle) -> Result<Vec<Value>, String> {
+    let prefs = read_json_map(&get_app_file_path(&app_handle, "savedPreferences.json")?)?;
+    let mut asked: std::collections::BTreeMap<String, Option<u64>> = accountability::awaited(&app_handle)
+        .into_iter()
+        .map(|change| (change.setting_id, change.target))
+        .collect();
+    let timers: Vec<String> = prefs
+        .get("timerInfo")
+        .and_then(Value::as_object)
+        .map(|timers| timers.keys().cloned().collect())
+        .unwrap_or_default();
+    for id in timers {
+        asked.entry(id).or_insert(None);
+    }
+    let mut pending = Vec::new();
+    for (id, target) in asked {
+        let status = get_change_status(id.clone(), app_handle.clone())?;
+        if let Some(entry) = pending_entry(&id, &status, target) {
+            pending.push(entry);
+        }
+    }
+    Ok(pending)
+}
+
 #[tauri::command]
 fn get_delay_change_status(app_handle: tauri::AppHandle) -> Result<serde_json::Value, String> {
     get_change_status(DELAY_SETTINGS.to_string(), app_handle)
@@ -4084,6 +4125,7 @@ fn main() {
             get_app_usage,
             revoke_instant_delete,
             get_all_installed_apps,
+            pending_changes,
             get_delay_time_out,
             request_change,
             accountability::cancel_request,
@@ -4498,6 +4540,36 @@ mod tests {
         assert_eq!(prefs.get("overlayUnlocked"), Some(&json!(false)));
         assert!(!ui_may_save(180_000, "overlayUnlocked", &json!(true)));
         assert!(!ui_may_save(180_000, "overlayTimeout", &json!(0)));
+    }
+
+    #[test]
+    fn a_setting_with_nothing_waiting_is_not_pending() {
+        assert!(pending_entry("enforceSafeSearch", &json!({ "isChanging": false }), None).is_none());
+        assert!(pending_entry("enforceSafeSearch", &json!({}), None).is_none());
+    }
+
+    #[test]
+    fn a_delay_in_progress_is_listed_with_what_it_will_do_and_the_time_left() {
+        let status = json!({ "isChanging": true, "timeRemaining": 90_000, "newValue": 3_600_000 });
+        let entry = pending_entry("delayTimeOut", &status, None).unwrap();
+        assert_eq!(entry["summary"], json!("shorten the delay to 1 hour"));
+        assert_eq!(entry["timeRemaining"], json!(90_000));
+        assert_eq!(entry["awaitingPartner"], json!(false));
+    }
+
+    #[test]
+    fn a_request_waiting_on_the_partner_is_marked_and_uses_the_asked_target() {
+        let status = json!({ "isChanging": true, "awaitingPartner": true });
+        let entry = pending_entry("overlayTimeout", &status, Some(30_000)).unwrap();
+        assert_eq!(entry["summary"], json!("shorten the overlay timeout to 30 seconds"));
+        assert_eq!(entry["awaitingPartner"], json!(true));
+        assert_eq!(entry["timeRemaining"], Value::Null);
+    }
+
+    #[test]
+    fn an_unrecognised_setting_is_listed_by_its_name() {
+        let entry = pending_entry("mystery", &json!({ "isChanging": true }), None).unwrap();
+        assert_eq!(entry["summary"], json!("mystery"));
     }
 
     #[test]

@@ -175,6 +175,7 @@ function fill(id, rows, empty) {
 const supportAddress = 'techyg971@gmail.com';
 
 const viewTitles = {
+    pending: 'Pending changes',
     partner: 'My accountability partner',
     mentees: 'People I hold accountable',
     notifications: 'Notifications',
@@ -201,8 +202,39 @@ async function showView(name) {
     say(needsSignIn ? 'Sign in with Google to use this.' : '');
     if (needsSignIn || !name || name === 'support') return;
     say('Loading...');
-    await load();
+    await (name === 'pending' ? loadPending() : load());
     say('');
+}
+
+function capitalised(text) {
+    return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+function pendingRow(change) {
+    const row = document.createElement('li');
+    row.appendChild(element('span', capitalised(change.summary)));
+    const waiting = change.awaitingPartner
+        ? 'Waiting for your accountability partner.'
+        : change.timeRemaining > 0
+            ? `${duration(change.timeRemaining)} left on the delay.`
+            : 'The delay is over. It applies shortly.';
+    row.appendChild(element('div', waiting));
+    row.appendChild(button('View details', () => openDelayedAction(change.settingId, 'Delay Status')));
+    return row;
+}
+
+async function loadPending() {
+    const rows = (await invoke('pending_changes')).map(pendingRow);
+    if (signedIn) {
+        const overview = await invoke('accountability_overview');
+        if (overview.invited) {
+            rows.push(element('li', `Waiting for ${overview.invited} to accept your accountability partner request.`));
+        }
+        overview.notifications
+            .filter(note => note.action === 'add_partner' && note.isRequest && !note.handled)
+            .forEach(note => rows.push(notificationRow(note)));
+    }
+    fill('pendingList', rows, 'Nothing is waiting.');
 }
 
 function openDelayedAction(key, title) {
@@ -219,6 +251,7 @@ async function load() {
     else status.textContent = 'You do not have one yet.';
     document.getElementById('inviteForm').hidden = Boolean(overview.partner);
     document.getElementById('removeButton').hidden = !overview.partner;
+    if (!byId('view-pending').hidden) await loadPending();
 }
 
 function wire(id, action) {
@@ -244,6 +277,7 @@ async function init() {
     wire('logoutButton', () => openDelayedAction('logout', 'Log out'));
     window.__TAURI__.event.listen('accountability-updated', () => {
         if (signedIn && signedInViews.some(name => !byId(`view-${name}`).hidden)) void run(load);
+        else if (!byId('view-pending').hidden) void run(loadPending);
     });
     window.__TAURI__.event.listen('logout-failed', event => say(`Still signed in: ${event.payload}`));
     wire('deleteButton', async () => say('Deleting your account is not available yet.'));
