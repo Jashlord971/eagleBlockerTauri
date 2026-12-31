@@ -4817,6 +4817,17 @@ mod tests {
     }
 
     #[test]
+    fn a_blocked_website_is_deleted_at_once_with_no_delay() {
+        let data = Map::new();
+        assert!(may_remove(&data, "allowedForUnblockWebsites", "a.com", 0));
+        assert!(!may_remove(&data, "allowedForUnblockWebsites", "a.com", 1000));
+        let screen = include_str!("../../src/blockWebsites.js");
+        let delete = &screen[screen.find("function createDeleteButton").unwrap()..];
+        let asked = delete.find("invoke('get_delay_time_out')").unwrap();
+        assert!(asked < delete.find("openConfirmationDialog(deletionKey ||").unwrap());
+    }
+
+    #[test]
     fn going_from_strict_to_lenient_needs_the_delay() {
         let mut prefs = Map::new();
         assert!(!lenient_needs_delay(&prefs, ""));

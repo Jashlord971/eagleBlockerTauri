@@ -190,7 +190,14 @@ function createDeleteButton(item, index, isAllowedToDelete, isPreparingForDeleti
             return;
         }
 
-        openConfirmationDialog(deletionKey || ("allowedForUnblockWebsites-->" + item));
+        invoke('get_delay_time_out')
+            .then((timeoutMs) => {
+                if ((Number(timeoutMs) || 0) <= 0) {
+                    removeItem(index);
+                    return;
+                }
+                openConfirmationDialog(deletionKey || ("allowedForUnblockWebsites-->" + item));
+            });
     };
 
     actionContainer.appendChild(button);
