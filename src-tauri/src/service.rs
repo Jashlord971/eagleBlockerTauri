@@ -13,6 +13,7 @@ use serde_json::{json, Map, Value};
 use crate::firewall_sync::Syncer;
 use crate::guardian;
 use crate::pc_account;
+use crate::safe_mode;
 use crate::uninstall_listing;
 use crate::vpn_adapters::{self, Adapter};
 use windows::core::{HSTRING, PWSTR};
@@ -812,10 +813,11 @@ pub fn install_service(exe: &Path) -> Result<(), String> {
         return Err(format!("could not set who may start the service: {}", String::from_utf8_lossy(&output.stdout)));
     }
     match service.start::<&str>(&[]) {
-        Ok(()) => Ok(()),
-        Err(windows_service::Error::Winapi(e)) if already_running(e.raw_os_error()) => Ok(()),
-        Err(e) => Err(format!("could not start the service: {e}")),
+        Ok(()) => {}
+        Err(windows_service::Error::Winapi(e)) if already_running(e.raw_os_error()) => {}
+        Err(e) => return Err(format!("could not start the service: {e}")),
     }
+    safe_mode::register(&safe_mode::RealSafeBoot)
 }
 
 pub fn update_service(exe: &Path) -> Result<(), String> {
@@ -838,7 +840,8 @@ pub fn remove_service() -> Result<(), String> {
     let _ = service.stop();
     thread::sleep(Duration::from_secs(2));
     let _ = Syncer::real().remove();
-    service.delete().map_err(|e| format!("could not delete the service: {e}"))
+    service.delete().map_err(|e| format!("could not delete the service: {e}"))?;
+    safe_mode::unregister(&safe_mode::RealSafeBoot)
 }
 
 pub fn remove_trusted_data() {
@@ -1013,6 +1016,19 @@ fn watch_app(exe: PathBuf, stop: Arc<AtomicBool>) {
     }
 }
 
+fn keep_safe_mode_entries(stop: Arc<AtomicBool>) {
+    let mut next_check = Instant::now();
+    while !stop.load(Ordering::SeqCst) {
+        if Instant::now() >= next_check {
+            if let Err(e) = safe_mode::restore(&safe_mode::RealSafeBoot) {
+                let _ = fs::write(Path::new(TRUSTED_DIR).join("safe-boot-error.txt"), e);
+            }
+            next_check = Instant::now() + safe_mode::CHECK_EVERY;
+        }
+        thread::sleep(Duration::from_millis(RELAUNCH_CHECK_MS));
+    }
+}
+
 define_windows_service!(ffi_service_main, service_main);
 
 const FIREWALL_EVERY: Duration = Duration::from_secs(60);
@@ -1089,21 +1105,32 @@ fn run() -> Result<(), String> {
         })
     };
 
-    let watcher = std::env::current_exe().ok().map(|exe| {
+    let duties = safe_mode::duties(safe_mode::active());
+    let watcher = std::env::current_exe().ok().filter(|_| duties.watch_app).map(|exe| {
         let stop = Arc::clone(&stop);
         thread::spawn(move || watch_app(exe, stop))
     });
 
-    let firewall = {
-        let signals = server.run_firewall_in_background();
+    let signals = server.run_firewall_in_background();
+    let (firewall, _unheard) = if duties.firewall {
         let (server, stop) = (Arc::clone(&server), Arc::clone(&stop));
-        thread::spawn(move || watch_firewall(&server, &stop, &signals))
+        (Some(thread::spawn(move || watch_firewall(&server, &stop, &signals))), None)
+    } else {
+        (None, Some(signals))
+    };
+
+    let safe_boot = {
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || keep_safe_mode_entries(stop))
     };
 
     let _ = stop_rx.recv();
     stop_server(PIPE_NAME, &stop);
+    let _ = safe_boot.join();
     let _ = worker.join();
-    let _ = firewall.join();
+    if let Some(firewall) = firewall {
+        let _ = firewall.join();
+    }
     if let Some(watcher) = watcher {
         let _ = watcher.join();
     }

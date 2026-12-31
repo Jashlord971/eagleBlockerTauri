@@ -41,6 +41,7 @@ mod overlay_guard;
 mod overlay_message;
 mod override_code;
 mod screen_guard;
+mod safe_mode;
 mod service;
 mod setting_keys;
 mod admin;
