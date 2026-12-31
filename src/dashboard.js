@@ -230,12 +230,27 @@ async function useOverrideCode() {
 
 const DELETE_NOTICE_DAYS = 15;
 
-function openDeleteDialog(heading, text, { settings, confirm }) {
+function openDeleteDialog(heading, text, { settings, confirm, logout }) {
     byId('deleteHeading').textContent = heading;
     byId('deleteText').textContent = text;
     byId('deleteSettingsButton').hidden = !settings;
     byId('deleteConfirmButton').hidden = !confirm;
+    byId('logoutConfirmButton').hidden = !logout;
     byId('deleteDialog').hidden = false;
+}
+
+async function startLogout() {
+    if (await invoke('get_delay_time_out') !== 0) return openDelayedAction('logout', 'Log out');
+    openDeleteDialog(
+        'Log out?',
+        'You will be signed out now. This turns off your protections and clears your block lists, allowed websites, app limits and settings on this PC.',
+        { logout: true },
+    );
+}
+
+async function confirmLogout() {
+    closeDeleteDialog();
+    if (!await invoke('log_out_without_delay')) await openDelayedAction('logout', 'Log out');
 }
 
 function closeDeleteDialog() {
@@ -387,9 +402,8 @@ async function init() {
         say('Your partner has been asked to approve this.');
     });
     wire('overrideButton', useOverrideCode);
-    wire('logoutButton', async () => {
-        if (!await invoke('log_out_without_delay')) await openDelayedAction('logout', 'Log out');
-    });
+    wire('logoutButton', startLogout);
+    wire('logoutConfirmButton', confirmLogout);
     window.__TAURI__.event.listen('accountability-updated', () => {
         if (signedIn && signedInViews.some(name => !byId(`view-${name}`).hidden)) void run(load);
         else if (!byId('view-pending').hidden) void run(loadPending);
