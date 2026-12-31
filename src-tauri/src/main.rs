@@ -42,6 +42,9 @@ mod screen_guard;
 mod service;
 mod trusted_clock;
 mod vpn_extensions;
+mod guardian;
+mod guardian_app;
+mod guardian_windows;
 
 use tauri::WindowEvent;
 use std::net::{IpAddr, TcpListener, ToSocketAddrs};
@@ -4133,6 +4136,10 @@ fn main() {
             request_change,
             accountability::cancel_request,
             account_deletion::delete_account,
+            guardian_app::guardian_overview,
+            guardian_app::guardian_server,
+            guardian_app::guardian_computer,
+            guardian_app::guardian_reveal,
             cancel_countdown_timer,
             get_delay_change_status,
             stop_settings_and_app_protection,

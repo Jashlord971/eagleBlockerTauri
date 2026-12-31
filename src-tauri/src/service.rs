@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 use crate::firewall_sync::Syncer;
+use crate::guardian;
 use crate::vpn_adapters::{self, Adapter};
 use windows::core::{HSTRING, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE};
@@ -227,6 +228,42 @@ pub struct Server {
     adapters: Box<dyn AdapterControl>,
     firewall: Syncer,
     firewall_wake: Mutex<Option<mpsc::Sender<()>>>,
+    accounts: Box<dyn guardian::Accounts + Send + Sync>,
+    remote: Remote,
+    guardian_lock: Mutex<()>,
+}
+
+type Remote = Box<dyn Fn(String) -> Box<dyn guardian::Server> + Send + Sync>;
+
+#[cfg(not(test))]
+fn default_accounts() -> Box<dyn guardian::Accounts + Send + Sync> {
+    Box::new(crate::guardian_windows::WindowsAccounts)
+}
+
+#[cfg(test)]
+fn default_accounts() -> Box<dyn guardian::Accounts + Send + Sync> {
+    Box::new(guardian::Untouchable)
+}
+
+fn default_remote() -> Remote {
+    Box::new(|id_token| Box::new(guardian::Function { id_token }))
+}
+
+struct GuardianStore<'a>(&'a dyn TrustedStore);
+
+impl guardian::Store for GuardianStore<'_> {
+    fn load(&self) -> Option<guardian::State> {
+        serde_json::from_str(&self.0.read(guardian::STATE_FILE)?).ok()
+    }
+
+    fn save(&self, state: &guardian::State) -> Result<(), String> {
+        let content = serde_json::to_string(state).map_err(|e| e.to_string())?;
+        self.0.write(guardian::STATE_FILE, &content).map_err(|e| e.to_string())
+    }
+
+    fn clear(&self) -> Result<(), String> {
+        self.0.write(guardian::STATE_FILE, "").map_err(|e| e.to_string())
+    }
 }
 
 impl Server {
@@ -243,7 +280,36 @@ impl Server {
             adapters: Box::new(RealAdapterControl),
             firewall: default_syncer(),
             firewall_wake: Mutex::new(None),
+            accounts: default_accounts(),
+            remote: default_remote(),
+            guardian_lock: Mutex::new(()),
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_guardian(mut self, accounts: Box<dyn guardian::Accounts + Send + Sync>, remote: Remote) -> Server {
+        self.accounts = accounts;
+        self.remote = remote;
+        self
+    }
+
+    fn guardian(&self, op: &str, request: &Value, user_sid: Option<&str>) -> Value {
+        let Ok(_guard) = self.guardian_lock.lock() else {
+            return json!({ "ok": false, "error": "service store is busy" });
+        };
+        let token = request.get("token").and_then(Value::as_str).unwrap_or("").to_string();
+        let preferences = self
+            .read_trusted("savedPreferences.json")
+            .and_then(|text| serde_json::from_str::<Map<String, Value>>(&text).ok());
+        guardian::perform(
+            op,
+            self.accounts.as_ref(),
+            (self.remote)(token).as_ref(),
+            &GuardianStore(self.store.as_ref()),
+            user_sid,
+            delay_of(preferences.as_ref()),
+            guardian::new_password,
+        )
     }
 
     pub fn run_firewall_in_background(&self) -> mpsc::Receiver<()> {
@@ -313,6 +379,10 @@ impl Server {
     }
 
     pub fn handle(&self, request: &Value, client_exe: Option<&Path>) -> Value {
+        self.handle_from(request, client_exe, None)
+    }
+
+    pub fn handle_from(&self, request: &Value, client_exe: Option<&Path>, user_sid: Option<&str>) -> Value {
         if let Some(allowed) = &self.allowed_dir {
             let permitted = client_exe.map(|exe| client_path_allowed(exe, allowed)).unwrap_or(false);
             if !permitted {
@@ -321,6 +391,9 @@ impl Server {
         }
         if request.get("op").and_then(Value::as_str) == Some("disable_vpn_adapters") {
             return self.disable_vpn_adapters();
+        }
+        if let Some(op) = request.get("op").and_then(Value::as_str).filter(|op| op.starts_with(guardian::PREFIX)) {
+            return self.guardian(op, request, user_sid);
         }
         let file = request.get("file").and_then(Value::as_str).unwrap_or("");
         if !tracks(file) {
@@ -394,11 +467,12 @@ impl Server {
 
     fn serve_connection(&self, pipe: HANDLE) {
         let client_exe = client_image_path(pipe);
+        let user_sid = crate::guardian_windows::client_user_sid(pipe);
         let mut file = unsafe { fs::File::from_raw_handle(pipe.0 as RawHandle) };
         let mut line = String::new();
         let read = BufReader::new((&mut file).take(MAX_REQUEST_BYTES)).read_line(&mut line);
         let response = match read.ok().and_then(|_| serde_json::from_str::<Value>(line.trim()).ok()) {
-            Some(request) => self.handle(&request, client_exe.as_deref()),
+            Some(request) => self.handle_from(&request, client_exe.as_deref(), user_sid.as_deref()),
             None => json!({ "ok": false, "error": "unreadable request" }),
         };
         let _ = writeln!(file, "{response}");
@@ -1202,6 +1276,21 @@ mod tests {
     fn memory_server(allowed_dir: Option<PathBuf>) -> (Server, MemoryStore) {
         let store = MemoryStore::default();
         (Server::with_store(r"\\.\pipe\unused", Box::new(store.clone()), allowed_dir), store)
+    }
+
+    #[test]
+    fn guardian_requests_need_the_app_a_known_user_and_never_save_a_file() {
+        let (server, store) = memory_server(Some(PathBuf::from(r"C:\Program Files\EagleBlocker")));
+        let request = json!({ "op": "guardian_setup", "token": "t" });
+
+        let stranger = server.handle_from(&request, Some(Path::new(r"C:\other.exe")), Some("S-1"));
+        assert_eq!(stranger["error"], "caller is not the Eagle Blocker app");
+
+        let app = Path::new(r"C:\Program Files\EagleBlocker\eagleblocker.exe");
+        assert_eq!(server.handle(&request, Some(app))["ok"], false);
+        let forged = json!({ "op": "put", "file": guardian::STATE_FILE, "content": "{}" });
+        assert_eq!(server.handle(&forged, Some(app))["error"], "unknown file");
+        assert!(store.0.lock().unwrap().is_empty());
     }
 
     struct FakeAdapters {

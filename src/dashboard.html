@@ -40,6 +40,7 @@
     <button data-view="mentees">View accountability mentees</button>
     <button data-view="notifications">Notifications</button>
     <button data-view="pending">Pending changes</button>
+    <button id="guardianOption" data-view="guardian" hidden>Uninstall protection</button>
     <button id="deleteButton" class="danger">Delete account and data</button>
     <button data-view="support">Request support</button>
     <button id="logoutButton" class="danger">Logout</button>
@@ -95,6 +96,13 @@
     </section>
   </div>
 
+  <div id="view-guardian" hidden>
+    <section>
+      <div id="guardianBody"></div>
+      <ul id="guardianPasswords"></ul>
+    </section>
+  </div>
+
   <div id="view-support" hidden>
     <section>
       <p>Email <strong id="supportAddress"></strong> and describe what went wrong.</p>
@@ -102,6 +110,7 @@
     </section>
   </div>
 
+  <script src="guardian.js"></script>
   <script src="dashboard.js"></script>
 </body>
 </html>

@@ -34,6 +34,7 @@ pub enum Action {
     SetApproval(&'static str),
     Allow { list: &'static str, item: String, wording: &'static str },
     LogOut,
+    SeeGuardianPassword,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -53,7 +54,12 @@ pub fn unlock_flag(setting_id: &str) -> Option<&'static str> {
     SWITCHES.iter().find(|(id, _, _)| *id == setting_id).map(|(_, flag, _)| *flag)
 }
 
+pub const GUARDIAN_RELEASE: &str = "guardianRelease";
+
 pub fn of(setting_id: &str, target: Option<u64>) -> Option<Action> {
+    if setting_id == GUARDIAN_RELEASE {
+        return Some(Action::SeeGuardianPassword);
+    }
     if setting_id == crate::DELAY_SETTINGS {
         return target.map(Action::ShortenDelay);
     }
@@ -105,6 +111,7 @@ impl Action {
             Action::SetApproval(choice) => vec![Write::Preference(change_approval::KEY, Value::from(*choice))],
             Action::Allow { list, item, .. } => vec![Write::Allow(list, item.clone())],
             Action::LogOut => vec![Write::SignOut],
+            Action::SeeGuardianPassword => Vec::new(),
         }
     }
 
@@ -119,6 +126,7 @@ impl Action {
             Action::SetApproval(_) => "change how changes are approved to asking you every time".to_string(),
             Action::Allow { item, wording, .. } => format!("{wording} {item}"),
             Action::LogOut => "log out".to_string(),
+            Action::SeeGuardianPassword => "see the password that removes Eagle Blocker".to_string(),
         }
     }
 }
@@ -246,6 +254,13 @@ mod tests {
         perform(&of("allowedForUnblockApps-->game.exe", None).unwrap(), &mut effects).unwrap();
         perform(&of("logout", None).unwrap(), &mut effects).unwrap();
         assert_eq!(effects.done, vec![Write::Allow("list", "game.exe".to_string()), Write::SignOut]);
+    }
+
+    #[test]
+    fn a_partner_sees_what_releasing_the_password_means_and_it_changes_nothing_here() {
+        let action = of(GUARDIAN_RELEASE, Some(0)).unwrap();
+        assert_eq!(action.describe(), "see the password that removes Eagle Blocker");
+        assert!(action.writes().is_empty());
     }
 
     #[test]
