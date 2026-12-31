@@ -53,6 +53,7 @@ mod guardian;
 mod guardian_app;
 mod guardian_windows;
 mod pc_account;
+mod uninstall_gate;
 
 use setting_keys::{signed_out, CONTENT_KEY, DNS_STRICT, LOGOUT_UNLOCKED, NEW_INSTALLS_KEY, OVERLAY_KEY, PROTECTIVE_DNS_KEY, SCREEN_KEY, SERVICE_KEY, SERVICE_UNLOCKED, SIGNED_OUT_KEY, WATCHDOG_KEY};
 
@@ -3952,6 +3953,7 @@ fn run_service_command(argument: &str) -> Option<i32> {
         "--install-service" => env::current_exe().map_err(|e| e.to_string()).and_then(|exe| service::install_service(&exe)),
         "--update-service" => env::current_exe().map_err(|e| e.to_string()).and_then(|exe| service::update_service(&exe)),
         "--remove-service" => service::remove_service().map(|_| service::remove_trusted_data()),
+        "--check-uninstall" => uninstall_gate::check(),
         _ => return None,
     };
     Some(match outcome {

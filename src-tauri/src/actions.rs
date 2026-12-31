@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use crate::{app_rules, approval, change_approval, overlay_guard, site_rules};
+use crate::{accountability, app_rules, approval, change_approval, overlay_guard, site_rules, uninstall_gate};
 
 const OVERLAY_SWITCH: &str = crate::OVERLAY_KEY;
 
@@ -36,6 +36,7 @@ pub enum Action {
     LogOut,
     SeeGuardianPassword,
     MoveAccount,
+    Uninstall,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -85,6 +86,9 @@ pub fn of(setting_id: &str, target: Option<u64>) -> Option<Action> {
     if setting_id == approval::LOGOUT {
         return Some(Action::LogOut);
     }
+    if setting_id == uninstall_gate::SETTING_ID {
+        return Some(Action::Uninstall);
+    }
     if let Some((key, wording)) = PLAIN_SWITCHES.iter().find(|(id, _)| *id == setting_id) {
         return Some(Action::TurnOff { key, wording });
     }
@@ -117,6 +121,10 @@ impl Action {
             Action::Allow { list, item, .. } => vec![Write::Allow(list, item.clone())],
             Action::LogOut => vec![Write::SignOut],
             Action::SeeGuardianPassword | Action::MoveAccount => Vec::new(),
+            Action::Uninstall => vec![Write::Preference(
+                uninstall_gate::ALLOWED_UNTIL_KEY,
+                Value::from(accountability::now_ms() + uninstall_gate::WINDOW_MS),
+            )],
         }
     }
 
@@ -133,6 +141,7 @@ impl Action {
             Action::LogOut => "log out".to_string(),
             Action::SeeGuardianPassword => "see the password that removes Eagle Blocker".to_string(),
             Action::MoveAccount => "sign in on a new PC and sign out the old one".to_string(),
+            Action::Uninstall => "uninstall Eagle Blocker".to_string(),
         }
     }
 }
@@ -217,6 +226,7 @@ mod tests {
             ("whitelistedWebsites-->a.com", None, "whitelist the website a.com", 1),
             ("allowedForRaiseLimitApps-->game.exe", None, "loosen or remove the limit on game.exe", 1),
             ("logout", None, "log out", 1),
+            ("uninstallPermit", None, "uninstall Eagle Blocker", 1),
         ];
         for (setting_id, target, wording, writes) in cases {
             let action = of(setting_id, target).unwrap_or_else(|| panic!("{setting_id}"));

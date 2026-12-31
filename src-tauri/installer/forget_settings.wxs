@@ -11,7 +11,11 @@
     <CustomAction Id="StopEagleService" Directory="TARGETDIR" ExeCommand="&quot;[SystemFolder]cmd.exe&quot; /c sc query EagleBlockerService &gt;nul 2&gt;&amp;1 &amp;&amp; (sc stop EagleBlockerService &amp; ping -n 6 127.0.0.1 &gt;nul)" Return="ignore" />
     <CustomAction Id="SetUpdateEagleService" Property="EAGLE_SERVICE_EXE" Value="[INSTALLDIR]eagleblocker.exe" />
     <CustomAction Id="UpdateEagleService" Property="EAGLE_SERVICE_EXE" ExeCommand="--update-service" Execute="deferred" Impersonate="no" Return="ignore" />
+    <CustomAction Id="SetCheckEagleUninstall" Property="EAGLE_CHECK_EXE" Value="[INSTALLDIR]eagleblocker.exe" />
+    <CustomAction Id="CheckEagleUninstall" Property="EAGLE_CHECK_EXE" ExeCommand="--check-uninstall" Execute="deferred" Impersonate="no" Return="check" />
     <InstallExecuteSequence>
+      <Custom Action="CheckEagleUninstall" After="InstallInitialize">(REMOVE="ALL") AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="SetCheckEagleUninstall" Before="CheckEagleUninstall">(REMOVE="ALL") AND NOT UPGRADINGPRODUCTCODE</Custom>
       <Custom Action="StopEagleService" Before="InstallInitialize">NOT (REMOVE="ALL")</Custom>
       <Custom Action="UpdateEagleService" After="InstallFiles">NOT (REMOVE="ALL")</Custom>
       <Custom Action="SetUpdateEagleService" Before="UpdateEagleService">NOT (REMOVE="ALL")</Custom>
