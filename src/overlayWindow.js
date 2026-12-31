@@ -103,7 +103,7 @@ async function initializeRemoveExtensionsButton(){
     }
 
     const paragraph = document.getElementById('warning-paragraph');
-    paragraph.textContent += " Or remove the VPN extensions from this browser, which also closes it.";
+    paragraph.textContent += vpnRemovalOffer(formatAppName(appInfo.displayName, appInfo.processName));
     removeButton.style.display = 'inline-block';
 
     removeButton.addEventListener('click', async () => {
@@ -167,6 +167,15 @@ function hideButton(){
     showElement('hidden');
     const alt = document.getElementById('altButton');
     if (alt) alt.style.display = 'inline-block';
+}
+
+function vpnBrowserWarning(browser) {
+    return "We noticed " + browser + " running with a VPN extension. " +
+            "For your safety, please close " + browser + " to allow this overlay to close automatically.";
+}
+
+function vpnRemovalOffer(browser) {
+    return " Or remove the VPN extensions from " + browser + ", which also closes it.";
 }
 
 function formatAppName(displayName, processName) {
@@ -269,9 +278,7 @@ function setUpAppInfo(){
         if(vpnButton) vpnButton.textContent = "Disconnect VPN and Close Overlay";
     }
     else if(code === "browser-with-vpn"){
-        paragraph.textContent =
-                "We noticed a supported browser with a vpn extension running. " +
-                "For your safety, please close the browser to allow this overlay to close automatically.";
+        paragraph.textContent = vpnBrowserWarning(friendlyAppName);
     }
     else if(code === "app-limit-reached"){
         paragraph.textContent =
