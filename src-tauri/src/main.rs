@@ -45,6 +45,7 @@ mod service;
 mod setting_keys;
 mod admin;
 mod protective_service;
+mod service_parachute;
 #[cfg(test)]
 mod signed_out_tests;
 mod trusted_clock;
@@ -4091,6 +4092,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             protective_service::start_protective_service,
             protective_service::restore_service,
+            service_parachute::service_override_info,
+            service_parachute::use_service_override,
             check_protective_service,
             save_preference,
             read_preference, 

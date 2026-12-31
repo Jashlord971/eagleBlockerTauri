@@ -51,6 +51,7 @@ flowchart LR
 - A partner can turn Content Protection and screen protection on, never off. Content Protection needs Settings and App Protection to be on already.
 - A partner reads `shared` and their own `notifications`, never `users`.
 - Support can put an 8-digit code at `overrideCodes/<uid>`, from the Firebase console. The account holder can use it once to set the delay to 0. They can read and delete it, never create or change it.
+- Support can put an 8-digit code at `serviceCodes/<uid>`. It only hides the Protective Service overlay, for 3 days or until the service is restored. It works once and follows the same read and delete rules.
 - `shared` is uploaded only while there is a partner.
 - A signed-in PC listens to `users`, `partnerships`, `mentees` and `notifications` for its own uid and syncs on sign-in, app start and every change.
 - Signing in to an account that already exists replaces the settings and lists on the PC with the saved ones, even where they are looser, except that a main protection already on for the PC stays as it is. A new account takes the PC's.

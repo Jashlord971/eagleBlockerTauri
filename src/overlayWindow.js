@@ -5,6 +5,7 @@ let appInfo;
 document.addEventListener('DOMContentLoaded', async () => {
     initializeCloseButton();
     setUpAppInfo();
+    initializeParachute();
     showOverlayMessage();
     showFlaggedPicture();
     hideElement('hidden');
@@ -326,6 +327,55 @@ function hideElement(id) {
     }
 }
 
+const SUPPORT_EMAIL = 'techyg971@gmail.com';
+
+function parachuteHelp(email) {
+    if (!email) {
+        return "A service override code can only be issued to a signed-in account. " +
+                "Restart the PC and try again, or email " + SUPPORT_EMAIL + " from another device.";
+    }
+    return "If restoring keeps failing because of a bug or damaged app files, email " + SUPPORT_EMAIL +
+            " from another device and ask for a service override code for " + email + ". " +
+            "The code hides this screen for 3 days, or until the service is restored if that is sooner.";
+}
+
+async function showParachute(){
+    let info;
+    try{
+        info = await invoke('service_override_info');
+    }
+    catch(error){
+        return;
+    }
+    if(!info.available){
+        return;
+    }
+    document.getElementById('parachuteHelp').textContent = parachuteHelp(info.email);
+    document.getElementById('parachuteEntry').style.display = info.email ? 'block' : 'none';
+    showElement('parachute');
+}
+
+function initializeParachute(){
+    if(appInfo.code !== 'service-down'){
+        return;
+    }
+    const button = document.getElementById('parachuteButton');
+    const message = document.getElementById('parachuteMessage');
+    button.addEventListener('click', () => {
+        button.disabled = true;
+        message.textContent = "Checking the code...";
+        invoke('use_service_override', { code: document.getElementById('parachuteCode').value })
+            .then(() => {
+                message.textContent = "Code accepted. This screen will close in a few seconds.";
+            })
+            .catch(error => {
+                message.textContent = String(error);
+                button.disabled = false;
+            });
+    });
+    void showParachute();
+}
+
 function initializeCloseButton(){
     const closeButton = document.getElementById('closeBtn');
     if(!closeButton){
@@ -336,13 +386,19 @@ function initializeCloseButton(){
         if(appInfo.code === 'service-down'){
             closeButton.disabled = true;
             closeButton.textContent = "Restoring...";
+            const message = document.getElementById('restoreMessage');
+            message.textContent = "";
             const retry = () => {
                 closeButton.disabled = false;
                 closeButton.textContent = "Restore Service";
             };
             invoke('restore_service')
                 .then(() => setTimeout(retry, 15_000))
-                .catch(retry);
+                .catch(error => {
+                    message.textContent = String(error);
+                    retry();
+                    void showParachute();
+                });
             return;
         }
         const commandByCode = { 'system-proxy': 'remove_system_proxy', 'vpn-adapter': 'disconnect_vpn', 'adult-content': 'close_flagged_app' };
