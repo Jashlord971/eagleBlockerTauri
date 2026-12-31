@@ -73,10 +73,17 @@ test('only the PC holding the account may change the delay', async () => {
   await assert.rejects(call(db, { action: 'delay', deviceId: 'old', ms: -1 }), /not allowed/);
 });
 
-test('a request serves only the PC that asked and the PC it was asked about', async () => {
+test('once the wait is over, a sign-in from any PC frees the account', async () => {
   const db = heldElsewhere();
   await call(db, { action: 'ask', method: 'delay' });
-  assert.deepEqual(await call(db, { action: 'claim', deviceId: 'third' }, NOW + HOUR), { freed: false });
+  assert.deepEqual(await call(db, { action: 'claim', deviceId: 'third' }, NOW + HOUR - 1), { freed: false });
+  assert.deepEqual(await call(db, { action: 'claim', deviceId: 'third' }, NOW + HOUR), { freed: true });
+  assert.equal(db.tree.users.me.device, undefined);
+});
+
+test('a request lapses when a different PC has taken the account since', async () => {
+  const db = heldElsewhere();
+  await call(db, { action: 'ask', method: 'delay' });
   db.tree.users.me.device.id = 'moved';
   assert.deepEqual(await call(db, { action: 'claim' }, NOW + HOUR), { freed: false });
 });
