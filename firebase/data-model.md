@@ -51,6 +51,7 @@ flowchart LR
 - A partner can turn Content Protection and screen protection on, never off. Content Protection needs Settings and App Protection to be on already.
 - A partner reads `shared` and their own `notifications`, never `users`.
 - Support can put an 8-digit code at `overrideCodes/<uid>`, from the Firebase console. The account holder can use it once to set the delay to 0. They can read and delete it, never create or change it.
+- Support can put an 8-digit code at `serviceCodes/<uid>`. It only hides the Protective Service overlay, for 3 days or until the service is restored. It works once and follows the same read and delete rules.
 - `shared` is uploaded only while there is a partner.
 - A partner is told once when a signed-in PC has not been seen for 3 days, and again when it returns. A PC that is off or offline looks the same as a removed app. Logging out sends nothing. `presence/{uid}` remembers what was sent; only functions can read or write it.
 - Uninstalling writes `users/{uid}/device/removedAt`, and the partner is told at once.

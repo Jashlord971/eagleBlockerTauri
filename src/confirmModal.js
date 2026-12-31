@@ -69,7 +69,8 @@ function configureConfirmCopy(rawSettingId, preferredName = '') {
 
     const namedChanges = {
         logout: ['Log out', 'You will be signed out once the delay has passed, and nothing is then enforced until you sign in again. Your main protection settings are kept. Everything else is removed from this PC, and without a Google account it cannot be recovered.'],
-        delayTimeOut: ['Shorten the delay', 'The shorter delay starts once the current delay has passed.'],
+        uninstallPermit: ['Uninstall Eagle Blocker', 'Once the delay has passed or your partner approves, you have 15 minutes to uninstall Eagle Blocker from Windows Settings. Keep Eagle Blocker running until then.'],
+        delayTimeOut: ['Shorten the delay','The shorter delay starts once the current delay has passed.'],
         overlayTimeout: ['Shorten the overlay timeout', 'The shorter timeout starts once the delay has passed.'],
         changeApproval: ['Change how changes are approved', 'The new choice starts once the delay has passed or your partner approves it.'],
         dnsLenient: ['Request less strict DNS', 'Once the delay has passed you will be able to switch to the less strict level. Your DNS stays strict until then.'],

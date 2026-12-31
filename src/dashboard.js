@@ -259,6 +259,11 @@ async function confirmLogout() {
     if (!await invoke('log_out_without_delay')) await openDelayedAction('logout', 'Log out');
 }
 
+async function startUninstall() {
+    if (await invoke('get_delay_time_out') !== 0) return openDelayedAction('uninstallPermit', 'Uninstall');
+    say('You can uninstall Eagle Blocker from Windows Settings now.');
+}
+
 function closeDeleteDialog() {
     byId('deleteDialog').hidden = true;
 }
@@ -409,6 +414,7 @@ async function init() {
     wire('overrideButton', useOverrideCode);
     wire('logoutButton', startLogout);
     wire('logoutConfirmButton', confirmLogout);
+    wire('uninstallButton', startUninstall);
     window.__TAURI__.event.listen('accountability-updated', () => {
         if (signedIn && signedInViews.some(name => !byId(`view-${name}`).hidden)) void run(load);
         else if (!byId('view-pending').hidden) void run(loadPending);
