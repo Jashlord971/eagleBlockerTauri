@@ -350,7 +350,7 @@ static LOGGING_OUT: AtomicBool = AtomicBool::new(false);
 fn clear_and_forget(app_handle: &tauri::AppHandle) -> Result<(), String> {
     let _sync = crate::live_sync::lock();
     release_account(app_handle)?;
-    account_data::wipe(&account_data::RealDevice { app_handle: app_handle.clone() })?;
+    account_data::sign_out(&account_data::RealDevice { app_handle: app_handle.clone() })?;
     let _guard = crate::accountability::lock()?;
     cloud::forget(&crate::RealMachine, &paths(app_handle)?)
 }
@@ -398,7 +398,14 @@ pub fn get_account(app_handle: tauri::AppHandle) -> Result<Option<Account>, Stri
 
 #[tauri::command]
 pub fn continue_without_details(app_handle: tauri::AppHandle) -> Result<(), String> {
-    save(&crate::RealMachine, &account_path(&app_handle)?, &Account::guest())
+    save(&crate::RealMachine, &account_path(&app_handle)?, &Account::guest())?;
+    resume_enforcement(&app_handle)
+}
+
+fn resume_enforcement(app_handle: &tauri::AppHandle) -> Result<(), String> {
+    account_data::resume(&account_data::RealDevice { app_handle: app_handle.clone() })?;
+    crate::ensure_service_running(app_handle.clone());
+    Ok(())
 }
 
 #[tauri::command]
@@ -428,6 +435,10 @@ pub async fn sign_in_with_google(app_handle: tauri::AppHandle) -> Result<(), Str
     .await
     .map_err(|e| e.to_string())??;
     forget_earlier_requests(&handle);
+    let resumed = handle.clone();
+    tauri::async_runtime::spawn_blocking(move || resume_enforcement(&resumed))
+        .await
+        .map_err(|e| e.to_string())??;
     if let Some(window) = main_window {
         let _ = window.set_focus();
     }

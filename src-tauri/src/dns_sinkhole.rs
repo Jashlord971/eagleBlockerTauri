@@ -288,6 +288,7 @@ impl Upstream for NetUpstream {
 pub struct Resolver {
     rules: RwLock<Rules>,
     upstream: Vec<SocketAddr>,
+    bypass: RwLock<Option<Vec<SocketAddr>>>,
     transport: Box<dyn Upstream>,
     sinkhole_v4: Ipv4Addr,
     sinkhole_v6: Ipv6Addr,
@@ -306,7 +307,13 @@ impl Resolver {
         sinkhole_v6: Ipv6Addr,
         timeout: Duration,
     ) -> Resolver {
-        Resolver { rules: RwLock::new(Rules::default()), upstream, transport, sinkhole_v4, sinkhole_v6, timeout }
+        Resolver { rules: RwLock::new(Rules::default()), upstream, bypass: RwLock::new(None), transport, sinkhole_v4, sinkhole_v6, timeout }
+    }
+
+    pub fn set_bypass(&self, servers: Option<Vec<SocketAddr>>) {
+        if let Ok(mut current) = self.bypass.write() {
+            *current = servers;
+        }
     }
 
     pub fn set_rules(&self, rules: Rules) {
@@ -347,7 +354,10 @@ impl Resolver {
     }
 
     fn forward(&self, packet: &[u8], over_tcp: bool) -> Option<Vec<u8>> {
-        self.upstream
+        let bypass = self.bypass.read().ok().and_then(|servers| servers.clone());
+        bypass
+            .as_ref()
+            .unwrap_or(&self.upstream)
             .iter()
             .find_map(|upstream| self.transport.exchange(upstream, packet, over_tcp, self.timeout))
     }

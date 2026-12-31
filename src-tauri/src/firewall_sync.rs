@@ -34,6 +34,9 @@ pub fn allowed_dns(preferences: &Map<String, Value>) -> Vec<IpAddr> {
 
 pub fn wanted_features(preferences: &Map<String, Value>) -> BTreeSet<Feature> {
     let mut features = BTreeSet::new();
+    if crate::signed_out(preferences) {
+        return features;
+    }
     if flag(preferences, DNS_SWITCH) {
         features.insert(Feature::PlainDns);
         features.insert(Feature::EncryptedDns);

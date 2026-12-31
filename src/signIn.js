@@ -4,8 +4,7 @@ const openMainPage = () => window.location.replace('index.html');
 
 window.addEventListener('DOMContentLoaded', async () => {
     const account = await invoke('get_account').catch(() => null);
-    const upgrading = new URLSearchParams(window.location.search).has('upgrade') && !account?.uid;
-    if (account && !upgrading) {
+    if (account) {
         openMainPage();
         return;
     }

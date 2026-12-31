@@ -68,7 +68,7 @@ function configureConfirmCopy(rawSettingId, preferredName = '') {
     }
 
     const namedChanges = {
-        logout: ['Log out', 'You will be signed out once the delay has passed. Protection stays on.'],
+        logout: ['Log out', 'You will be signed out once the delay has passed, and nothing is then enforced until you sign in again. Your main protection settings are kept. Everything else is removed from this PC, and without a Google account it cannot be recovered.'],
         delayTimeOut: ['Shorten the delay', 'The shorter delay starts once the current delay has passed.'],
         overlayTimeout: ['Shorten the overlay timeout', 'The shorter timeout starts once the delay has passed.'],
         changeApproval: ['Change how changes are approved', 'The new choice starts once the delay has passed or your partner approves it.'],

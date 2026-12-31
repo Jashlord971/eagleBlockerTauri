@@ -202,8 +202,7 @@ async function showView(name) {
     Object.keys(viewTitles).forEach(key => {
         byId(`view-${key}`).hidden = key !== name || needsSignIn;
     });
-    byId('signInButton').hidden = !needsSignIn;
-    say(needsSignIn ? 'Sign in with Google to use this.' : '');
+    say(needsSignIn ? 'To use this, log out and sign in with Google.' : '');
     if (name === 'override') return showOverrideAttempts();
     if (needsSignIn || !name || name === 'support' || name === 'account') return;
     say('Loading...');
@@ -243,7 +242,9 @@ async function startLogout() {
     if (await invoke('get_delay_time_out') !== 0) return openDelayedAction('logout', 'Log out');
     openDeleteDialog(
         'Log out?',
-        'You will be signed out now. This turns off your protections and clears your block lists, allowed websites, app limits and settings on this PC.',
+        'You will be signed out now, and nothing is enforced until you sign in again. Your main protection settings are kept. ' + (signedIn
+            ? 'Everything else is removed from this PC and stays saved in your account.'
+            : 'Everything else, including your block lists, allowed websites, app limits and delay, will be discarded.'),
         { logout: true },
     );
 }
@@ -391,7 +392,6 @@ function wire(id, action) {
 }
 
 async function init() {
-    wire('signInButton', async () => window.location.replace('signIn.html?upgrade=1'));
     wire('inviteButton', async () => {
         await invoke('invite_partner', { email: document.getElementById('partnerEmail').value });
         await load();

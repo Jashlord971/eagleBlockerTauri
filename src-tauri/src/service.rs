@@ -65,6 +65,9 @@ const DEFAULT_DELAY_MS: u64 = 180_000;
 
 pub fn rejects_weakening(old: &Map<String, Value>, new: &Map<String, Value>) -> Option<&'static str> {
     let flag = |map: &Map<String, Value>, key: &str| map.get(key).and_then(Value::as_bool).unwrap_or(false);
+    if !crate::signed_out(old) && crate::signed_out(new) && !flag(old, crate::LOGOUT_UNLOCKED) && delay_of(Some(old)) != 0 {
+        return Some("protection cannot be paused without logging out");
+    }
     for (switch, unlock) in PROTECTED_SWITCHES {
         if flag(old, switch) && !flag(new, switch) && !flag(old, unlock) {
             return Some("protection cannot be turned off before the delay has finished");
@@ -835,8 +838,9 @@ const WATCHDOG_SWITCH: &str = crate::WATCHDOG_KEY;
 pub fn relaunch_wanted(preferences_text: Option<&str>) -> bool {
     preferences_text
         .and_then(|text| serde_json::from_str::<Map<String, Value>>(text).ok())
-        .and_then(|preferences| preferences.get(WATCHDOG_SWITCH).and_then(Value::as_bool))
-        .unwrap_or(false)
+        .is_some_and(|preferences| {
+            !crate::signed_out(&preferences) && preferences.get(WATCHDOG_SWITCH).and_then(Value::as_bool).unwrap_or(false)
+        })
 }
 
 pub fn relaunch_if_wanted(

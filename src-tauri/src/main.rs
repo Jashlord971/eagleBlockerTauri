@@ -43,6 +43,8 @@ mod override_code;
 mod screen_guard;
 mod service;
 mod setting_keys;
+#[cfg(test)]
+mod signed_out_tests;
 mod trusted_clock;
 mod vpn_extensions;
 mod guardian;
@@ -50,7 +52,7 @@ mod guardian_app;
 mod guardian_windows;
 mod pc_account;
 
-use setting_keys::{CONTENT_KEY, DNS_STRICT, NEW_INSTALLS_KEY, OVERLAY_KEY, PROTECTIVE_DNS_KEY, SCREEN_KEY, WATCHDOG_KEY};
+use setting_keys::{signed_out, CONTENT_KEY, DNS_STRICT, LOGOUT_UNLOCKED, NEW_INSTALLS_KEY, OVERLAY_KEY, PROTECTIVE_DNS_KEY, SCREEN_KEY, SIGNED_OUT_KEY, WATCHDOG_KEY};
 
 use tauri::WindowEvent;
 use std::net::{IpAddr, TcpListener};
@@ -280,6 +282,20 @@ const PROTECTED_SYSTEM_APPS : [(&str, &[&str]); 3] = [
 ];
 
 const TASK_NAME: &str = "Eagle Task Schedule";
+const AUTOSTART_ARG: &str = "--autostart";
+
+fn autostart_entry(exe: &str) -> String {
+    format!(r#""{}" {AUTOSTART_ARG}"#, exe.trim_matches('"'))
+}
+
+fn startup_target(entry: &str) -> &str {
+    let entry = entry.trim();
+    entry.strip_suffix(AUTOSTART_ARG).unwrap_or(entry).trim().trim_matches('"')
+}
+
+fn stays_closed(mut arguments: impl Iterator<Item = String>, preferences: &Map<String, Value>) -> bool {
+    signed_out(preferences) && arguments.any(|argument| argument == AUTOSTART_ARG)
+}
 const HOSTS_PATH: &str = r"C:\Windows\System32\drivers\etc\hosts";
 const DELAY_SETTINGS: &str = "delayTimeOut";
 const DELAY_UNLOCKED: &str = "delayUnlocked";
@@ -974,7 +990,7 @@ fn startup_setup_command(exe_quoted: &str) -> String {
     format!(
         r#"schtasks /Create /F /SC ONLOGON /TN "{name}" /TR {tr} && reg add "{runkey}" /v "{valname}" /t REG_SZ /d {tr} /f && icacls "{hosts}" /reset"#,
         name = TASK_NAME,
-        tr = exe_quoted,
+        tr = format!(r#""{}""#, autostart_entry(exe_quoted).replace('"', r#"\""#)),
         runkey = RUN_KEY_ALL_USERS,
         valname = RUN_VALUE_NAME,
         hosts = HOSTS_PATH
@@ -1627,7 +1643,7 @@ fn remove_system_proxy(window: tauri::Window) -> Result<bool, String> {
 }
 
 fn requires_supported_browser(prefs: &Map<String, Value>) -> bool {
-    prefs.get(PROTECTIVE_DNS_KEY).and_then(Value::as_bool).unwrap_or(false)
+    !signed_out(prefs) && prefs.get(PROTECTIVE_DNS_KEY).and_then(Value::as_bool).unwrap_or(false)
 }
 
 fn exe_from_browser_command(command: &str) -> Option<String> {
@@ -2175,11 +2191,15 @@ fn protection_is_on(prefs: &Map<String, Value>) -> bool {
 }
 
 fn tamper_protection_on(prefs: &Map<String, Value>) -> bool {
-    watchdog_is_on(prefs)
+    !signed_out(prefs) && watchdog_is_on(prefs)
 }
 
 fn content_protection_on(prefs: &Map<String, Value>) -> bool {
-    protection_is_on(prefs)
+    !signed_out(prefs) && protection_is_on(prefs)
+}
+
+fn enforced(prefs: &Map<String, Value>, key: &str) -> bool {
+    !signed_out(prefs) && prefs.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
 fn extract_vpn_extension(manifest: &serde_json::Value, manifest_text: &str, manifest_path: &PathBuf, browser_name: &str) -> Option<serde_json::Value> {
@@ -2384,7 +2404,7 @@ fn startup_entry_needs_writing(existing: Option<&str>, exe: &str, exists: impl F
     match existing {
         None => true,
         Some(value) => {
-            let target = value.trim().trim_matches('"');
+            let target = startup_target(value);
             target.eq_ignore_ascii_case(exe) || !exists(target)
         }
     }
@@ -2392,7 +2412,7 @@ fn startup_entry_needs_writing(existing: Option<&str>, exe: &str, exists: impl F
 
 fn enable_autostart(app_handle: tauri::AppHandle) -> Result<bool, String> {
     let exe = resolve_app_exe_path()?;
-    let quoted = format!(r#""{}""#, exe);
+    let quoted = autostart_entry(&exe);
 
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let (key, _) = hkcu.create_subkey(RUN_KEY).map_err(|e| e.to_string())?;
@@ -2465,7 +2485,7 @@ fn startup_cleanup_command(has_entry: bool, has_task: bool) -> Option<String> {
 fn read_preferences_for_key(app_handle: &tauri::AppHandle, key: &str) -> Result<bool, String> {
     let path = get_preferences_path(app_handle)?;
     let prefs = read_preferences_file(&path)?;
-    Ok(prefs.get(key).and_then(|v| v.as_bool()).unwrap_or(false))
+    Ok(enforced(&prefs, key))
 }
 
 fn resolve_effective_delay_for_timer(
@@ -2673,7 +2693,7 @@ fn show_delay_for_priming_deletion(setting_id: String, app_handle: tauri::AppHan
 }
 
 fn menu_shown_on(url: &str, has_account: bool) -> bool {
-    !url.contains("signIn.html") || (has_account && !url.contains("upgrade"))
+    !url.contains("signIn.html") || has_account
 }
 
 fn build_menu() -> Menu {
@@ -3571,13 +3591,13 @@ fn create_eagle_recurring_task() -> Result<bool, String> {
         return Ok(true);
     }
 
-    if let Ok(q) = run_hidden_output("schtasks", &["/Query", "/TN", &task_name]) {
-        if q.status.success() {
+    if let Ok(q) = run_hidden_output("schtasks", &["/Query", "/TN", &task_name, "/XML"]) {
+        if q.status.success() && String::from_utf8_lossy(&q.stdout).contains(AUTOSTART_ARG) {
             return Ok(true);
         }
     }
 
-    let tr_value = format!(r#""{}""#, exe_path.replace('"', "\\\""));
+    let tr_value = autostart_entry(&exe_path);
 
     let args = [
         "/Create", "/F",
@@ -3889,13 +3909,16 @@ fn program_files_roots() -> Vec<String> {
 fn ensure_service_running(app_handle: tauri::AppHandle) {
     thread::spawn(move || {
         let Ok(exe) = env::current_exe() else { return };
+        let prefs = get_preferences_path(&app_handle).and_then(|path| read_preferences_file(&path)).unwrap_or_default();
+        if signed_out(&prefs) {
+            return;
+        }
         if service::state() == service::Condition::Stopped {
             if let Err(e) = bring_service_up(&exe) {
                 eprintln!("ensure_service_running: {}", e);
             }
             return;
         }
-        let prefs = get_preferences_path(&app_handle).and_then(|path| read_preferences_file(&path)).unwrap_or_default();
         if !service_wanted(&prefs) {
             return;
         }
@@ -4032,8 +4055,12 @@ fn main() {
 
     tauri::Builder::default()
         .setup(|app| {
-            purge_old_powershell_task("EagleElevate");
             let app_handle = app.app_handle();
+            let saved = get_preferences_path(&app_handle).and_then(|path| read_preferences_file(&path)).unwrap_or_default();
+            if stays_closed(env::args(), &saved) {
+                std::process::exit(0);
+            }
+            purge_old_powershell_task("EagleElevate");
             let app_clone = app_handle.clone();
             enable_autostart(app_clone)?;
             bring_old_protection_under_the_watchdog(&app_handle);
@@ -4772,7 +4799,6 @@ mod tests {
     fn the_welcome_page_has_no_menu_bar() {
         let welcome = "https://tauri.localhost/signIn.html";
         assert!(!menu_shown_on(welcome, false));
-        assert!(!menu_shown_on("https://tauri.localhost/signIn.html?upgrade=1", true));
         assert!(menu_shown_on(welcome, true));
         assert!(menu_shown_on("https://tauri.localhost/index.html", false));
     }

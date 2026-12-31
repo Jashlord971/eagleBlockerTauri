@@ -28,20 +28,30 @@ pub struct Local {
 pub struct Snapshot {
     sites: Vec<String>,
     allowed: Vec<String>,
+    signed_out: bool,
 }
 
-pub fn snapshot(block_data: &Map<String, Value>, _preferences: &Map<String, Value>) -> Snapshot {
+const UNFILTERED_DNS: [&str; 2] = ["1.1.1.1", "8.8.8.8"];
+
+fn unfiltered() -> Vec<SocketAddr> {
+    UNFILTERED_DNS.iter().filter_map(|server| server.parse().ok()).map(|address| SocketAddr::new(address, 53)).collect()
+}
+
+pub fn snapshot(block_data: &Map<String, Value>, preferences: &Map<String, Value>) -> Snapshot {
     let mut sites = blocked_websites(block_data);
     sites.sort();
     sites.dedup();
     let mut allowed = crate::site_rules::effective_whitelist(block_data);
     allowed.sort();
     allowed.dedup();
-    Snapshot { sites, allowed }
+    Snapshot { sites, allowed, signed_out: crate::signed_out(preferences) }
 }
 
 pub fn rules_for(snapshot: &Snapshot) -> Rules {
     let mut rules = Rules::default();
+    if snapshot.signed_out {
+        return rules;
+    }
     for domain in crate::tor_vpn_domains::DOMAINS {
         rules.block(domain);
     }
@@ -112,6 +122,7 @@ pub fn refresh(resolver: &Resolver, source: &dyn Source, last: &mut Option<Snaps
         return Ok(false);
     }
     resolver.set_rules(rules_for(&current));
+    resolver.set_bypass(current.signed_out.then(unfiltered));
     *last = Some(current);
     Ok(true)
 }

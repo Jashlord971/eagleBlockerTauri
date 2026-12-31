@@ -11,7 +11,6 @@ pub enum Protection {
 }
 
 impl Protection {
-    const TURN_OFF: [Protection; 4] = [Self::Dns, Self::Content, Self::Watchdog, Self::Screen];
     const TURN_ON: [Protection; 4] = [Self::Dns, Self::Watchdog, Self::Content, Self::Screen];
 
     fn key(self) -> &'static str {
@@ -22,16 +21,17 @@ impl Protection {
             Self::Screen => crate::SCREEN_KEY,
         }
     }
-
-    fn unlock_flag(self) -> &'static str {
-        match self {
-            Self::Dns => crate::DNS_UNLOCKED,
-            Self::Watchdog => crate::WATCHDOG_UNLOCKED,
-            Self::Content => crate::SETTINGS_UNLOCKED,
-            Self::Screen => crate::SCREEN_UNLOCKED,
-        }
-    }
 }
+
+const KEPT_AT_SIGN_OUT: [&str; 7] = [
+    crate::PROTECTIVE_DNS_KEY,
+    crate::WATCHDOG_KEY,
+    crate::CONTENT_KEY,
+    crate::SCREEN_KEY,
+    crate::DNS_STRICT,
+    crate::DNS_BEFORE,
+    crate::SIGNED_OUT_KEY,
+];
 
 const COUNTDOWN_FLAGS: [&str; 2] = [crate::DELAY_UNLOCKED, overlay_guard::UNLOCKED_KEY];
 const ACCOUNT_DATA: [&str; 4] = ["appUsage.json", "accountability.json", "live_sync.json", crate::overview_cache::FILE];
@@ -46,7 +46,6 @@ pub trait Device {
     fn blocks(&self) -> Result<Map<String, Value>, String>;
     fn write_preferences(&self, preferences: &Map<String, Value>) -> Result<(), String>;
     fn write_blocks(&self, blocks: &Map<String, Value>) -> Result<(), String>;
-    fn turn_off(&self, protection: Protection) -> Result<(), String>;
     fn turn_on(&self, protection: Protection, strict_dns: bool) -> Result<(), String>;
     fn remove(&self, file: &str) -> Result<(), String>;
     fn stop_blocking(&self);
@@ -65,11 +64,6 @@ fn set(device: &dyn Device, changes: &[(&str, Value)]) -> Result<(), String> {
     device.write_preferences(&preferences)
 }
 
-fn switch_off(device: &dyn Device, protection: Protection) -> Result<(), String> {
-    set(device, &[(protection.unlock_flag(), json!(true))])?;
-    device.turn_off(protection)
-}
-
 fn replace_blocks(device: &dyn Device, next: &Map<String, Value>) -> Result<(), String> {
     let mut releasing = device.blocks()?;
     for (blocked, allowed) in ALLOWED {
@@ -80,19 +74,24 @@ fn replace_blocks(device: &dyn Device, next: &Map<String, Value>) -> Result<(), 
     device.write_blocks(next)
 }
 
-pub fn wipe(device: &dyn Device) -> Result<(), String> {
-    for protection in Protection::TURN_OFF {
-        if on(&device.preferences()?, protection.key()) {
-            switch_off(device, protection)?;
-        }
-    }
+pub fn sign_out(device: &dyn Device) -> Result<(), String> {
+    set(device, &COUNTDOWN_FLAGS.map(|flag| (flag, json!(true))))?;
+    set(device, &[(crate::LOGOUT_UNLOCKED, json!(true))])?;
+    set(device, &[(crate::SIGNED_OUT_KEY, json!(true))])?;
     device.stop_blocking();
     replace_blocks(device, &Map::new())?;
-    set(device, &COUNTDOWN_FLAGS.map(|flag| (flag, json!(true))))?;
-    device.write_preferences(&Map::new())?;
+    let mut kept = device.preferences()?;
+    kept.retain(|key, _| KEPT_AT_SIGN_OUT.contains(&key.as_str()));
+    device.write_preferences(&kept)?;
     for file in ACCOUNT_DATA {
         device.remove(file)?;
     }
+    device.start_blocking();
+    Ok(())
+}
+
+pub fn resume(device: &dyn Device) -> Result<(), String> {
+    set(device, &[(crate::SIGNED_OUT_KEY, json!(false)), (crate::LOGOUT_UNLOCKED, json!(false))])?;
     device.start_blocking();
     Ok(())
 }
@@ -115,12 +114,6 @@ pub fn adopt(device: &dyn Device, account: &Value) -> Result<(), String> {
     let settings = &account["settings"];
     let wanted = |protection: Protection| settings.get(protection.key()).and_then(Value::as_bool);
 
-    for protection in Protection::TURN_OFF {
-        if wanted(protection) == Some(false) && on(&device.preferences()?, protection.key()) {
-            switch_off(device, protection)?;
-        }
-    }
-
     let values: Vec<(&str, Value)> = [(live_sync::DELAY, "delayTimeOut"), (live_sync::OVERLAY, overlay_guard::KEY)]
         .into_iter()
         .filter_map(|(there, here)| live_sync::cloud_setting(settings, there).map(|value| (here, value)))
@@ -134,10 +127,7 @@ pub fn adopt(device: &dyn Device, account: &Value) -> Result<(), String> {
         if wanted(protection) != Some(true) {
             continue;
         }
-        let preferences = device.preferences()?;
-        let restrict = protection == Protection::Dns
-            && strict.is_some_and(|strict| strict != preferences.get(crate::DNS_STRICT).and_then(Value::as_bool).unwrap_or(true));
-        if !on(&preferences, protection.key()) || restrict {
+        if !on(&device.preferences()?, protection.key()) {
             if let Err(e) = device.turn_on(protection, strict.unwrap_or(true)) {
                 eprintln!("account settings: could not turn on {}: {e}", protection.key());
             }
@@ -178,18 +168,6 @@ impl Device for RealDevice {
         crate::write_json_map(&self.path("blockData.json")?, blocks)
     }
 
-    fn turn_off(&self, protection: Protection) -> Result<(), String> {
-        let app_handle = self.app_handle.clone();
-        tauri::async_runtime::block_on(async move {
-            match protection {
-                Protection::Dns => crate::turn_off_dns(app_handle).await,
-                Protection::Watchdog => crate::stop_watchdog(app_handle).await.map(|_| ()),
-                Protection::Content => crate::stop_settings_and_app_protection(app_handle).await.map(|_| ()),
-                Protection::Screen => crate::turn_off_screen_protection(app_handle),
-            }
-        })
-    }
-
     fn turn_on(&self, protection: Protection, strict_dns: bool) -> Result<(), String> {
         let app_handle = self.app_handle.clone();
         match protection {
@@ -208,6 +186,7 @@ impl Device for RealDevice {
 
     fn stop_blocking(&self) {
         crate::stop_settings_protection_worker();
+        crate::stop_vpn_detector_worker();
     }
 
     fn start_blocking(&self) {
@@ -230,7 +209,6 @@ mod tests {
         preferences: RefCell<Map<String, Value>>,
         blocks: RefCell<Map<String, Value>>,
         calls: RefCell<Vec<String>>,
-        refuses: Option<Protection>,
     }
 
     fn map(value: Value) -> Map<String, Value> {
@@ -264,16 +242,6 @@ mod tests {
             Ok(())
         }
 
-        fn turn_off(&self, protection: Protection) -> Result<(), String> {
-            if self.refuses == Some(protection) {
-                return Err("elevation canceled by user".to_string());
-            }
-            assert!(on(&self.preferences.borrow(), protection.unlock_flag()));
-            self.preferences.borrow_mut().insert(protection.key().to_string(), json!(false));
-            self.calls.borrow_mut().push(format!("off {protection:?}"));
-            Ok(())
-        }
-
         fn turn_on(&self, protection: Protection, strict_dns: bool) -> Result<(), String> {
             self.preferences.borrow_mut().insert(protection.key().to_string(), json!(true));
             self.calls.borrow_mut().push(format!("on {protection:?} {strict_dns}"));
@@ -304,22 +272,44 @@ mod tests {
     }
 
     #[test]
-    fn logging_out_turns_protection_off_and_leaves_nothing_behind() {
+    fn logging_out_keeps_the_main_settings_and_discards_the_rest() {
         let device = protected();
-        wipe(&device).unwrap();
-        assert!(device.preferences.borrow().is_empty());
+        sign_out(&device).unwrap();
+        assert_eq!(
+            Value::Object(device.preferences.borrow().clone()),
+            json!({
+                crate::PROTECTIVE_DNS_KEY: true, crate::CONTENT_KEY: true, crate::WATCHDOG_KEY: true,
+                crate::SIGNED_OUT_KEY: true
+            })
+        );
         assert!(device.blocks.borrow().is_empty());
         assert_eq!(
             *device.calls.borrow(),
-            ["off Dns", "off Content", "off Watchdog", "remove appUsage.json", "remove accountability.json", "remove live_sync.json", "remove overview_cache.json"]
+            ["remove appUsage.json", "remove accountability.json", "remove live_sync.json", "remove overview_cache.json"]
         );
     }
 
     #[test]
-    fn a_refused_prompt_stops_the_logout_before_anything_is_cleared() {
-        let device = FakeDevice { refuses: Some(Protection::Dns), ..protected() };
-        assert!(wipe(&device).is_err());
-        assert_eq!(device.blocks.borrow()["blockedWebsites"], json!(["a.com"]));
+    fn signing_in_again_resumes_enforcement_with_the_main_settings() {
+        let device = protected();
+        sign_out(&device).unwrap();
+        resume(&device).unwrap();
+        let preferences = device.preferences.borrow();
+        assert!(!crate::signed_out(&preferences));
+        assert_eq!(preferences[crate::LOGOUT_UNLOCKED], json!(false));
+        assert!(on(&preferences, crate::CONTENT_KEY));
+    }
+
+    #[test]
+    fn a_main_setting_that_is_on_stays_on_when_the_account_has_it_off() {
+        let device = protected();
+        device.preferences.borrow_mut().insert(crate::DNS_STRICT.to_string(), json!(true));
+        let account = json!({ "settings": {
+            crate::PROTECTIVE_DNS_KEY: true, crate::DNS_STRICT: false, crate::WATCHDOG_KEY: false
+        } });
+        adopt(&device, &account).unwrap();
+        assert!(on(&device.preferences.borrow(), crate::WATCHDOG_KEY));
+        assert!(on(&device.preferences.borrow(), crate::DNS_STRICT));
         assert!(device.calls.borrow().is_empty());
     }
 
@@ -336,7 +326,8 @@ mod tests {
         assert_eq!(device.blocks.borrow()["whitelistedWebsites"], json!([]));
         assert_eq!(device.preferences.borrow()["delayTimeOut"], json!(60000));
         assert_eq!(device.preferences.borrow()["delayUnlocked"], json!(false));
-        assert_eq!(*device.calls.borrow(), ["off Content"]);
+        assert!(on(&device.preferences.borrow(), crate::CONTENT_KEY));
+        assert!(device.calls.borrow().is_empty());
     }
 
     #[test]
