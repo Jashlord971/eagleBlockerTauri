@@ -8,7 +8,6 @@ interface Move {
   id: string;
   method: 'delay' | 'partner';
   holder: string;
-  deviceId: string;
   startedAt: number;
   endsAt?: number;
   partner?: string;
@@ -56,7 +55,7 @@ async function situation({ db, uid, deviceId }: Context) {
   const holder: string | null = await db.get(`users/${uid}/device/id`);
   const held = Boolean(holder) && holder !== deviceId;
   const saved: Move | null = await db.get(`moves/${uid}`);
-  const request = held && saved && saved.holder === holder && saved.deviceId === deviceId ? saved : null;
+  const request = held && saved && saved.holder === holder ? saved : null;
   return { holder, held, saved, request };
 }
 
@@ -85,12 +84,12 @@ async function describe(context: Context) {
 }
 
 async function ask(context: Context, { method }: any) {
-  const { db, uid, email, deviceId, now } = context;
+  const { db, uid, email, now } = context;
   const { holder, held, request } = await situation(context);
   if (!held) refuse('failed-precondition', 'This account can already sign in here');
   if (request) refuse('already-exists', 'A request is already waiting. Cancel it first');
   const id = crypto.randomBytes(12).toString('hex');
-  const entry = { id, method, holder, deviceId, startedAt: now };
+  const entry = { id, method, holder, startedAt: now };
   if (method === 'delay') {
     await db.update({ [`moves/${uid}`]: { ...entry, endsAt: now + (await delayOf(db, uid, now)) } });
   } else if (method === 'partner') {
