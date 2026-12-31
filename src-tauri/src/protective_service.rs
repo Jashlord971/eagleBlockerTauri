@@ -4,11 +4,15 @@ use std::time::Duration;
 
 use serde_json::{Map, Value};
 
+use tauri::Manager;
+
+use crate::service_parachute::{self, Restore};
 use crate::{service, SERVICE_KEY, SERVICE_UNLOCKED};
 
 pub const OVERLAY_CODE: &str = "service-down";
 const CHECK_EVERY: Duration = Duration::from_secs(5);
 const FAILURES_BEFORE_OVERLAY: u32 = 2;
+const WAIT_FOR_START_SECONDS: u32 = 20;
 
 pub static DOWN: AtomicBool = AtomicBool::new(false);
 
@@ -64,8 +68,8 @@ impl Control for Windows {
     }
 }
 
-pub fn needs_overlay(control: &dyn Control, wanted: bool, failures: &mut u32) -> bool {
-    if !wanted || control.running() || control.start_quietly() {
+pub fn needs_overlay(control: &dyn Control, wanted: bool, excused: bool, failures: &mut u32) -> bool {
+    if !wanted || control.running() || control.start_quietly() || excused {
         *failures = 0;
         return false;
     }
@@ -93,10 +97,21 @@ pub fn watch(app_handle: tauri::AppHandle) {
             let preferences = crate::get_preferences_path(&app_handle)
                 .and_then(|path| crate::read_preferences_file(&path))
                 .unwrap_or_default();
-            if needs_overlay(&Windows, wanted(&preferences), &mut failures) {
-                DOWN.store(true, Ordering::SeqCst);
-                let arguments = serde_json::json!({ "displayName": "", "processName": "", "code": OVERLAY_CODE });
-                let _ = crate::show_overlay(&app_handle, arguments);
+            let grant = service_parachute::grant_path(&app_handle).ok();
+            let excused = grant
+                .as_ref()
+                .is_some_and(|path| service_parachute::excused(&crate::RealMachine, path, crate::clock_now()));
+            if let Some(path) = grant.as_ref().filter(|_| Windows.running()) {
+                service_parachute::end(&crate::RealMachine, path);
+            }
+            if needs_overlay(&Windows, wanted(&preferences), excused, &mut failures) {
+                let shown = app_handle
+                    .get_window(crate::OVERLAY_LABEL)
+                    .is_some_and(|window| window.is_visible().unwrap_or(false));
+                if !DOWN.swap(true, Ordering::SeqCst) || !shown {
+                    let arguments = serde_json::json!({ "displayName": "", "processName": "", "code": OVERLAY_CODE });
+                    let _ = crate::show_overlay(&app_handle, arguments);
+                }
             } else if failures == 0 && DOWN.swap(false, Ordering::SeqCst) {
                 crate::reload_from_service();
                 crate::close_overlay_window(app_handle.clone());
@@ -113,10 +128,31 @@ pub async fn restore_service(window: tauri::Window) -> Result<(), String> {
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let exe = exe.to_string_lossy().replace('"', "");
-    match restore_command(&service::state(), &exe) {
-        Some(command) => crate::run_elevated_command(command).await,
-        None => Ok(()),
+    let Some(command) = restore_command(&service::state(), &exe) else { return Ok(()) };
+    let restore = tauri::async_runtime::spawn_blocking(move || restore_now(&command))
+        .await
+        .map_err(|e| e.to_string())??;
+    service_parachute::note(&restore);
+    match restore {
+        Restore::Restored => Ok(()),
+        Restore::Declined => Err("Administrator access was not given.".to_string()),
+        Restore::Failed => Err("The service still did not start.".to_string()),
     }
+}
+
+fn restore_now(command: &str) -> Result<Restore, String> {
+    let script = service_parachute::restore_script(command);
+    let output = crate::run_hidden_output("powershell", &["-NoProfile", "-NonInteractive", "-Command", &script])
+        .map_err(|e| e.to_string())?;
+    let exit = output.status.code();
+    let mut running = Windows.running();
+    let mut waited = 0;
+    while !running && service_parachute::outcome(exit, false) == Restore::Failed && waited < WAIT_FOR_START_SECONDS {
+        thread::sleep(Duration::from_secs(1));
+        running = Windows.running();
+        waited += 1;
+    }
+    Ok(service_parachute::outcome(exit, running))
 }
 
 #[tauri::command]
@@ -176,7 +212,7 @@ mod tests {
     fn a_stopped_service_is_started_without_bothering_anyone() {
         let control = fake(false, true);
         let mut failures = 0;
-        assert!(!needs_overlay(&control, true, &mut failures));
+        assert!(!needs_overlay(&control, true, false, &mut failures));
         assert_eq!(control.starts.get(), 1);
     }
 
@@ -184,17 +220,25 @@ mod tests {
     fn the_screen_is_covered_only_after_the_service_fails_to_start_twice() {
         let control = fake(false, false);
         let mut failures = 0;
-        assert!(!needs_overlay(&control, true, &mut failures));
-        assert!(needs_overlay(&control, true, &mut failures));
-        assert!(!needs_overlay(&fake(true, false), true, &mut failures));
+        assert!(!needs_overlay(&control, true, false, &mut failures));
+        assert!(needs_overlay(&control, true, false, &mut failures));
+        assert!(!needs_overlay(&fake(true, false), true, false, &mut failures));
         assert_eq!(failures, 0);
+    }
+
+    #[test]
+    fn an_override_hides_the_overlay_but_the_service_is_still_retried() {
+        let control = fake(false, false);
+        let mut failures = 1;
+        assert!(!needs_overlay(&control, true, true, &mut failures));
+        assert_eq!((control.starts.get(), failures), (1, 0));
     }
 
     #[test]
     fn nothing_is_started_when_the_service_is_not_wanted() {
         let control = fake(false, false);
         let mut failures = 1;
-        assert!(!needs_overlay(&control, false, &mut failures));
+        assert!(!needs_overlay(&control, false, false, &mut failures));
         assert_eq!((control.starts.get(), failures), (0, 0));
     }
 

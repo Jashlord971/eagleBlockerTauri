@@ -39,6 +39,21 @@ pub fn redeem(
     now: u64,
     apply: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
+    redeem_from(CODES, database, files, path, uid, token, entered, now, apply)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn redeem_from(
+    codes: &str,
+    database: &dyn Database,
+    files: &dyn Files,
+    path: &PathBuf,
+    uid: &str,
+    token: &str,
+    entered: &str,
+    now: u64,
+    apply: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     let entered = entered.trim();
     if entered.len() != CODE_LENGTH || !entered.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err("The code must be exactly 8 digits.".to_string());
@@ -46,13 +61,13 @@ pub fn redeem(
     if attempts_left(files, path, now) == 0 {
         return Err("Too many failed attempts. Please try again tomorrow.".to_string());
     }
-    let stored = database.get(&format!("{CODES}/{uid}"), token)?;
+    let stored = database.get(&format!("{codes}/{uid}"), token)?;
     files.write(path, &json!({ "used": used(files, path, now) + 1, "lastAt": now }).to_string())?;
     if stored_code(&stored).as_deref() != Some(entered) {
         let left = attempts_left(files, path, now);
         return Err(format!("Invalid code. {left} attempts remaining."));
     }
-    database.update(CODES, token, &json!({ uid: null }))?;
+    database.update(codes, token, &json!({ uid: null }))?;
     apply()?;
     files.write(path, "")
 }

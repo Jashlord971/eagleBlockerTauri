@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const vm = require('node:vm');
 
 const read = name => fs.readFileSync(path.join(__dirname, '../src', name), 'utf8');
 
@@ -16,6 +17,23 @@ test('the other switches check for the service before turning on', () => {
     for (const input of ['protectiveDnsSwitch', 'settingsAndAppProtectionSwitch', 'watchdogSwitch', 'screenSwitch']) {
         assert.ok(screen.includes(`withProtectiveService(${input},`), input);
     }
+});
+
+test('the override instructions name the account and the 3 day limit', () => {
+    const sandbox = {
+        window: { __TAURI__: { event: {}, tauri: {} } },
+        document: { addEventListener() {} },
+    };
+    vm.runInNewContext(read('overlayWindow.js'), sandbox);
+    const help = sandbox.parachuteHelp('ann@example.com');
+    assert.match(help, /ann@example\.com/);
+    assert.match(help, /3 days, or until the service is restored/);
+    assert.match(sandbox.parachuteHelp(null), /only be issued to a signed-in account/);
+});
+
+test('the code box stays hidden until the screen is told to show it', () => {
+    assert.match(read('overlayWindow.html'), /<div id="parachute" style="display: none;/);
+    assert.match(read('overlayWindow.js'), /if\(!info\.available\)\{\s*return;/);
 });
 
 test('the overlay offers to restore a stopped service without a wait', () => {
