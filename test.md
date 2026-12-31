@@ -42,7 +42,7 @@ Resolver code: `src-tauri/src/dns_sinkhole.rs`.
 | 5 | Fallback leak | With the resolver up and two DNS servers set, look up a blocked name a few hundred times and count unblocked answers | Zero. If any leak, change how the fallback is set up |
 | 6 | Browser uses it | Open a blocked subdomain in Chrome and Edge (browser Secure DNS off) | Blocked page or a failed load |
 | 7 | Safe search | Search on Google, Bing, DuckDuckGo and Brave | Safe-search results |
-| 8 | Safe search with the resolver down | Stop the resolver, search again | The hosts-file lines still enforce it |
+| 8 | Old hosts-file lines | Turn DNS protection on with old safe search lines in the hosts file | The old lines are removed with no extra admin prompt |
 | 9 | Turning off | Turn DNS protection off through the delay | Original adapter DNS restored, resolver stopped |
 
 ### Blocked page (once built)

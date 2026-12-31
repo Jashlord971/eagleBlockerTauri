@@ -23,12 +23,11 @@ pub const REMOTE_SWITCHES: [&str; 2] = ["blockSettingsSwitch", "screenCapturePro
 const RATE_LIMIT_MS: u64 = 6 * 60 * 60 * 1000;
 const STALE_AFTER_MS: u64 = 2 * 24 * 60 * 60 * 1000;
 const STATE_FILE: &str = "accountability.json";
-const SHARED_SETTINGS: [&str; 7] = [
+const SHARED_SETTINGS: [&str; 6] = [
     "delayTimeOut",
     "blockSettingsSwitch",
     "enableProtectiveDNS",
     "dnsStrict",
-    "enforceSafeSearch",
     "watchdogService",
     "screenCaptureProtection",
 ];
@@ -1053,10 +1052,10 @@ mod tests {
     fn settings_are_shared_only_while_there_is_a_partner() {
         let database = partnered();
         let mut mine = state("sam");
-        let preferences = json!({ "enforceSafeSearch": true, "delayTimeOut": 9, "dnsUnlocked": true, "timerInfo": {} });
+        let preferences = json!({ "enableProtectiveDNS": true, "delayTimeOut": 9, "dnsUnlocked": true, "timerInfo": {} });
         let blocks = json!({ "blockedWebsites": ["a.com"], "allowedForUnblockWebsites": ["a.com"] });
         let shared = shared_view(preferences.as_object().unwrap(), blocks.as_object().unwrap());
-        assert_eq!(shared["settings"], json!({ "enforceSafeSearch": true, "delayTimeOut": 9 }));
+        assert_eq!(shared["settings"], json!({ "enableProtectiveDNS": true, "delayTimeOut": 9 }));
         assert_eq!(shared["lists"], json!({ "blockedWebsites": ["a.com"] }));
 
         sync(&database, &me("sam"), &mut mine, &shared).unwrap();

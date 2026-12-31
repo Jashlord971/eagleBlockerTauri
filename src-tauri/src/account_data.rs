@@ -5,20 +5,18 @@ use crate::{app_rules, live_sync, overlay_guard, site_rules};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Protection {
     Dns,
-    SafeSearch,
     Watchdog,
     Content,
     Screen,
 }
 
 impl Protection {
-    const TURN_OFF: [Protection; 5] = [Self::Dns, Self::SafeSearch, Self::Content, Self::Watchdog, Self::Screen];
-    const TURN_ON: [Protection; 5] = [Self::Dns, Self::SafeSearch, Self::Watchdog, Self::Content, Self::Screen];
+    const TURN_OFF: [Protection; 4] = [Self::Dns, Self::Content, Self::Watchdog, Self::Screen];
+    const TURN_ON: [Protection; 4] = [Self::Dns, Self::Watchdog, Self::Content, Self::Screen];
 
     fn key(self) -> &'static str {
         match self {
             Self::Dns => "enableProtectiveDNS",
-            Self::SafeSearch => "enforceSafeSearch",
             Self::Watchdog => crate::WATCHDOG_KEY,
             Self::Content => "blockSettingsSwitch",
             Self::Screen => crate::SCREEN_KEY,
@@ -28,7 +26,6 @@ impl Protection {
     fn unlock_flag(self) -> &'static str {
         match self {
             Self::Dns => crate::DNS_UNLOCKED,
-            Self::SafeSearch => crate::SAFE_SEARCH_UNLOCKED,
             Self::Watchdog => crate::WATCHDOG_UNLOCKED,
             Self::Content => crate::SETTINGS_UNLOCKED,
             Self::Screen => crate::SCREEN_UNLOCKED,
@@ -186,7 +183,6 @@ impl Device for RealDevice {
         tauri::async_runtime::block_on(async move {
             match protection {
                 Protection::Dns => crate::turn_off_dns(app_handle).await,
-                Protection::SafeSearch => crate::turn_off_safe_search(app_handle).await,
                 Protection::Watchdog => crate::stop_watchdog(app_handle).await.map(|_| ()),
                 Protection::Content => crate::stop_settings_and_app_protection(app_handle).await.map(|_| ()),
                 Protection::Screen => crate::turn_off_screen_protection(app_handle),
@@ -198,7 +194,6 @@ impl Device for RealDevice {
         let app_handle = self.app_handle.clone();
         match protection {
             Protection::Dns => tauri::async_runtime::block_on(crate::turn_on_dns(strict_dns, app_handle)),
-            Protection::SafeSearch => tauri::async_runtime::block_on(crate::enable_safe_search(app_handle)).map(|_| ()),
             Protection::Watchdog => tauri::async_runtime::block_on(crate::start_watchdog(app_handle)).map(|_| ()),
             Protection::Content | Protection::Screen => self.switch_on(protection.key()),
         }
@@ -341,7 +336,7 @@ mod tests {
         assert_eq!(device.blocks.borrow()["whitelistedWebsites"], json!([]));
         assert_eq!(device.preferences.borrow()["delayTimeOut"], json!(60000));
         assert_eq!(device.preferences.borrow()["delayUnlocked"], json!(false));
-        assert_eq!(*device.calls.borrow(), ["off Content", "on SafeSearch true"]);
+        assert_eq!(*device.calls.borrow(), ["off Content"]);
     }
 
     #[test]

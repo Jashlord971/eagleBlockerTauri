@@ -9,7 +9,6 @@ const KEYS = [
     'overlayRestrictedContent',
     "enableProtectiveDNS",
     'blockSettingsSwitch',
-    "enforceSafeSearch",
     'watchdogService',
     'screenCaptureProtection'
 ];
@@ -68,7 +67,6 @@ function init(){
     initializeOverlaySwitch();
     initializeEnableProtectiveDns();
     initializeSettingsAndAppProtection();
-    initializeSafeSearchProtection();
     initializeWatchdog();
     initializeScreenCaptureProtection();
     listenForRefresh();
@@ -282,46 +280,6 @@ async function initializeSettingsAndAppProtection(){
     });
 }
 
-async function initializeSafeSearchProtection(){
-    const key = "enforceSafeSearch";
-    const safeSearchSwitch = document.getElementById(key);
-    if(!safeSearchSwitch){
-        return;
-    }
-
-    const isChecked = await getPreference(key) && isSafeSearchEnabled();
-    safeSearchSwitch.checked = isChecked;
-
-    const turnOffSafeSearch = () => invoke('turn_off_safe_search')
-        .then(() => window.location.reload())
-        .catch(error => console.log(error));
-
-    if(await getPreference('safeSearchUnlocked')){
-        showRowButton('safeSearchButton', 'Remove lock', turnOffSafeSearch);
-    }
-
-    safeSearchSwitch.addEventListener('change', async () => {
-        if(await getPreference('safeSearchUnlocked')){
-            safeSearchSwitch.checked = true;
-            void turnOffSafeSearch();
-            return;
-        }
-
-        const isSafeSearchEnabledLocally = await isSafeSearchEnabled();
-        const isSafeSearchEnabledValue = await getPreference(key) && isSafeSearchEnabledLocally;
-        if(isSafeSearchEnabledValue){
-            safeSearchSwitch.checked = true;
-            openConfirmationDialog(key);
-        }
-        else if(isSafeSearchEnabledLocally){
-            saveSharedPreference(key);
-        }
-        else{
-            invoke('enable_safe_search');
-        }
-    });
-}
-
 async function initializeWatchdog(){
     const key = 'watchdogService';
     const watchdogSwitch = document.getElementById(key);
@@ -399,10 +357,6 @@ async function initializeScreenCaptureProtection(){
             saveSharedPreference(key);
         }
     });
-}
-
-function isSafeSearchEnabled(){
-    return invoke('is_safe_search_enabled');
 }
 
 function listenForRefresh(){

@@ -24,11 +24,10 @@ const RETRY_REFRESH: Duration = Duration::from_secs(30);
 const FIRST_RECONNECT: Duration = Duration::from_secs(5);
 const LAST_RECONNECT: Duration = Duration::from_secs(300);
 const BLOCKED_LISTS: [&str; 2] = ["blockedWebsites", "blockedApps"];
-const SWITCHES: [&str; 6] = [
+const SWITCHES: [&str; 5] = [
     "blockSettingsSwitch",
     "enableProtectiveDNS",
     "dnsStrict",
-    "enforceSafeSearch",
     "watchdogService",
     "screenCaptureProtection",
 ];

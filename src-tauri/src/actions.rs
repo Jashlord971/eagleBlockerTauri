@@ -9,8 +9,7 @@ const PLAIN_SWITCHES: [(&str, &str); 2] = [
     (crate::new_installs::SWITCH, "turn off blocking of new installations"),
 ];
 
-const SWITCHES: [(&str, &str, &str); 6] = [
-    ("enforceSafeSearch", crate::SAFE_SEARCH_UNLOCKED, "turn off Safe Search"),
+const SWITCHES: [(&str, &str, &str); 5] = [
     ("enableProtectiveDNS", crate::DNS_UNLOCKED, "turn off Protective DNS"),
     (crate::DNS_LENIENT_REQUEST, crate::DNS_LENIENT_UNLOCKED, "switch to less strict DNS"),
     ("blockSettingsSwitch", crate::SETTINGS_UNLOCKED, "turn off Content Protection"),
@@ -163,7 +162,7 @@ mod tests {
             let key = [
                 crate::DELAY_SETTINGS,
                 crate::DELAY_UNLOCKED,
-                crate::SAFE_SEARCH_UNLOCKED,
+                crate::DNS_UNLOCKED,
                 OVERLAY_SWITCH,
             ]
             .into_iter()
@@ -189,7 +188,6 @@ mod tests {
         let cases = [
             ("delayTimeOut", Some(3_600_000), "shorten the delay to 1 hour", 3),
             ("overlayTimeout", Some(30_000), "shorten the overlay timeout to 30 seconds", 3),
-            ("enforceSafeSearch", None, "turn off Safe Search", 1),
             ("enableProtectiveDNS", None, "turn off Protective DNS", 1),
             ("dnsLenient", None, "switch to less strict DNS", 1),
             ("blockSettingsSwitch", None, "turn off Content Protection", 1),
@@ -220,7 +218,7 @@ mod tests {
             ("overlayUnlocked", None),
             ("delayUnlocked", None),
             ("autoStart", None),
-            ("enforceSafeSearch", Some(1)),
+            ("enforceSafeSearch", None),
             ("blockedWebsites-->a.com", None),
             ("allowedForUnblockApps-->", None),
             ("approvalMode", None),

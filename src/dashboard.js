@@ -124,7 +124,7 @@ function showMentee(person, account) {
     details.appendChild(listBlock('Protection', [
         `Content Protection: ${onOff(settings.blockSettingsSwitch)}`,
         `Protective DNS: ${onOff(settings.enableProtectiveDNS)}`,
-        `Safe Search: ${onOff(settings.enforceSafeSearch)}`,
+        ...('enforceSafeSearch' in settings ? [`Safe Search: ${onOff(settings.enforceSafeSearch)}`] : []),
         `Settings and App Protection: ${onOff(settings.watchdogService)}`,
         `Screen protection: ${onOff(settings.screenCaptureProtection)}`,
         `Delay: ${duration(settings.delayTimeOut ?? 180000)}`,

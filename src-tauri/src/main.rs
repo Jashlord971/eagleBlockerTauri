@@ -44,7 +44,7 @@ mod trusted_clock;
 mod vpn_extensions;
 
 use tauri::WindowEvent;
-use std::net::{IpAddr, TcpListener, ToSocketAddrs};
+use std::net::{IpAddr, TcpListener};
 use std::fs;
 use std::path::PathBuf;
 use tauri::api::path::app_data_dir;
@@ -245,7 +245,6 @@ const BLOCKED_SEARCH: [&str; 13] = [
 ];
 
 const RETIRED_SEARCH_ENTRY: &str = "yandex.com/images";
-const SAFE_SEARCH_UNLOCKED: &str = "safeSearchUnlocked";
 const DNS_UNLOCKED: &str = "dnsUnlocked";
 const DNS_LENIENT_UNLOCKED: &str = "dnsLenientUnlocked";
 const SETTINGS_UNLOCKED: &str = "settingsUnlocked";
@@ -304,9 +303,6 @@ fn write_preferences_file(path: &PathBuf, preferences: &Map<String, Value>) -> R
 }
 
 fn apply_preference(preferences: &mut Map<String, Value>, key: &str, value: Value) {
-    if key == "enforceSafeSearch" && value == Value::Bool(true) {
-        preferences.insert(SAFE_SEARCH_UNLOCKED.to_string(), Value::Bool(false));
-    }
     if key == "enableProtectiveDNS" && value == Value::Bool(true) {
         preferences.insert(DNS_UNLOCKED.to_string(), Value::Bool(false));
         preferences.insert(DNS_LENIENT_UNLOCKED.to_string(), Value::Bool(false));
@@ -325,7 +321,7 @@ fn apply_preference(preferences: &mut Map<String, Value>, key: &str, value: Valu
 
 fn ui_may_save(current_delay: u64, key: &str, value: &Value) -> bool {
     match key {
-        "enableProtectiveDNS" | "enforceSafeSearch" | "blockSettingsSwitch" | "overlayRestrictedContent" | new_installs::SWITCH | WATCHDOG_KEY | SCREEN_KEY => {
+        "enableProtectiveDNS" | "blockSettingsSwitch" | "overlayRestrictedContent" | new_installs::SWITCH | WATCHDOG_KEY | SCREEN_KEY => {
             *value == Value::Bool(true)
         }
         DELAY_SETTINGS => value.as_u64().is_some_and(|delay| delay > current_delay),
@@ -411,7 +407,7 @@ fn settings_while_service_is_down(path: &PathBuf, mut local: Map<String, Value>)
         local.insert("blockSettingsSwitch".to_string(), Value::Bool(true));
         local.insert(WATCHDOG_KEY.to_string(), Value::Bool(true));
         local.insert(DELAY_UNLOCKED.to_string(), Value::Bool(false));
-        for key in ["enforceSafeSearch", "enableProtectiveDNS", DNS_LENIENT_REQUEST, "blockSettingsSwitch", WATCHDOG_KEY, SCREEN_KEY] {
+        for key in ["enableProtectiveDNS", DNS_LENIENT_REQUEST, "blockSettingsSwitch", WATCHDOG_KEY, SCREEN_KEY] {
             if let Some(flag) = unlock_flag(key) {
                 local.insert(flag.to_string(), Value::Bool(false));
             }
@@ -800,7 +796,8 @@ async fn turn_on_dns(is_strict: bool, app_handle: tauri::AppHandle) -> Result<()
     }
 
     let local = dns_runtime::start(is_strict, dns_source(&app_handle)?);
-    configure_safe_dns(&interface_name, is_strict, local).await.map_err(|e| {
+    let cleaned = stage_hosts_cleanup(&app_handle);
+    configure_safe_dns(&interface_name, is_strict, local, cleaned.as_deref()).await.map_err(|e| {
         dns_runtime::stop();
         eprintln!("turn_on_dns: configure_safe_dns failed: {}", e);
         let elow = e.to_lowercase();
@@ -1060,7 +1057,8 @@ async fn turn_off_dns(app_handle: tauri::AppHandle) -> Result<(), String> {
         dns_command("ipv6", &interface_name, &recorded_servers(before, "servers6")),
         secure_dns_restore_command(r"HKLM\SOFTWARE\Policies")
     );
-    run_elevated_command(command).await?;
+    let cleaned = stage_hosts_cleanup(&app_handle);
+    run_elevated_command(with_hosts_cleanup(command, cleaned.as_deref())).await?;
 
     dns_runtime::stop();
     dns_cache_set(false);
@@ -1198,7 +1196,12 @@ fn nrpt_command(servers: &[&str]) -> String {
     format!("powershell -NoProfile -NonInteractive -Command \"{script}\" && ipconfig /flushdns >nul")
 }
 
-async fn configure_safe_dns(interface_name: &str, is_strict: bool, local: dns_runtime::Local) -> Result<(), String> {
+async fn configure_safe_dns(
+    interface_name: &str,
+    is_strict: bool,
+    local: dns_runtime::Local,
+    cleaned: Option<&Path>,
+) -> Result<(), String> {
     let (v4, v6) = dns_runtime::dns_servers(is_strict, local);
     let servers: Vec<&str> = v4.iter().chain(v6.iter()).map(String::as_str).collect();
     let command = format!(
@@ -1207,20 +1210,9 @@ async fn configure_safe_dns(interface_name: &str, is_strict: bool, local: dns_ru
         nrpt_command(&servers),
         secure_dns_off_command(r"HKLM\SOFTWARE\Policies")
     );
+    let command = with_hosts_cleanup(command, cleaned);
     println!("Command: {}", &command);
     run_elevated_command(command).await
-}
-
-#[tauri::command]
-fn is_safe_search_enabled() -> Result<bool, String> {
-
-    match std::fs::read_to_string(HOSTS_PATH) {
-        Ok(content) => Ok(search_hosts_enforced(&content)),
-        Err(e) => {
-            eprintln!("Error reading hosts file ({}): {}", HOSTS_PATH, e);
-            Ok(false)
-        }
-    }
 }
 
 fn with_www(domain: &str) -> [String; 2] {
@@ -1231,63 +1223,6 @@ fn host_line(line: &str) -> Option<(&str, &str)> {
     let mut parts = line.split_whitespace();
     let address = parts.next().filter(|address| !address.starts_with('#'))?;
     parts.next().map(|name| (address, name))
-}
-
-fn safe_address(host: &str) -> Option<IpAddr> {
-    (host, 443).to_socket_addrs().ok()?.map(|address| address.ip()).find(IpAddr::is_ipv4)
-}
-
-fn search_hosts(resolve: impl Fn(&str) -> Option<IpAddr>) -> Result<Vec<(String, String)>, String> {
-    let mut entries = Vec::new();
-    for (safe_host, domains) in SAFE_SEARCH {
-        let address = resolve(safe_host).ok_or_else(|| format!("could not look up {safe_host}"))?.to_string();
-        for name in domains.iter().flat_map(|domain| with_www(domain)) {
-            entries.push((address.clone(), name));
-        }
-    }
-    for name in BLOCKED_SEARCH.iter().flat_map(|domain| with_www(domain)) {
-        entries.push(("127.0.0.1".to_string(), name));
-    }
-    Ok(entries)
-}
-
-fn apply_search_hosts(current: &str, entries: &[(String, String)]) -> String {
-    let managed: HashSet<&str> = entries
-        .iter()
-        .map(|(_, name)| name.as_str())
-        .chain([RETIRED_SEARCH_ENTRY])
-        .collect();
-
-    let mut lines: Vec<String> = current
-        .lines()
-        .filter(|line| {
-            host_line(line).map_or(true, |(address, name)| address == "127.0.0.1" && name != RETIRED_SEARCH_ENTRY || !managed.contains(name))
-        })
-        .map(str::to_string)
-        .collect();
-
-    let kept: HashSet<String> = lines.iter().filter_map(|line| host_line(line)).map(|(_, name)| name.to_string()).collect();
-    lines.extend(
-        entries
-            .iter()
-            .filter(|(_, name)| !kept.contains(name))
-            .map(|(address, name)| format!("{address} {name}")),
-    );
-    lines.join("\r\n") + "\r\n"
-}
-
-fn search_hosts_enforced(current: &str) -> bool {
-    let entries: HashSet<(&str, &str)> = current.lines().filter_map(host_line).collect();
-    let forced = SAFE_SEARCH
-        .iter()
-        .flat_map(|(_, domains)| domains.iter())
-        .flat_map(|domain| with_www(domain))
-        .all(|name| entries.iter().any(|(_, existing)| *existing == name));
-    let blocked = BLOCKED_SEARCH
-        .iter()
-        .flat_map(|domain| with_www(domain))
-        .all(|name| entries.contains(&("127.0.0.1", name.as_str())));
-    forced && blocked
 }
 
 fn remove_search_hosts(current: &str, user_blocked: &HashSet<String>) -> String {
@@ -1315,9 +1250,10 @@ fn remove_search_hosts(current: &str, user_blocked: &HashSet<String>) -> String 
     lines.join("\r\n") + "\r\n"
 }
 
-async fn disable_safe_search(app_handle: &tauri::AppHandle) -> Result<(), String> {
-    let current = fs::read_to_string(HOSTS_PATH).map_err(|e| format!("failed to read hosts file: {}", e))?;
-    let user_blocked: HashSet<String> = load_block_data(app_handle)?
+fn stage_hosts_cleanup(app_handle: &tauri::AppHandle) -> Option<PathBuf> {
+    let current = fs::read_to_string(HOSTS_PATH).ok()?;
+    let user_blocked: HashSet<String> = load_block_data(app_handle)
+        .ok()?
         .get("blockedWebsites")
         .and_then(Value::as_array)
         .map(|sites| sites.iter().filter_map(Value::as_str).map(str::to_string).collect())
@@ -1325,66 +1261,19 @@ async fn disable_safe_search(app_handle: &tauri::AppHandle) -> Result<(), String
 
     let updated = remove_search_hosts(&current, &user_blocked);
     if updated.lines().eq(current.lines()) {
-        return Ok(());
+        return None;
     }
 
-    let temp_path = env::temp_dir().join("eagleblocker_hosts_search_off_tmp");
-    fs::write(&temp_path, updated).map_err(|e| format!("failed to write temp hosts file: {}", e))?;
-    let cmd = replace_file_command(&temp_path.to_string_lossy(), HOSTS_PATH);
-    let result = run_elevated_command(cmd).await;
-    let _ = fs::remove_file(&temp_path);
-    result
+    let temp_path = env::temp_dir().join("eagleblocker_hosts_cleanup_tmp");
+    fs::write(&temp_path, updated).ok()?;
+    Some(temp_path)
 }
 
-#[tauri::command]
-async fn turn_off_safe_search(app_handle: tauri::AppHandle) -> Result<(), String> {
-    if !read_preference(SAFE_SEARCH_UNLOCKED.to_string(), app_handle.clone())? {
-        return Err("safe search is locked".into());
+fn with_hosts_cleanup(command: String, cleaned: Option<&Path>) -> String {
+    match cleaned {
+        Some(path) => format!("{command} && ({} || ver >nul)", replace_file_command(&path.to_string_lossy(), HOSTS_PATH)),
+        None => command,
     }
-    disable_safe_search(&app_handle).await?;
-    store_preference("enforceSafeSearch".to_string(), Value::Bool(false), app_handle.clone())?;
-    store_preference(SAFE_SEARCH_UNLOCKED.to_string(), Value::Bool(false), app_handle)
-}
-
-#[tauri::command]
-async fn enable_safe_search(app_handle: tauri::AppHandle) -> Result<bool, String>{
-    let current = match std::fs::read_to_string(HOSTS_PATH) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("add_safe_search_hosts: failed to read hosts file: {}", e);
-            String::new()
-        }
-    };
-
-    if search_hosts_enforced(&current) {
-        return Ok(false);
-    }
-
-    let entries = search_hosts(safe_address)?;
-
-    let mut temp_path = env::temp_dir();
-    temp_path.push("eagleblocker_hosts_tmp");
-    let temp_path_str = temp_path.to_string_lossy().into_owned();
-    
-    fs::write(&temp_path, apply_search_hosts(&current, &entries))
-        .map_err(|e| format!("failed to write temp hosts file: {}", e))?;
-
-    let cmd = replace_file_command(&temp_path_str, HOSTS_PATH);
-
-    let result = run_elevated_command(cmd).await;
-    let _ = std::fs::remove_file(&temp_path);
-    result.map_err(|e| format!("elevated copy failed: {}", e))?;
-
-    if let Err(e) = store_preference(
-        "enforceSafeSearch".to_string(),
-        serde_json::Value::Bool(true),
-        app_handle.clone(),
-    ) {
-        eprintln!("add_safe_search_hosts: failed to save preference: {}", e);
-    }
-    let _ = turn_on_settings_and_app_protection(app_handle);
-
-    Ok(true)
 }
 
 fn get_active_window_title_fast() -> Result<String, String> {
@@ -1730,9 +1619,7 @@ fn remove_system_proxy(window: tauri::Window) -> Result<bool, String> {
 }
 
 fn requires_supported_browser(prefs: &Map<String, Value>) -> bool {
-    ["enableProtectiveDNS", "enforceSafeSearch"]
-        .iter()
-        .any(|key| prefs.get(*key).and_then(Value::as_bool).unwrap_or(false))
+    prefs.get("enableProtectiveDNS").and_then(Value::as_bool).unwrap_or(false)
 }
 
 fn exe_from_browser_command(command: &str) -> Option<String> {
@@ -4119,9 +4006,6 @@ fn main() {
             turn_on_dns,
             turn_off_dns,
             is_dns_strict,
-            is_safe_search_enabled,
-            enable_safe_search,
-            turn_off_safe_search,
             turn_on_settings_and_app_protection,
             close_app,
             remove_system_proxy,
@@ -4599,7 +4483,7 @@ mod tests {
 
     #[test]
     fn ui_can_only_make_settings_stricter() {
-        for switch in ["enableProtectiveDNS", "enforceSafeSearch", "blockSettingsSwitch", "blockNewInstallations", WATCHDOG_KEY] {
+        for switch in ["enableProtectiveDNS","blockSettingsSwitch", "blockNewInstallations", WATCHDOG_KEY] {
             assert!(ui_may_save(1000, switch, &json!(true)));
             assert!(!ui_may_save(1000, switch, &json!(false)));
         }
@@ -4607,7 +4491,7 @@ mod tests {
         for delay in [json!(1000), json!(1), json!(null), json!("5000")] {
             assert!(!ui_may_save(1000, DELAY_SETTINGS, &delay));
         }
-        for key in [SAFE_SEARCH_UNLOCKED, "timerInfo"] {
+        for key in [DNS_UNLOCKED, "timerInfo"] {
             assert!(!ui_may_save(1000, key, &json!(true)));
         }
     }
@@ -4672,14 +4556,12 @@ mod tests {
     }
 
     #[test]
-    fn either_dns_or_safe_search_requires_a_supported_browser() {
-        for (dns, safe_search, expected) in
-            [(false, false, false), (true, false, true), (false, true, true), (true, true, true)]
-        {
+    fn only_protective_dns_requires_a_supported_browser() {
+        for dns in [false, true] {
             let mut prefs = Map::new();
             prefs.insert("enableProtectiveDNS".to_string(), json!(dns));
-            prefs.insert("enforceSafeSearch".to_string(), json!(safe_search));
-            assert_eq!(requires_supported_browser(&prefs), expected);
+            prefs.insert("enforceSafeSearch".to_string(), json!(true));
+            assert_eq!(requires_supported_browser(&prefs), dns);
         }
         assert!(!requires_supported_browser(&Map::new()));
     }
@@ -4697,56 +4579,21 @@ mod tests {
     }
 
     #[test]
-    fn search_engines_are_forced_safe_or_blocked() {
-        let entries = search_hosts(|_| Some("10.0.0.1".parse().unwrap())).unwrap();
-        let old = "# hosts\r\n204.79.197.220 bing.com\r\n213.180.204.92 www.yandex.com\r\n127.0.0.1 yandex.com/images\r\n127.0.0.1 duckduckgo.com\r\n127.0.0.1 example.com\r\n";
-        assert!(!search_hosts_enforced(old));
+    fn old_safe_search_hosts_entries_are_removed() {
+        let old = "# hosts\r\n216.239.38.120 www.google.com\r\n10.0.0.1 bing.com\r\n127.0.0.1 search.yahoo.com\r\n127.0.0.1 yandex.com/images\r\n127.0.0.1 ecosia.org\r\n127.0.0.1 example.com\r\n";
+        let user_blocked: HashSet<String> = ["ecosia.org"].map(String::from).into();
 
-        let new = apply_search_hosts(old, &entries);
-        let lines: Vec<&str> = new.lines().collect();
-        for expected in [
-            "# hosts",
-            "127.0.0.1 example.com",
-            "127.0.0.1 duckduckgo.com",
-            "10.0.0.1 bing.com",
-            "10.0.0.1 www.google.ca",
-            "127.0.0.1 www.yandex.com",
-            "127.0.0.1 search.yahoo.com",
-            "127.0.0.1 ecosia.org",
-        ] {
-            assert!(lines.contains(&expected), "{expected}");
-        }
-        for removed in ["204.79.197.220 bing.com", "213.180.204.92 www.yandex.com", "127.0.0.1 yandex.com/images", "10.0.0.1 duckduckgo.com"] {
-            assert!(!lines.contains(&removed), "{removed}");
-        }
-        assert!(search_hosts_enforced(&new));
-        let again = apply_search_hosts(&new, &entries);
-        let mut first: Vec<&str> = new.lines().collect();
-        let mut second: Vec<&str> = again.lines().collect();
-        first.sort();
-        second.sort();
-        assert_eq!(first, second);
+        let after = remove_search_hosts(old, &user_blocked);
+
+        assert_eq!(after, "# hosts\r\n127.0.0.1 ecosia.org\r\n127.0.0.1 example.com\r\n");
     }
 
     #[test]
-    fn turning_safe_search_on_again_locks_it() {
-        let mut prefs = Map::new();
-        apply_preference(&mut prefs, SAFE_SEARCH_UNLOCKED, json!(true));
-        apply_preference(&mut prefs, "enforceSafeSearch", json!(false));
-        assert_eq!(prefs.get(SAFE_SEARCH_UNLOCKED), Some(&json!(true)));
-        apply_preference(&mut prefs, "enforceSafeSearch", json!(true));
-        assert_eq!(prefs.get(SAFE_SEARCH_UNLOCKED), Some(&json!(false)));
-    }
-
-    #[test]
-    fn turning_safe_search_off_keeps_the_users_own_blocks() {
-        let entries = search_hosts(|_| Some("10.0.0.1".parse().unwrap())).unwrap();
-        let before = "# hosts\r\n127.0.0.1 example.com\r\n127.0.0.1 ecosia.org\r\n127.0.0.1 www.ecosia.org\r\n";
-        let user_blocked: HashSet<String> = ["example.com", "ecosia.org"].map(String::from).into();
-
-        let after = remove_search_hosts(&apply_search_hosts(before, &entries), &user_blocked);
-
-        assert_eq!(after, before);
+    fn the_hosts_cleanup_rides_on_the_dns_command_and_cannot_fail_it() {
+        assert_eq!(with_hosts_cleanup("netsh".to_string(), None), "netsh");
+        let command = with_hosts_cleanup("netsh".to_string(), Some(Path::new(r"C:\t\clean")));
+        assert!(command.starts_with(r#"netsh && (copy /Y "C:\t\clean" "#), "{command}");
+        assert!(command.ends_with("|| ver >nul)"), "{command}");
     }
 
     #[test]
@@ -5323,22 +5170,16 @@ mod tests {
 
     #[test]
     fn a_site_safe_search_already_blocks_is_still_added_to_the_list() {
-        let entries = search_hosts(|_| Some("10.0.0.1".parse().unwrap())).unwrap();
-        let on = apply_search_hosts("", &entries);
+        let on = "127.0.0.1 yandex.com\r\n127.0.0.1 www.yandex.com\r\n";
 
         let mut data = Map::new();
         assert!(add_to_block_list(&mut data, "blockedWebsites", "yandex.com"));
         assert!(!add_to_block_list(&mut data, "blockedWebsites", "yandex.com"));
         assert_eq!(data["blockedWebsites"], json!(["yandex.com"]));
 
-        let off = remove_search_hosts(&on, &HashSet::from(["yandex.com".to_string()]));
+        let off = remove_search_hosts(on, &HashSet::from(["yandex.com".to_string()]));
         assert!(off.lines().any(|line| line == "127.0.0.1 yandex.com"));
         assert!(off.lines().any(|line| line == "127.0.0.1 www.yandex.com"));
-    }
-
-    #[test]
-    fn safe_search_fails_when_a_safe_address_cannot_be_found() {
-        assert!(search_hosts(|_| None).is_err());
     }
 
     #[test]
