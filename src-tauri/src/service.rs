@@ -1060,16 +1060,36 @@ fn service_main(_args: Vec<OsString>) {
     }
 }
 
+fn accepted_controls() -> ServiceControlAccept {
+    ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN
+}
+
+fn handle_control(control: ServiceControl, write_entries: &dyn Fn(), request_stop: &dyn Fn()) -> ServiceControlHandlerResult {
+    match control {
+        ServiceControl::Stop => request_stop(),
+        ServiceControl::Shutdown => {
+            write_entries();
+            request_stop();
+        }
+        ServiceControl::Interrogate => {}
+        _ => return ServiceControlHandlerResult::NotImplemented,
+    }
+    ServiceControlHandlerResult::NoError
+}
+
 fn run() -> Result<(), String> {
     let (stop_tx, stop_rx) = mpsc::channel();
     let failure_tx = stop_tx.clone();
-    let handler = move |control| match control {
-        ServiceControl::Stop => {
+    let handler = move |control| {
+        let write_entries = || {
+            if let Err(e) = safe_mode::restore(&safe_mode::RealSafeBoot) {
+                let _ = fs::write(Path::new(TRUSTED_DIR).join("safe-boot-error.txt"), e);
+            }
+        };
+        let request_stop = || {
             let _ = stop_tx.send(());
-            ServiceControlHandlerResult::NoError
-        }
-        ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
-        _ => ServiceControlHandlerResult::NotImplemented,
+        };
+        handle_control(control, &write_entries, &request_stop)
     };
     let status_handle = service_control_handler::register(SERVICE_NAME, handler).map_err(|e| e.to_string())?;
     let status = |state, accept| ServiceStatus {
@@ -1081,7 +1101,7 @@ fn run() -> Result<(), String> {
         wait_hint: Duration::default(),
         process_id: None,
     };
-    status_handle.set_service_status(status(ServiceState::Running, ServiceControlAccept::STOP)).map_err(|e| e.to_string())?;
+    status_handle.set_service_status(status(ServiceState::Running, accepted_controls())).map_err(|e| e.to_string())?;
 
     let dir = PathBuf::from(TRUSTED_DIR);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -1293,6 +1313,28 @@ mod tests {
         assert!(!sddl.contains("WD)"));
         assert!(!sddl.contains(";;;AU)"));
         assert_eq!(start_command(), ("sc.exe".to_string(), vec!["start".to_string(), SERVICE_NAME.to_string()]));
+    }
+
+    #[test]
+    fn a_shutdown_writes_the_safe_mode_entries_before_stopping() {
+        let log = std::cell::RefCell::new(Vec::new());
+        let write = || log.borrow_mut().push("write");
+        let stop = || log.borrow_mut().push("stop");
+        let send = |control| matches!(handle_control(control, &write, &stop), ServiceControlHandlerResult::NoError);
+
+        assert!(accepted_controls().contains(ServiceControlAccept::SHUTDOWN));
+        assert!(accepted_controls().contains(ServiceControlAccept::STOP));
+        assert!(send(ServiceControl::Shutdown));
+        assert_eq!(*log.borrow(), vec!["write", "stop"]);
+
+        log.borrow_mut().clear();
+        assert!(send(ServiceControl::Stop));
+        assert_eq!(*log.borrow(), vec!["stop"]);
+
+        log.borrow_mut().clear();
+        assert!(send(ServiceControl::Interrogate));
+        assert!(!send(ServiceControl::Pause));
+        assert!(log.borrow().is_empty());
     }
 
     #[test]
