@@ -202,6 +202,11 @@ trait Desktop {
     fn pause(&self);
 }
 
+fn close_after<T>(desktop: &dyn Desktop, outcome: T) -> T {
+    close_sign_in_window(desktop);
+    outcome
+}
+
 fn close_sign_in_window(desktop: &dyn Desktop) -> bool {
     for _ in 0..CLOSE_ATTEMPTS {
         let popups: Vec<isize> = desktop
@@ -408,7 +413,8 @@ pub async fn sign_in_with_google(app_handle: tauri::AppHandle) -> Result<(), Str
     let local = account_data::RealDevice { app_handle: app_handle.clone() };
     crate::account_release::forget();
     tauri::async_runtime::spawn_blocking(move || {
-        let signed_in = google_sign_in(&RealSignIn::new(app_handle)?, &Client { id, secret })?;
+        let outcome = google_sign_in(&RealSignIn::new(app_handle)?, &Client { id, secret });
+        let signed_in = close_after(&RealDesktop, outcome)?;
         let database = Firebase { api_key: FIREBASE_API_KEY };
         crate::pc_account::check(&paths.account)?;
         let token = &signed_in.session.id_token;
@@ -417,7 +423,6 @@ pub async fn sign_in_with_google(app_handle: tauri::AppHandle) -> Result<(), Str
         finish_sign_in(&database, &crate::RealMachine, &WindowsVault, &paths, &device, &signed_in, &|saved| {
             account_data::adopt(&local, saved)
         })?;
-        close_sign_in_window(&RealDesktop);
         Ok::<(), String>(())
     })
     .await
@@ -690,6 +695,16 @@ mod tests {
         ]);
 
         assert!(close_sign_in_window(&desktop));
+        assert_eq!(*desktop.closed.borrow(), vec![2]);
+    }
+
+    #[test]
+    fn the_popup_closes_even_when_the_sign_in_fails() {
+        let desktop = desktop(vec![(2, "Chrome_WidgetWin_1", SIGN_IN_PAGE_TITLE)]);
+
+        let outcome: Result<(), String> = close_after(&desktop, Err("refused".to_string()));
+
+        assert_eq!(outcome, Err("refused".to_string()));
         assert_eq!(*desktop.closed.borrow(), vec![2]);
     }
 
