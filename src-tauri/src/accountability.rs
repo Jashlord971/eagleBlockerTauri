@@ -19,17 +19,17 @@ const REMOVE_PARTNER: &str = "remove_partner";
 const CHANGE: &str = "change";
 const PARTNER_LEFT: &str = "partner_left";
 const TURN_ON: &str = "turn_on";
-pub const REMOTE_SWITCHES: [&str; 2] = ["blockSettingsSwitch", "screenCaptureProtection"];
+pub const REMOTE_SWITCHES: [&str; 2] = [crate::CONTENT_KEY, crate::SCREEN_KEY];
 const RATE_LIMIT_MS: u64 = 6 * 60 * 60 * 1000;
 const STALE_AFTER_MS: u64 = 2 * 24 * 60 * 60 * 1000;
 const STATE_FILE: &str = "accountability.json";
 const SHARED_SETTINGS: [&str; 6] = [
     "delayTimeOut",
-    "blockSettingsSwitch",
-    "enableProtectiveDNS",
-    "dnsStrict",
-    "watchdogService",
-    "screenCaptureProtection",
+    crate::CONTENT_KEY,
+    crate::PROTECTIVE_DNS_KEY,
+    crate::DNS_STRICT,
+    crate::WATCHDOG_KEY,
+    crate::SCREEN_KEY,
 ];
 const SHARED_LISTS: [&str; 4] = ["blockedWebsites", "blockedApps", "whitelistedWebsites", "appUsageLimits"];
 
@@ -940,8 +940,8 @@ mod tests {
                 "token",
                 &json!({
                     "stranger": answer("eve", &unblock().setting_id, "n1"),
-                    "altered": answer("pat", "blockSettingsSwitch", "n1"),
-                    "unasked": answer("pat", "blockSettingsSwitch", "n9")
+                    "altered": answer("pat", crate::CONTENT_KEY, "n1"),
+                    "unasked": answer("pat", crate::CONTENT_KEY, "n9")
                 }),
             )
             .unwrap();
@@ -959,21 +959,21 @@ mod tests {
         let mut mine = state("sam");
         sync(&database, &me("sam"), &mut mine, &json!({})).unwrap();
         assert!(turn_on_for(&database, &me("pat"), "sam", "enforceSafeSearch", "n0").is_err());
-        assert!(turn_on_for(&database, &me("eve"), "sam", "blockSettingsSwitch", "n0").is_err());
+        assert!(turn_on_for(&database, &me("eve"), "sam", crate::CONTENT_KEY, "n0").is_err());
 
-        turn_on_for(&database, &me("pat"), "sam", "screenCaptureProtection", "n1").unwrap();
+        turn_on_for(&database, &me("pat"), "sam", crate::SCREEN_KEY, "n1").unwrap();
         database
             .update(
                 "notifications/sam",
                 "token",
                 &json!({
-                    "stranger": { "fromUid": "eve", "action": TURN_ON, "settingId": "blockSettingsSwitch" },
+                    "stranger": { "fromUid": "eve", "action": TURN_ON, "settingId": crate::CONTENT_KEY },
                     "other": { "fromUid": "pat", "action": TURN_ON, "settingId": "autoStart" }
                 }),
             )
             .unwrap();
 
-        assert_eq!(remote_switches(&database, &me("sam"), &mine).unwrap(), ["screenCaptureProtection"]);
+        assert_eq!(remote_switches(&database, &me("sam"), &mine).unwrap(), [crate::SCREEN_KEY]);
         assert!(remote_switches(&database, &me("sam"), &mine).unwrap().is_empty());
     }
 
@@ -1052,10 +1052,10 @@ mod tests {
     fn settings_are_shared_only_while_there_is_a_partner() {
         let database = partnered();
         let mut mine = state("sam");
-        let preferences = json!({ "enableProtectiveDNS": true, "delayTimeOut": 9, "dnsUnlocked": true, "timerInfo": {} });
+        let preferences = json!({ crate::PROTECTIVE_DNS_KEY: true, "delayTimeOut": 9, "dnsUnlocked": true, "timerInfo": {} });
         let blocks = json!({ "blockedWebsites": ["a.com"], "allowedForUnblockWebsites": ["a.com"] });
         let shared = shared_view(preferences.as_object().unwrap(), blocks.as_object().unwrap());
-        assert_eq!(shared["settings"], json!({ "enableProtectiveDNS": true, "delayTimeOut": 9 }));
+        assert_eq!(shared["settings"], json!({ crate::PROTECTIVE_DNS_KEY: true, "delayTimeOut": 9 }));
         assert_eq!(shared["lists"], json!({ "blockedWebsites": ["a.com"] }));
 
         sync(&database, &me("sam"), &mut mine, &shared).unwrap();

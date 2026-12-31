@@ -45,13 +45,13 @@ pub const TRUSTED_DIR: &str = r"C:\ProgramData\EagleBlocker";
 const TRUSTED_FILES: [&str; 2] = ["savedPreferences.json", "blockData.json"];
 const MAX_REQUEST_BYTES: u64 = 16 * 1024 * 1024;
 const PIPE_SECURITY: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)";
-const PROTECTION_KEY: &str = "blockSettingsSwitch";
+const PROTECTION_KEY: &str = crate::CONTENT_KEY;
 const UNLOCKED_KEY: &str = "settingsUnlocked";
 const PROTECTED_SWITCHES: [(&str, &str); 4] = [
     (PROTECTION_KEY, UNLOCKED_KEY),
-    ("enableProtectiveDNS", "dnsUnlocked"),
-    ("watchdogService", "watchdogUnlocked"),
-    ("screenCaptureProtection", "screenCaptureUnlocked"),
+    (crate::PROTECTIVE_DNS_KEY, "dnsUnlocked"),
+    (crate::WATCHDOG_KEY, "watchdogUnlocked"),
+    (crate::SCREEN_KEY, "screenCaptureUnlocked"),
 ];
 const BLOCK_LISTS: [(&str, &str); 2] = [
     ("blockedApps", "allowedForUnblockApps"),
@@ -750,7 +750,7 @@ pub fn relaunch_step(machine: &dyn Machine, exe: &Path, last_launch: &mut Option
 }
 
 const PREFERENCES_FILE: &str = "savedPreferences.json";
-const WATCHDOG_SWITCH: &str = "watchdogService";
+const WATCHDOG_SWITCH: &str = crate::WATCHDOG_KEY;
 
 pub fn relaunch_wanted(preferences_text: Option<&str>) -> bool {
     preferences_text
@@ -1267,18 +1267,18 @@ mod tests {
     #[test]
     fn saving_the_preferences_puts_the_firewall_rules_in_line_with_them() {
         let (server, scripts) = firewall_server();
-        assert_eq!(put_preferences(&server, json!({ "enableProtectiveDNS": true, "dnsStrict": true }))["ok"], true);
+        assert_eq!(put_preferences(&server, json!({ crate::PROTECTIVE_DNS_KEY: true, crate::DNS_STRICT: true }))["ok"], true);
         assert_eq!(scripts.lock().unwrap().len(), 1);
         assert!(scripts.lock().unwrap()[0].contains("New-NetFirewallRule"));
-        assert_eq!(put_preferences(&server, json!({ "enableProtectiveDNS": true, "dnsStrict": true }))["ok"], true);
+        assert_eq!(put_preferences(&server, json!({ crate::PROTECTIVE_DNS_KEY: true, crate::DNS_STRICT: true }))["ok"], true);
         assert_eq!(scripts.lock().unwrap().len(), 1);
     }
 
     #[test]
     fn the_rules_stay_while_the_delay_has_not_unlocked_the_switch() {
         let (server, scripts) = firewall_server();
-        put_preferences(&server, json!({ "enableProtectiveDNS": true, "dnsUnlocked": false }));
-        let refused = put_preferences(&server, json!({ "enableProtectiveDNS": false, "dnsUnlocked": false }));
+        put_preferences(&server, json!({ crate::PROTECTIVE_DNS_KEY: true, "dnsUnlocked": false }));
+        let refused = put_preferences(&server, json!({ crate::PROTECTIVE_DNS_KEY: false, "dnsUnlocked": false }));
         assert_eq!(refused["ok"], false);
         assert_eq!(scripts.lock().unwrap().len(), 1);
         assert!(scripts.lock().unwrap()[0].contains("New-NetFirewallRule"));
@@ -1287,9 +1287,9 @@ mod tests {
     #[test]
     fn the_rules_are_removed_once_the_switch_is_legitimately_turned_off() {
         let (server, scripts) = firewall_server();
-        put_preferences(&server, json!({ "enableProtectiveDNS": true, "dnsUnlocked": false }));
-        assert_eq!(put_preferences(&server, json!({ "enableProtectiveDNS": true, "dnsUnlocked": true }))["ok"], true);
-        assert_eq!(put_preferences(&server, json!({ "enableProtectiveDNS": false, "dnsUnlocked": true }))["ok"], true);
+        put_preferences(&server, json!({ crate::PROTECTIVE_DNS_KEY: true, "dnsUnlocked": false }));
+        assert_eq!(put_preferences(&server, json!({ crate::PROTECTIVE_DNS_KEY: true, "dnsUnlocked": true }))["ok"], true);
+        assert_eq!(put_preferences(&server, json!({ crate::PROTECTIVE_DNS_KEY: false, "dnsUnlocked": true }))["ok"], true);
         let all = scripts.lock().unwrap().clone();
         let last = all.last().unwrap();
         assert!(last.contains("Remove-NetFirewallRule"));
@@ -1308,7 +1308,7 @@ mod tests {
     fn with_the_background_worker_a_save_only_wakes_it_and_does_not_run_the_script_itself() {
         let (server, scripts) = firewall_server();
         let signals = server.run_firewall_in_background();
-        assert_eq!(put_preferences(&server, json!({ "enableProtectiveDNS": true }))["ok"], true);
+        assert_eq!(put_preferences(&server, json!({ crate::PROTECTIVE_DNS_KEY: true }))["ok"], true);
         assert!(scripts.lock().unwrap().is_empty());
         assert!(signals.try_recv().is_ok());
         assert_eq!(server.sync_firewall(), Ok(true));
@@ -1319,16 +1319,16 @@ mod tests {
     fn a_refused_save_does_not_wake_the_background_worker() {
         let (server, _) = firewall_server();
         let signals = server.run_firewall_in_background();
-        put_preferences(&server, json!({ "enableProtectiveDNS": true, "dnsUnlocked": false }));
+        put_preferences(&server, json!({ crate::PROTECTIVE_DNS_KEY: true, "dnsUnlocked": false }));
         while signals.try_recv().is_ok() {}
-        assert_eq!(put_preferences(&server, json!({ "enableProtectiveDNS": false, "dnsUnlocked": false }))["ok"], false);
+        assert_eq!(put_preferences(&server, json!({ crate::PROTECTIVE_DNS_KEY: false, "dnsUnlocked": false }))["ok"], false);
         assert!(signals.try_recv().is_err());
     }
 
     #[test]
     fn the_periodic_check_applies_the_stored_settings_and_does_nothing_when_nothing_changed() {
         let (server, scripts) = firewall_server();
-        put_preferences(&server, json!({ "blockSettingsSwitch": true }));
+        put_preferences(&server, json!({ crate::CONTENT_KEY: true }));
         assert_eq!(server.sync_firewall(), Ok(false));
         let all = scripts.lock().unwrap().clone();
         assert_eq!(all.len(), 1);
@@ -1413,7 +1413,7 @@ mod tests {
             assert!(rejects_weakening(&off, &off).is_none(), "{switch}");
             assert!(rejects_weakening(&off, &on).is_none(), "{switch}");
         }
-        let dns_on = switches(&[("enableProtectiveDNS", true), ("settingsUnlocked", true)]);
+        let dns_on = switches(&[(crate::PROTECTIVE_DNS_KEY, true), ("settingsUnlocked", true)]);
         assert!(rejects_weakening(&dns_on, &Map::new()).is_some());
     }
 

@@ -25,11 +25,11 @@ const FIRST_RECONNECT: Duration = Duration::from_secs(5);
 const LAST_RECONNECT: Duration = Duration::from_secs(300);
 const BLOCKED_LISTS: [&str; 2] = ["blockedWebsites", "blockedApps"];
 const SWITCHES: [&str; 5] = [
-    "blockSettingsSwitch",
-    "enableProtectiveDNS",
-    "dnsStrict",
-    "watchdogService",
-    "screenCaptureProtection",
+    crate::CONTENT_KEY,
+    crate::PROTECTIVE_DNS_KEY,
+    crate::DNS_STRICT,
+    crate::WATCHDOG_KEY,
+    crate::SCREEN_KEY,
 ];
 pub(crate) const DELAY: &str = "delayTimeOutMs";
 pub(crate) const OVERLAY: &str = "overlayTimeoutMs";
@@ -48,7 +48,7 @@ fn local_setting(preferences: &Map<String, Value>, key: &str) -> Value {
     match key {
         DELAY => json!(service::delay_of(Some(preferences))),
         OVERLAY => json!(overlay_guard::timeout_from(preferences)),
-        _ => json!(preferences.get(key).and_then(Value::as_bool).unwrap_or(key == "dnsStrict")),
+        _ => json!(preferences.get(key).and_then(Value::as_bool).unwrap_or(key == crate::DNS_STRICT)),
     }
 }
 
@@ -67,8 +67,8 @@ fn strictness(value: &Value) -> u64 {
 
 fn apply_setting(local: &dyn Local, key: &str, value: &Value) -> Result<(), String> {
     match key {
-        "blockSettingsSwitch" | "screenCaptureProtection" => local.turn_on(key),
-        "dnsStrict" => local.raise(key, value.clone()),
+        crate::CONTENT_KEY | crate::SCREEN_KEY => local.turn_on(key),
+        crate::DNS_STRICT => local.raise(key, value.clone()),
         DELAY => local.raise("delayTimeOut", value.clone()),
         OVERLAY => local.raise(overlay_guard::KEY, value.clone()),
         _ => Err(format!("'{key}' needs to be turned on from this PC")),
@@ -725,19 +725,19 @@ mod tests {
     #[test]
     fn signing_in_keeps_the_stricter_of_both_copies() {
         let (local, database) = setup(
-            json!({ "delayTimeOut": 600000, "screenCaptureProtection": true, "dnsStrict": false }),
+            json!({ "delayTimeOut": 600000, crate::SCREEN_KEY: true, crate::DNS_STRICT: false }),
             json!({ "blockedWebsites": ["a.com"], "whitelistedWebsites": ["w.com", "x.com"],
                     "appUsageLimits": [{ "processName": "game.exe", "minutes": 30 }] }),
-            json!({ "settings": { "delayTimeOutMs": 180000, "blockSettingsSwitch": true, "screenCaptureProtection": false, "dnsStrict": true },
+            json!({ "settings": { "delayTimeOutMs": 180000, crate::CONTENT_KEY: true, crate::SCREEN_KEY: false, crate::DNS_STRICT: true },
                     "lists": { "blockedWebsites": ["b.com"], "blockedApps": ["bad.exe"], "whitelistedWebsites": ["w.com", "y.com"],
                                "appUsageLimits": [{ "processName": "game.exe", "minutes": 10 }] } }),
         );
         run(&local, &database);
         let preferences = local.preferences.borrow();
         assert_eq!(preferences["delayTimeOut"], json!(600000));
-        assert_eq!(preferences["blockSettingsSwitch"], json!(true));
-        assert_eq!(preferences["screenCaptureProtection"], json!(true));
-        assert_eq!(preferences["dnsStrict"], json!(true));
+        assert_eq!(preferences[crate::CONTENT_KEY], json!(true));
+        assert_eq!(preferences[crate::SCREEN_KEY], json!(true));
+        assert_eq!(preferences[crate::DNS_STRICT], json!(true));
         let blocks = local.blocks.borrow();
         assert_eq!(blocks["blockedWebsites"], json!(["a.com", "b.com"]));
         assert_eq!(blocks["blockedApps"], json!(["bad.exe"]));
@@ -745,20 +745,20 @@ mod tests {
         assert_eq!(blocks["appUsageLimits"][0]["minutes"], json!(10));
         let user = database.user.borrow();
         assert_eq!(user["settings"]["delayTimeOutMs"], json!(600000));
-        assert_eq!(user["settings"]["screenCaptureProtection"], json!(true));
+        assert_eq!(user["settings"][crate::SCREEN_KEY], json!(true));
         assert_eq!(user["lists"]["blockedWebsites"], json!(["a.com", "b.com"]));
     }
 
     #[test]
     fn the_database_never_loosens_this_pc() {
         let (local, database) = setup(
-            json!({ "delayTimeOut": 600000, "blockSettingsSwitch": true, "overlayTimeout": 60000 }),
+            json!({ "delayTimeOut": 600000, crate::CONTENT_KEY: true, "overlayTimeout": 60000 }),
             json!({ "blockedWebsites": ["a.com"], "blockedApps": ["bad.exe"], "appUsageLimits": [{ "processName": "game.exe", "minutes": 10 }] }),
             json!({}),
         );
         run(&local, &database);
         *database.user.borrow_mut() = json!({
-            "settings": { "delayTimeOutMs": 0, "blockSettingsSwitch": false, "overlayTimeoutMs": 0 },
+            "settings": { "delayTimeOutMs": 0, crate::CONTENT_KEY: false, "overlayTimeoutMs": 0 },
             "lists": { "whitelistedWebsites": ["porn.com"], "appUsageLimits": [{ "processName": "game.exe", "minutes": 500 }] }
         });
         let before = (local.preferences.borrow().clone(), local.blocks.borrow().clone());
@@ -775,19 +775,19 @@ mod tests {
     #[test]
     fn a_change_made_on_this_pc_is_uploaded_and_stays() {
         let (local, database) = setup(
-            json!({ "delayTimeOut": 600000, "screenCaptureProtection": true }),
+            json!({ "delayTimeOut": 600000, crate::SCREEN_KEY: true }),
             json!({ "blockedWebsites": ["a.com", "b.com"] }),
             json!({}),
         );
         run(&local, &database);
         assert!(!local_changed(&local, "me").unwrap());
         local.raise("delayTimeOut", json!(0)).unwrap();
-        local.raise("screenCaptureProtection", json!(false)).unwrap();
+        local.raise(crate::SCREEN_KEY, json!(false)).unwrap();
         local.blocks.borrow_mut().insert("blockedWebsites".to_string(), json!(["a.com"]));
         assert!(local_changed(&local, "me").unwrap());
         run(&local, &database);
         assert_eq!(local.preferences.borrow()["delayTimeOut"], json!(0));
-        assert_eq!(local.preferences.borrow()["screenCaptureProtection"], json!(false));
+        assert_eq!(local.preferences.borrow()[crate::SCREEN_KEY], json!(false));
         assert_eq!(local.blocks.borrow()["blockedWebsites"], json!(["a.com"]));
         assert_eq!(database.user.borrow()["settings"]["delayTimeOutMs"], json!(0));
         assert_eq!(database.user.borrow()["lists"]["blockedWebsites"], json!(["a.com"]));
@@ -803,11 +803,11 @@ mod tests {
 
     #[test]
     fn a_switch_needing_admin_stays_waiting_in_the_database() {
-        let (local, database) = setup(json!({}), json!({}), json!({ "settings": { "enableProtectiveDNS": true } }));
+        let (local, database) = setup(json!({}), json!({}), json!({ "settings": { crate::PROTECTIVE_DNS_KEY: true } }));
         run(&local, &database);
         run(&local, &database);
-        assert!(!local.preferences.borrow().contains_key("enableProtectiveDNS"));
-        assert_eq!(database.user.borrow()["settings"]["enableProtectiveDNS"], json!(true));
+        assert!(!local.preferences.borrow().contains_key(crate::PROTECTIVE_DNS_KEY));
+        assert_eq!(database.user.borrow()["settings"][crate::PROTECTIVE_DNS_KEY], json!(true));
         assert!(!local_changed(&local, "me").unwrap());
     }
 

@@ -16,9 +16,9 @@ impl Protection {
 
     fn key(self) -> &'static str {
         match self {
-            Self::Dns => "enableProtectiveDNS",
+            Self::Dns => crate::PROTECTIVE_DNS_KEY,
             Self::Watchdog => crate::WATCHDOG_KEY,
-            Self::Content => "blockSettingsSwitch",
+            Self::Content => crate::CONTENT_KEY,
             Self::Screen => crate::SCREEN_KEY,
         }
     }
@@ -293,7 +293,7 @@ mod tests {
     fn protected() -> FakeDevice {
         FakeDevice {
             preferences: RefCell::new(map(json!({
-                "enableProtectiveDNS": true, "blockSettingsSwitch": true, "watchdogService": true,
+                crate::PROTECTIVE_DNS_KEY: true, crate::CONTENT_KEY: true, crate::WATCHDOG_KEY: true,
                 "delayTimeOut": 600000, "autoStart": true
             }))),
             blocks: RefCell::new(map(json!({
@@ -327,7 +327,7 @@ mod tests {
     fn the_saved_account_replaces_what_is_on_the_pc() {
         let device = protected();
         let account = json!({
-            "settings": { "blockSettingsSwitch": false, "enforceSafeSearch": true, "delayTimeOutMs": 60000 },
+            "settings": { crate::CONTENT_KEY: false, "enforceSafeSearch": true, "delayTimeOutMs": 60000 },
             "lists": { "blockedWebsites": ["b.com"] }
         });
         adopt(&device, &account).unwrap();

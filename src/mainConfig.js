@@ -6,11 +6,11 @@ let overlayWindow = null;
 let tooltipsInitialized = false;
 
 const KEYS = [
-    'overlayRestrictedContent',
-    "enableProtectiveDNS",
-    'blockSettingsSwitch',
-    'watchdogService',
-    'screenCaptureProtection'
+    OVERLAY_KEY,
+    PROTECTIVE_DNS_KEY,
+    CONTENT_KEY,
+    WATCHDOG_KEY,
+    SCREEN_KEY
 ];
 
 function initTooltips() {
@@ -104,13 +104,19 @@ function openConfirmationDialog(key){
         .catch(error => console.error('openConfirmationDialog failed', error));
 }
 
+function turnOffOrAsk(key, onError = error => console.log(error)){
+    return invoke('turn_off_without_delay', {settingId: key})
+        .then(turnedOff => turnedOff ? window.location.reload() : openConfirmationDialog(key))
+        .catch(onError);
+}
+
 function openDnsStrictnessLevelDialog(){
     invoke('open_dialog', { kind: 'dns', title: 'DNS strictness level' })
         .catch(error => console.error('openDnsStrictnessLevelDialog failed', error));
 }
 
 async function initializeOverlaySwitch() {
-    const key = 'overlayRestrictedContent';
+    const key = OVERLAY_KEY;
     const overlaySwitch = document.getElementById(key);
     if (!overlaySwitch){
         return;
@@ -123,7 +129,7 @@ async function initializeOverlaySwitch() {
         const value = await getPreference(key);
         if (value) {
             overlaySwitch.checked = true;
-            openConfirmationDialog(key);
+            void turnOffOrAsk(key);
         }
         else {
             saveSharedPreference(key);
@@ -145,7 +151,7 @@ async function isProtectiveDnsOn(key){
 }
 
 async function initializeEnableProtectiveDns(){
-    const key = "enableProtectiveDNS";
+    const key = PROTECTIVE_DNS_KEY;
     const protectiveDnsSwitch = document.getElementById(key);
 
     if(!protectiveDnsSwitch){
@@ -181,7 +187,7 @@ async function initializeEnableProtectiveDns(){
         const isProtectiveDnsActiveNow = await isProtectiveDnsOn(key);
         if(isProtectiveDnsActiveNow){
             protectiveDnsSwitch.checked = true;
-            openConfirmationDialog(key);
+            void turnOffOrAsk(key);
         }
         else{
             protectiveDnsSwitch.checked = false;
@@ -233,7 +239,7 @@ async function initializeDnsLevelButton(){
 }
 
 async function initializeSettingsAndAppProtection(){
-    const key = 'blockSettingsSwitch';
+    const key = CONTENT_KEY;
     const settingsAndAppProtectionSwitch = document.getElementById(key);
 
     if(!settingsAndAppProtectionSwitch){
@@ -263,7 +269,7 @@ async function initializeSettingsAndAppProtection(){
         const isSettingsProtectionActive = await getPreference(key);
         if(isSettingsProtectionActive){
             settingsAndAppProtectionSwitch.checked = true;
-            openConfirmationDialog(key);
+            void turnOffOrAsk(key);
         }
         else{
             const notice = document.getElementById('contentNotice');
@@ -282,7 +288,7 @@ async function initializeSettingsAndAppProtection(){
 }
 
 async function initializeWatchdog(){
-    const key = 'watchdogService';
+    const key = WATCHDOG_KEY;
     const watchdogSwitch = document.getElementById(key);
     if(!watchdogSwitch){
         return;
@@ -313,7 +319,13 @@ async function initializeWatchdog(){
 
         if(await getPreference(key)){
             watchdogSwitch.checked = true;
-            openConfirmationDialog(key);
+            void turnOffOrAsk(key, error => {
+                console.log(error);
+                const notice = document.getElementById('watchdogNotice');
+                if(notice && String(error).includes('Content Protection first')){
+                    notice.classList.remove('is-hidden');
+                }
+            });
         }
         else{
             invoke('start_watchdog')
@@ -327,7 +339,7 @@ async function initializeWatchdog(){
 }
 
 async function initializeScreenCaptureProtection(){
-    const key = 'screenCaptureProtection';
+    const key = SCREEN_KEY;
     const screenSwitch = document.getElementById(key);
     if(!screenSwitch){
         return;
@@ -352,7 +364,7 @@ async function initializeScreenCaptureProtection(){
 
         if(await getPreference(key)){
             screenSwitch.checked = true;
-            openConfirmationDialog(key);
+            void turnOffOrAsk(key);
         }
         else{
             saveSharedPreference(key);

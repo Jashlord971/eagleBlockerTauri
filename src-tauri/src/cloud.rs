@@ -50,12 +50,12 @@ fn server_time() -> Value {
 fn default_settings() -> Value {
     json!({
         "delayTimeOutMs": DEFAULT_DELAY_MS,
-        "blockSettingsSwitch": false,
-        "enableProtectiveDNS": false,
-        "dnsStrict": true,
+        crate::CONTENT_KEY: false,
+        crate::PROTECTIVE_DNS_KEY: false,
+        crate::DNS_STRICT: true,
         "enforceSafeSearch": false,
-        "watchdogService": false,
-        "screenCaptureProtection": false,
+        crate::WATCHDOG_KEY: false,
+        crate::SCREEN_KEY: false,
         "updatedAt": server_time()
     })
 }
@@ -289,8 +289,8 @@ mod tests {
         let (path, changes) = &updates[0];
         assert_eq!(path, "users/u1");
         assert_eq!(changes["settings"]["delayTimeOutMs"], json!(180_000));
-        assert_eq!(changes["settings"]["dnsStrict"], json!(true));
-        assert_eq!(changes["settings"]["blockSettingsSwitch"], json!(false));
+        assert_eq!(changes["settings"][crate::DNS_STRICT], json!(true));
+        assert_eq!(changes["settings"][crate::CONTENT_KEY], json!(false));
         assert_eq!(changes["device"]["id"], json!("this"));
         assert_eq!(changes["profile/email"], json!("person@example.com"));
         assert!(changes.get("profile/name").is_none());

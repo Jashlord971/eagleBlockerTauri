@@ -347,7 +347,7 @@ async function initializeChangeApproval(){
 }
 
 async function initializeBlockNewInstallations(){
-    const key = 'blockNewInstallations';
+    const key = NEW_INSTALLS_KEY;
     const toggle = document.getElementById(key);
     if(!toggle){
         return;
@@ -363,8 +363,11 @@ async function initializeBlockNewInstallations(){
     toggle.addEventListener('change', async () => {
         if(await invoke('read_preference', {key})){
             toggle.checked = true;
-            invoke('open_dialog', {kind: 'confirm', key, displayName: '', title: 'Delay Status'})
-                .catch(error => console.error('open status failed', error));
+            invoke('turn_off_without_delay', {settingId: key})
+                .then(turnedOff => turnedOff
+                    ? refresh()
+                    : invoke('open_dialog', {kind: 'confirm', key, displayName: '', title: 'Delay Status'}))
+                .catch(error => console.error('turning off failed', error));
             return;
         }
         try{

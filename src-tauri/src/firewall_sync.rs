@@ -8,9 +8,9 @@ use serde_json::{Map, Value};
 
 use crate::firewall_rules::{self, Feature, Settings};
 
-const DNS_SWITCH: &str = "enableProtectiveDNS";
-const PROTECTION_SWITCH: &str = "blockSettingsSwitch";
-const DNS_STRICT: &str = "dnsStrict";
+const DNS_SWITCH: &str = crate::PROTECTIVE_DNS_KEY;
+const PROTECTION_SWITCH: &str = crate::CONTENT_KEY;
+use crate::DNS_STRICT;
 const NO_WINDOW: u32 = 0x0800_0000;
 const REAPPLY_EVERY: Duration = Duration::from_secs(600);
 
@@ -361,7 +361,7 @@ mod tests {
     }
 
     fn on(dns: bool, protection: bool) -> Map<String, Value> {
-        map(json!({ "enableProtectiveDNS": dns, "blockSettingsSwitch": protection, "dnsStrict": true }))
+        map(json!({ crate::PROTECTIVE_DNS_KEY: dns, crate::CONTENT_KEY: protection, crate::DNS_STRICT: true }))
     }
 
     const READY: [&str; 3] = ["127.0.0.1", "185.228.168.168", "185.228.169.168"];
@@ -377,12 +377,12 @@ mod tests {
 
     #[test]
     fn the_allowed_servers_follow_the_chosen_level() {
-        let strict: Vec<String> = allowed_dns(&map(json!({ "dnsStrict": true }))).iter().map(IpAddr::to_string).collect();
+        let strict: Vec<String> = allowed_dns(&map(json!({ crate::DNS_STRICT: true }))).iter().map(IpAddr::to_string).collect();
         assert!(strict.contains(&"185.228.168.168".to_string()));
         assert!(!strict.contains(&"208.67.222.123".to_string()));
-        let lenient: Vec<String> = allowed_dns(&map(json!({ "dnsStrict": false }))).iter().map(IpAddr::to_string).collect();
+        let lenient: Vec<String> = allowed_dns(&map(json!({ crate::DNS_STRICT: false }))).iter().map(IpAddr::to_string).collect();
         assert!(lenient.contains(&"208.67.222.123".to_string()));
-        assert_eq!(allowed_dns(&Map::new()), allowed_dns(&map(json!({ "dnsStrict": true }))));
+        assert_eq!(allowed_dns(&Map::new()), allowed_dns(&map(json!({ crate::DNS_STRICT: true }))));
     }
 
     #[test]

@@ -1,13 +1,13 @@
 const { invoke } = window.__TAURI__.tauri;
 
 const settingNames = {
-    blockSettingsSwitch: 'Content Protection',
-    enableProtectiveDNS: 'Protective DNS',
+    [CONTENT_KEY]: 'Content Protection',
+    [PROTECTIVE_DNS_KEY]: 'Protective DNS',
     dnsStrict: 'strict DNS',
     dnsLenient: 'strict DNS',
     enforceSafeSearch: 'Safe Search',
-    watchdogService: 'Settings and App Protection',
-    screenCaptureProtection: 'screen protection',
+    [WATCHDOG_KEY]: 'Settings and App Protection',
+    [SCREEN_KEY]: 'screen protection',
 };
 
 function element(tag, text, className) {
@@ -122,15 +122,15 @@ function showMentee(person, account) {
     const onOff = value => (value ? 'On' : 'Off');
     details.appendChild(element('p', `Last seen: ${new Date(account.lastSeenAt).toLocaleString()}`));
     details.appendChild(listBlock('Protection', [
-        `Content Protection: ${onOff(settings.blockSettingsSwitch)}`,
-        `Protective DNS: ${onOff(settings.enableProtectiveDNS)}`,
+        `Content Protection: ${onOff(settings[CONTENT_KEY])}`,
+        `Protective DNS: ${onOff(settings[PROTECTIVE_DNS_KEY])}`,
         ...('enforceSafeSearch' in settings ? [`Safe Search: ${onOff(settings.enforceSafeSearch)}`] : []),
-        `Settings and App Protection: ${onOff(settings.watchdogService)}`,
-        `Screen protection: ${onOff(settings.screenCaptureProtection)}`,
+        `Settings and App Protection: ${onOff(settings[WATCHDOG_KEY])}`,
+        `Screen protection: ${onOff(settings[SCREEN_KEY])}`,
         `Delay: ${duration(settings.delayTimeOut ?? 180000)}`,
     ]));
-    ['blockSettingsSwitch', 'screenCaptureProtection']
-        .filter(key => !settings[key] && (key !== 'blockSettingsSwitch' || settings.watchdogService))
+    [CONTENT_KEY, SCREEN_KEY]
+        .filter(key => !settings[key] && (key !== CONTENT_KEY || settings[WATCHDOG_KEY]))
         .forEach(key => {
         details.appendChild(button(`Turn on ${settingNames[key]}`, async () => {
             await invoke('turn_on_for_mentee', { uid: person.uid, settingId: key });
