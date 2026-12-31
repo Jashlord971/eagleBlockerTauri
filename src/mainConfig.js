@@ -214,6 +214,7 @@ async function initializeDnsLevelButton(){
     const isStrict = await invoke('is_dns_strict');
     const isUnlocked = await getPreference('dnsLenientUnlocked');
     const status = await invoke('get_change_status', {settingId: 'dnsLenient'});
+    const hasNoDelay = (Number(await invoke('get_delay_time_out')) || 0) <= 0;
 
     const switchLevel = strict => invoke('turn_on_dns', {isStrict: strict})
         .then(() => window.location.reload())
@@ -222,7 +223,7 @@ async function initializeDnsLevelButton(){
     if(!isStrict){
         showRowButton('dnsButton', 'Switch to strict', () => switchLevel(true));
     }
-    else if(isUnlocked){
+    else if(isUnlocked || hasNoDelay){
         showRowButton('dnsButton', 'Switch to less strict', () => switchLevel(false));
     }
     else{

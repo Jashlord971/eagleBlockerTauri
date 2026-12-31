@@ -781,7 +781,8 @@ async fn turn_on_dns(is_strict: bool, app_handle: tauri::AppHandle) -> Result<()
     let preferences = read_json_map(&get_preferences_path(&app_handle)?)?;
     let shown = show_dns_servers("ipv4", &interface_name)?;
 
-    if !is_strict && lenient_needs_delay(&preferences, &shown) {
+    let delay = get_delay_time_out(app_handle.clone())?;
+    if !is_strict && lenient_needs_delay(&preferences, &shown, delay) {
         return Err("switching to the less strict level needs the delay first".into());
     }
 
@@ -882,9 +883,10 @@ fn strict_in_use(preferences: &Map<String, Value>, shown: &str) -> bool {
         .unwrap_or_else(|| STRICT_DNS.iter().all(|server| shown.contains(server)))
 }
 
-fn lenient_needs_delay(preferences: &Map<String, Value>, shown: &str) -> bool {
+fn lenient_needs_delay(preferences: &Map<String, Value>, shown: &str, delay: u64) -> bool {
     let is_set = |key: &str| preferences.get(key).and_then(Value::as_bool).unwrap_or(false);
-    is_set("enableProtectiveDNS")
+    delay != 0
+        && is_set("enableProtectiveDNS")
         && strict_in_use(preferences, shown)
         && !is_set(DNS_LENIENT_UNLOCKED)
         && !is_set(DNS_UNLOCKED)
@@ -4677,15 +4679,19 @@ mod tests {
     #[test]
     fn going_from_strict_to_lenient_needs_the_delay() {
         let mut prefs = Map::new();
-        assert!(!lenient_needs_delay(&prefs, ""));
+        assert!(!lenient_needs_delay(&prefs, "", 1000));
         apply_preference(&mut prefs, "enableProtectiveDNS", json!(true));
-        assert!(lenient_needs_delay(&prefs, "185.228.168.168 185.228.169.168"));
+        assert!(lenient_needs_delay(&prefs, "185.228.168.168 185.228.169.168", 1000));
         apply_preference(&mut prefs, DNS_STRICT, json!(true));
-        assert!(lenient_needs_delay(&prefs, ""));
+        assert!(lenient_needs_delay(&prefs, "", 1000));
+        assert!(!lenient_needs_delay(&prefs, "", 0));
+        let screen = include_str!("../../src/mainConfig.js");
+        let button = &screen[screen.find("function initializeDnsLevelButton").unwrap()..];
+        assert!(button.find("invoke('get_delay_time_out')").unwrap() < button.find("'Request less strict'").unwrap());
         apply_preference(&mut prefs, DNS_LENIENT_UNLOCKED, json!(true));
-        assert!(!lenient_needs_delay(&prefs, ""));
+        assert!(!lenient_needs_delay(&prefs, "", 1000));
         apply_preference(&mut prefs, "enableProtectiveDNS", json!(true));
-        assert!(lenient_needs_delay(&prefs, ""));
+        assert!(lenient_needs_delay(&prefs, "", 1000));
         for key in [DNS_STRICT, DNS_UNLOCKED, DNS_LENIENT_UNLOCKED, DNS_BEFORE] {
             assert!(!ui_may_save(1000, key, &json!(true)));
         }
