@@ -43,7 +43,7 @@ function formatWait(ms){
 async function startActionCountdown(){
     const notice = document.getElementById('waitNotice');
     const reveal = () => document.body.classList.remove('overlay-waiting');
-    if(!notice || !hasVisibleAction()){
+    if(!notice || !hasVisibleAction() || appInfo.code === 'service-down'){
         reveal();
         return;
     }
@@ -263,6 +263,13 @@ function setUpAppInfo(){
                 "We detected a VPN or Tor program running: " + (friendlyAppName || exactProcessName) + ". " +
                 "Please close it to allow this overlay to close automatically.";
     }
+    else if(code === "service-down"){
+        paragraph.textContent =
+                "The Eagle Blocker Protective Service has stopped and could not be started again. " +
+                "Press the button and allow administrator access to restore it.";
+        const restoreButton = document.getElementById('closeBtn');
+        if(restoreButton) restoreButton.textContent = "Restore Service";
+    }
     else if(code === "system-proxy"){
         paragraph.textContent =
                 "We detected a proxy turned on in your system settings. " +
@@ -303,9 +310,6 @@ function setUpAppInfo(){
         const screenButton = document.getElementById('closeBtn');
         if(screenButton) screenButton.textContent = inBrowser ? "Close Tab and Overlay" : (found ? "Close App and Overlay" : "Hide Windows and Close Overlay");
     }
-
-    const isSystem = code === 'protected-system-app';
-    console.log('overlay appInfo:', appInfo, { processFile, isSystem });
 }
 
 function showElement(id) {
@@ -329,6 +333,18 @@ function initializeCloseButton(){
     }
 
     closeButton.addEventListener('click', () => {
+        if(appInfo.code === 'service-down'){
+            closeButton.disabled = true;
+            closeButton.textContent = "Restoring...";
+            const retry = () => {
+                closeButton.disabled = false;
+                closeButton.textContent = "Restore Service";
+            };
+            invoke('restore_service')
+                .then(() => setTimeout(retry, 15_000))
+                .catch(retry);
+            return;
+        }
         const commandByCode = { 'system-proxy': 'remove_system_proxy', 'vpn-adapter': 'disconnect_vpn', 'adult-content': 'close_flagged_app' };
         const waitingByCode = { 'system-proxy': 'Removing...', 'vpn-adapter': 'Disconnecting...', 'adult-content': 'Closing...' };
         const command = commandByCode[appInfo.code];

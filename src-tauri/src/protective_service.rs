@@ -1,0 +1,237 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use serde_json::{Map, Value};
+
+use crate::{service, SERVICE_KEY, SERVICE_UNLOCKED};
+
+pub const OVERLAY_CODE: &str = "service-down";
+const CHECK_EVERY: Duration = Duration::from_secs(5);
+const FAILURES_BEFORE_OVERLAY: u32 = 2;
+
+pub static DOWN: AtomicBool = AtomicBool::new(false);
+
+fn flag(preferences: &Map<String, Value>, key: &str) -> bool {
+    preferences.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+pub fn is_on(preferences: &Map<String, Value>) -> bool {
+    flag(preferences, SERVICE_KEY)
+}
+
+pub fn wanted(preferences: &Map<String, Value>) -> bool {
+    is_on(preferences) && !flag(preferences, SERVICE_UNLOCKED) && !crate::signed_out(preferences)
+}
+
+pub fn gate(preferences: &Map<String, Value>, installed: bool) -> Result<(), String> {
+    if installed && !is_on(preferences) {
+        Err("turn on Protective Service first".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+pub fn may_turn_off(preferences: &Map<String, Value>) -> Result<(), String> {
+    let others = [crate::PROTECTIVE_DNS_KEY, crate::WATCHDOG_KEY, crate::CONTENT_KEY, crate::SCREEN_KEY];
+    if others.iter().any(|key| flag(preferences, key)) {
+        Err("turn off the other protections first".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+pub fn needed_already(preferences: &Map<String, Value>) -> bool {
+    !is_on(preferences) && may_turn_off(preferences).is_err()
+}
+
+pub trait Control {
+    fn running(&self) -> bool;
+    fn start_quietly(&self) -> bool;
+}
+
+struct Windows;
+
+impl Control for Windows {
+    fn running(&self) -> bool {
+        service::state() == service::Condition::Running
+    }
+
+    fn start_quietly(&self) -> bool {
+        let (program, args) = service::start_command();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        crate::run_hidden_output(&program, &args).is_ok_and(|output| output.status.success())
+    }
+}
+
+pub fn needs_overlay(control: &dyn Control, wanted: bool, failures: &mut u32) -> bool {
+    if !wanted || control.running() || control.start_quietly() {
+        *failures = 0;
+        return false;
+    }
+    *failures += 1;
+    *failures >= FAILURES_BEFORE_OVERLAY
+}
+
+pub fn restore_command(state: &service::Condition, exe: &str) -> Option<String> {
+    let name = service::SERVICE_NAME;
+    match state {
+        service::Condition::Running => None,
+        service::Condition::Stopped => Some(format!("sc.exe config {name} start= auto && sc.exe start {name}")),
+        service::Condition::Missing => Some(format!(r#""{exe}" --install-service"#)),
+    }
+}
+
+pub fn watch(app_handle: tauri::AppHandle) {
+    let Ok(exe) = std::env::current_exe() else { return };
+    if !service::protected_install_path(&exe) {
+        return;
+    }
+    thread::spawn(move || {
+        let mut failures = 0;
+        loop {
+            let preferences = crate::get_preferences_path(&app_handle)
+                .and_then(|path| crate::read_preferences_file(&path))
+                .unwrap_or_default();
+            if needs_overlay(&Windows, wanted(&preferences), &mut failures) {
+                DOWN.store(true, Ordering::SeqCst);
+                let arguments = serde_json::json!({ "displayName": "", "processName": "", "code": OVERLAY_CODE });
+                let _ = crate::show_overlay(&app_handle, arguments);
+            } else if failures == 0 && DOWN.swap(false, Ordering::SeqCst) {
+                crate::reload_from_service();
+                crate::close_overlay_window(app_handle.clone());
+            }
+            thread::sleep(CHECK_EVERY);
+        }
+    });
+}
+
+#[tauri::command]
+pub async fn restore_service(window: tauri::Window) -> Result<(), String> {
+    if !crate::is_overlay_label(window.label()) {
+        return Err("only the overlay can restore the service".to_string());
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = exe.to_string_lossy().replace('"', "");
+    match restore_command(&service::state(), &exe) {
+        Some(command) => crate::run_elevated_command(command).await,
+        None => Ok(()),
+    }
+}
+
+#[tauri::command]
+pub async fn start_protective_service(app_handle: tauri::AppHandle) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    if !service::protected_install_path(&exe) {
+        return Err("Protective Service can only be turned on from an installed copy of the app".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || crate::bring_service_up(&exe).map_err(crate::admin::declined))
+        .await
+        .map_err(|e| e.to_string())??;
+    crate::store_preference(SERVICE_UNLOCKED.to_string(), Value::Bool(false), app_handle.clone())?;
+    crate::store_preference(SERVICE_KEY.to_string(), Value::Bool(true), app_handle)
+}
+
+pub fn stop(app_handle: tauri::AppHandle) -> Result<(), String> {
+    let preferences = crate::read_preferences_file(&crate::get_preferences_path(&app_handle)?)?;
+    if !flag(&preferences, SERVICE_UNLOCKED) {
+        return Err("Protective Service is locked".to_string());
+    }
+    may_turn_off(&preferences)?;
+    crate::store_preference(SERVICE_KEY.to_string(), Value::Bool(false), app_handle.clone())?;
+    crate::store_preference(SERVICE_UNLOCKED.to_string(), Value::Bool(false), app_handle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::cell::Cell;
+
+    fn map(value: Value) -> Map<String, Value> {
+        value.as_object().cloned().unwrap_or_default()
+    }
+
+    struct Fake {
+        running: bool,
+        startable: bool,
+        starts: Cell<u32>,
+    }
+
+    impl Control for Fake {
+        fn running(&self) -> bool {
+            self.running
+        }
+        fn start_quietly(&self) -> bool {
+            self.starts.set(self.starts.get() + 1);
+            self.startable
+        }
+    }
+
+    fn fake(running: bool, startable: bool) -> Fake {
+        Fake { running, startable, starts: Cell::new(0) }
+    }
+
+    #[test]
+    fn a_stopped_service_is_started_without_bothering_anyone() {
+        let control = fake(false, true);
+        let mut failures = 0;
+        assert!(!needs_overlay(&control, true, &mut failures));
+        assert_eq!(control.starts.get(), 1);
+    }
+
+    #[test]
+    fn the_screen_is_covered_only_after_the_service_fails_to_start_twice() {
+        let control = fake(false, false);
+        let mut failures = 0;
+        assert!(!needs_overlay(&control, true, &mut failures));
+        assert!(needs_overlay(&control, true, &mut failures));
+        assert!(!needs_overlay(&fake(true, false), true, &mut failures));
+        assert_eq!(failures, 0);
+    }
+
+    #[test]
+    fn nothing_is_started_when_the_service_is_not_wanted() {
+        let control = fake(false, false);
+        let mut failures = 1;
+        assert!(!needs_overlay(&control, false, &mut failures));
+        assert_eq!((control.starts.get(), failures), (0, 0));
+    }
+
+    #[test]
+    fn it_is_wanted_only_while_on_locked_and_signed_in() {
+        assert!(wanted(&map(json!({ SERVICE_KEY: true }))));
+        assert!(!wanted(&map(json!({}))));
+        assert!(!wanted(&map(json!({ SERVICE_KEY: true, SERVICE_UNLOCKED: true }))));
+        assert!(!wanted(&map(json!({ SERVICE_KEY: true, crate::SIGNED_OUT_KEY: true }))));
+    }
+
+    #[test]
+    fn an_installed_copy_needs_it_before_any_other_protection() {
+        assert!(gate(&map(json!({})), true).is_err());
+        assert!(gate(&map(json!({ SERVICE_KEY: true })), true).is_ok());
+        assert!(gate(&map(json!({})), false).is_ok());
+    }
+
+    #[test]
+    fn it_cannot_be_turned_off_while_another_protection_is_on() {
+        assert!(may_turn_off(&map(json!({ crate::PROTECTIVE_DNS_KEY: true }))).is_err());
+        assert!(may_turn_off(&map(json!({ SERVICE_KEY: true }))).is_ok());
+    }
+
+    #[test]
+    fn protections_already_on_bring_the_switch_on() {
+        assert!(needed_already(&map(json!({ crate::SCREEN_KEY: true }))));
+        assert!(!needed_already(&map(json!({}))));
+        assert!(!needed_already(&map(json!({ crate::SCREEN_KEY: true, SERVICE_KEY: true }))));
+    }
+
+    #[test]
+    fn restoring_enables_a_disabled_service_and_installs_a_removed_one() {
+        let exe = r"C:\Program Files\EagleBlocker\eagleblocker.exe";
+        let stopped = restore_command(&service::Condition::Stopped, exe).unwrap();
+        assert!(stopped.contains("start= auto") && stopped.contains("sc.exe start"));
+        assert_eq!(restore_command(&service::Condition::Missing, exe).unwrap(), format!(r#""{exe}" --install-service"#));
+        assert_eq!(restore_command(&service::Condition::Running, exe), None);
+    }
+}

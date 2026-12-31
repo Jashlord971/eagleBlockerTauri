@@ -6,6 +6,7 @@ let overlayWindow = null;
 let tooltipsInitialized = false;
 
 const KEYS = [
+    SERVICE_KEY,
     OVERLAY_KEY,
     PROTECTIVE_DNS_KEY,
     CONTENT_KEY,
@@ -63,7 +64,59 @@ function initTooltips() {
 
 window.addEventListener('DOMContentLoaded', () => init());
 
+function showServiceNotice(message){
+    const notice = document.getElementById('serviceNotice');
+    if(notice){
+        notice.textContent = message;
+        notice.classList.remove('is-hidden');
+    }
+}
+
+function withProtectiveService(input, turnOn){
+    return invoke('check_protective_service')
+        .then(turnOn)
+        .catch(error => {
+            input.checked = false;
+            if(String(error).includes('Protective Service first')){
+                showServiceNotice('Turn on Protective Service first.');
+            }
+        });
+}
+
+async function initializeProtectiveService(){
+    const key = SERVICE_KEY;
+    const serviceSwitch = document.getElementById(key);
+    if(!serviceSwitch){
+        return;
+    }
+
+    serviceSwitch.checked = await getPreference(key);
+
+    const stillOn = error => {
+        if(String(error).includes('other protections first')){
+            showServiceNotice('Turn off the other protections first.');
+        }
+    };
+
+    serviceSwitch.addEventListener('change', async () => {
+        if(await getPreference(key)){
+            serviceSwitch.checked = true;
+            void turnOffOrAsk(key, stillOn);
+            return;
+        }
+        invoke('start_protective_service')
+            .then(() => window.location.reload())
+            .catch(error => {
+                serviceSwitch.checked = false;
+                if(String(error).includes('installed copy')){
+                    showServiceNotice('Only available in an installed copy of the app.');
+                }
+            });
+    });
+}
+
 function init(){
+    initializeProtectiveService();
     initializeOverlaySwitch();
     initializeEnableProtectiveDns();
     initializeSettingsAndAppProtection();
@@ -94,7 +147,7 @@ function getPreference(key){
 
 function saveSharedPreference(key, value = true){
     const args = { key, value };
-    return invoke("save_preference", args).then(() => console.log("Preference saved"));
+    return invoke("save_preference", args);
 }
 
 function openConfirmationDialog(key){
@@ -104,7 +157,7 @@ function openConfirmationDialog(key){
         .catch(error => console.error('openConfirmationDialog failed', error));
 }
 
-function turnOffOrAsk(key, onError = error => console.log(error)){
+function turnOffOrAsk(key, onError = () => {}){
     return invoke('turn_off_without_delay', {settingId: key})
         .then(turnedOff => turnedOff ? window.location.reload() : openConfirmationDialog(key))
         .catch(onError);
@@ -167,7 +220,7 @@ async function initializeEnableProtectiveDns(){
 
     const turnOffDns = () => invoke('turn_off_dns')
         .then(() => window.location.reload())
-        .catch(error => console.log(error));
+        .catch(() => {});
 
     if(await getPreference('dnsUnlocked')){
         protectiveDnsSwitch.checked = true;
@@ -191,7 +244,7 @@ async function initializeEnableProtectiveDns(){
         }
         else{
             protectiveDnsSwitch.checked = false;
-            openDnsStrictnessLevelDialog();
+            void withProtectiveService(protectiveDnsSwitch, openDnsStrictnessLevelDialog);
         }
     });
 }
@@ -224,7 +277,7 @@ async function initializeDnsLevelButton(){
 
     const switchLevel = strict => invoke('turn_on_dns', {isStrict: strict})
         .then(() => window.location.reload())
-        .catch(error => console.log(error));
+        .catch(() => {});
 
     if(!isStrict){
         showRowButton('dnsButton', 'Switch to strict', () => switchLevel(true));
@@ -253,7 +306,7 @@ async function initializeSettingsAndAppProtection(){
 
     const turnOffSettingsProtection = () => invoke('stop_settings_and_app_protection')
         .then(() => window.location.reload())
-        .catch(error => console.log(error));
+        .catch(() => {});
 
     if(await getPreference('settingsUnlocked')){
         showRowButton('settingsButton', 'Remove lock', turnOffSettingsProtection);
@@ -274,15 +327,14 @@ async function initializeSettingsAndAppProtection(){
         else{
             const notice = document.getElementById('contentNotice');
             if(notice) notice.classList.add('is-hidden');
-            invoke('activate_app_and_settings_protection')
+            void withProtectiveService(settingsAndAppProtectionSwitch, () => invoke('activate_app_and_settings_protection')
                 .then(() => saveSharedPreference(key))
                 .catch(error => {
-                    console.log(error);
                     settingsAndAppProtectionSwitch.checked = false;
                     if(notice && String(error).includes('Settings and App Protection first')){
                         notice.classList.remove('is-hidden');
                     }
-                });
+                }));
         }
     });
 }
@@ -299,7 +351,6 @@ async function initializeWatchdog(){
     const turnOffWatchdog = () => invoke('stop_watchdog')
         .then(() => window.location.reload())
         .catch(error => {
-            console.log(error);
             const notice = document.getElementById('watchdogNotice');
             if(notice && String(error).includes('Content Protection first')){
                 notice.classList.remove('is-hidden');
@@ -320,7 +371,6 @@ async function initializeWatchdog(){
         if(await getPreference(key)){
             watchdogSwitch.checked = true;
             void turnOffOrAsk(key, error => {
-                console.log(error);
                 const notice = document.getElementById('watchdogNotice');
                 if(notice && String(error).includes('Content Protection first')){
                     notice.classList.remove('is-hidden');
@@ -328,12 +378,11 @@ async function initializeWatchdog(){
             });
         }
         else{
-            invoke('start_watchdog')
+            void withProtectiveService(watchdogSwitch, () => invoke('start_watchdog')
                 .then(() => window.location.reload())
-                .catch(error => {
-                    console.log(error);
+                .catch(() => {
                     watchdogSwitch.checked = false;
-                });
+                }));
         }
     });
 }
@@ -349,7 +398,7 @@ async function initializeScreenCaptureProtection(){
 
     const turnOffScreenProtection = () => invoke('turn_off_screen_protection')
         .then(() => window.location.reload())
-        .catch(error => console.log(error));
+        .catch(() => {});
 
     if(await getPreference('screenCaptureUnlocked')){
         showRowButton('screenCaptureButton', 'Remove lock', turnOffScreenProtection);
@@ -367,7 +416,7 @@ async function initializeScreenCaptureProtection(){
             void turnOffOrAsk(key);
         }
         else{
-            saveSharedPreference(key);
+            void withProtectiveService(screenSwitch, () => saveSharedPreference(key));
         }
     });
 }

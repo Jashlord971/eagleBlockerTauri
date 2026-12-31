@@ -413,9 +413,6 @@ window.addEventListener('DOMContentLoaded', () => {
         getAllInstalledApps(),
         renderTable()
     ])
-        .then(() => {
-            console.log('App blocking interface loaded successfully');
-        })
         .catch(error => {
             console.error('Failed to initialize app blocking interface:', error);
         });

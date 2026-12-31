@@ -23,7 +23,8 @@ impl Protection {
     }
 }
 
-const KEPT_AT_SIGN_OUT: [&str; 7] = [
+const KEPT_AT_SIGN_OUT: [&str; 8] = [
+    crate::SERVICE_KEY,
     crate::PROTECTIVE_DNS_KEY,
     crate::WATCHDOG_KEY,
     crate::CONTENT_KEY,
@@ -170,6 +171,9 @@ impl Device for RealDevice {
 
     fn turn_on(&self, protection: Protection, strict_dns: bool) -> Result<(), String> {
         let app_handle = self.app_handle.clone();
+        if std::env::current_exe().is_ok_and(|exe| crate::service::protected_install_path(&exe)) {
+            tauri::async_runtime::block_on(crate::protective_service::start_protective_service(app_handle.clone()))?;
+        }
         match protection {
             Protection::Dns => tauri::async_runtime::block_on(crate::turn_on_dns(strict_dns, app_handle)),
             Protection::Watchdog => tauri::async_runtime::block_on(crate::start_watchdog(app_handle)).map(|_| ()),

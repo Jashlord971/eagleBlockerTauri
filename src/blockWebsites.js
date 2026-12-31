@@ -98,7 +98,7 @@ function removeWebsite(index){
     const site = list[index];
     invoke('remove_block_website', {site})
         .then(() => window.location.reload())
-        .catch(error => console.log(error));
+        .catch(() => {});
 }
 
 function initializeListener(){

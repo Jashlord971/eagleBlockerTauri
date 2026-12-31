@@ -33,7 +33,7 @@ async function validateForm() {
             const confirmBtn = document.getElementById('confirmBtn');
             confirmBtn.disabled = result;
         })
-        .catch(error => console.log(error));
+        .catch(() => {});
 }
 
 function getDelayTimeout(){
@@ -78,9 +78,7 @@ function shouldDisableConfirmButton() {
             }
             return Math.round(parseFloat(typed) * DAY_MS) === delayTimeoutValue;
         })
-        .catch(error => {
-            console.log("Encountered error while disabling confirmation button");
-            console.log(error);
+        .catch(() => {
             return false;
         });
 }
@@ -254,7 +252,6 @@ async function initializeOverlayTimeout(){
                 updateConfirm();
             }
             catch(error){
-                console.log(error);
                 select(current);
                 updateConfirm();
                 say('That change could not be saved.');
@@ -267,7 +264,6 @@ async function initializeOverlayTimeout(){
             await invoke('open_dialog', {kind: 'confirm', key, displayName: '', title: 'Shorten the overlay timeout', target});
         }
         catch(error){
-            console.log(error);
             say('That change could not be started.');
         }
     });
@@ -374,7 +370,6 @@ async function initializeBlockNewInstallations(){
             await invoke('save_preference', {key, value: true});
         }
         catch(error){
-            console.log(error);
             toggle.checked = false;
         }
     });
@@ -453,8 +448,7 @@ async function init(){
     });
 
     setCurrentDelayTimeout(customInput, customDays, customRadio)
-        .then(() => console.log("Successfully set current delay timeout"))
-        .catch(error => console.log(error));
+        .catch(() => {});
 
     invoke('get_delay_change_status')
         .then(status => {
@@ -467,10 +461,7 @@ async function init(){
                 showProgressBar(status.timeRemaining, status.delayTimeOutAtTimeOfChange);
             }
         })
-        .catch(error => {
-            console.log("Encountered error while getting delay change status");
-            console.log(error);
-        });
+        .catch(() => {});
 
     void validateForm();
 }
@@ -505,7 +496,7 @@ function setCurrentDelayTimeout(customInput, customDays, customRadio){
                 customDays.value = days.toFixed(2);
             }
         })
-        .catch(error => console.log(error));
+        .catch(() => {});
 }
 
 void init();

@@ -78,7 +78,7 @@ fn every_automatic_start_says_it_is_automatic() {
 
     let setup = crate::startup_setup_command(&format!("\"{exe}\""));
     let escaped = format!(r#""\"{exe}\" --autostart""#);
-    assert_eq!(setup.matches(&escaped).count(), 2);
+    assert_eq!(setup.matches(&escaped).count(), 1);
 }
 
 struct Lists(Mutex<bool>);

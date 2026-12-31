@@ -1,0 +1,26 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const read = name => fs.readFileSync(path.join(__dirname, '../src', name), 'utf8');
+
+test('Protective Service is the first switch on the main screen', () => {
+    const first = read('index.html').match(/<input type="checkbox" id="([^"]+)"/)[1];
+    assert.equal(first, 'protectiveService');
+    assert.match(read('settingKeys.js'), /const SERVICE_KEY = 'protectiveService';/);
+});
+
+test('the other switches check for the service before turning on', () => {
+    const screen = read('mainConfig.js');
+    for (const input of ['protectiveDnsSwitch', 'settingsAndAppProtectionSwitch', 'watchdogSwitch', 'screenSwitch']) {
+        assert.ok(screen.includes(`withProtectiveService(${input},`), input);
+    }
+});
+
+test('the overlay offers to restore a stopped service without a wait', () => {
+    const overlay = read('overlayWindow.js');
+    assert.match(overlay, /code === "service-down"/);
+    assert.match(overlay, /invoke\('restore_service'\)/);
+    assert.match(overlay, /appInfo\.code === 'service-down'\)\{\s*reveal\(\)/);
+});

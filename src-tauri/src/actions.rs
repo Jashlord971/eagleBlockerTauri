@@ -9,7 +9,8 @@ const PLAIN_SWITCHES: [(&str, &str); 2] = [
     (crate::new_installs::SWITCH, "turn off blocking of new installations"),
 ];
 
-const SWITCHES: [(&str, &str, &str); 5] = [
+const SWITCHES: [(&str, &str, &str); 6] = [
+    (crate::SERVICE_KEY, crate::SERVICE_UNLOCKED, "turn off Protective Service"),
     (crate::PROTECTIVE_DNS_KEY, crate::DNS_UNLOCKED, "turn off Protective DNS"),
     (crate::DNS_LENIENT_REQUEST, crate::DNS_LENIENT_UNLOCKED, "switch to less strict DNS"),
     (crate::CONTENT_KEY, crate::SETTINGS_UNLOCKED, "turn off Content Protection"),

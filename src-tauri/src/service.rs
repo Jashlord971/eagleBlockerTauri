@@ -49,7 +49,8 @@ const MAX_REQUEST_BYTES: u64 = 16 * 1024 * 1024;
 const PIPE_SECURITY: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)";
 const PROTECTION_KEY: &str = crate::CONTENT_KEY;
 const UNLOCKED_KEY: &str = "settingsUnlocked";
-const PROTECTED_SWITCHES: [(&str, &str); 4] = [
+const PROTECTED_SWITCHES: [(&str, &str); 5] = [
+    (crate::SERVICE_KEY, crate::SERVICE_UNLOCKED),
     (PROTECTION_KEY, UNLOCKED_KEY),
     (crate::PROTECTIVE_DNS_KEY, "dnsUnlocked"),
     (crate::WATCHDOG_KEY, "watchdogUnlocked"),
@@ -234,6 +235,8 @@ pub struct Server {
     accounts: Box<dyn guardian::Accounts + Send + Sync>,
     remote: Remote,
     guardian_lock: Mutex<()>,
+    pc: Box<dyn crate::admin::Pc>,
+    admin_lock: Mutex<()>,
 }
 
 type Remote = Box<dyn Fn(String) -> Box<dyn guardian::Server> + Send + Sync>;
@@ -246,6 +249,16 @@ fn default_accounts() -> Box<dyn guardian::Accounts + Send + Sync> {
 #[cfg(test)]
 fn default_accounts() -> Box<dyn guardian::Accounts + Send + Sync> {
     Box::new(guardian::Untouchable)
+}
+
+#[cfg(not(test))]
+fn default_pc() -> Box<dyn crate::admin::Pc> {
+    Box::new(crate::admin::RealPc::for_service())
+}
+
+#[cfg(test)]
+fn default_pc() -> Box<dyn crate::admin::Pc> {
+    Box::new(crate::admin::Untouchable)
 }
 
 fn default_remote() -> Remote {
@@ -286,6 +299,32 @@ impl Server {
             accounts: default_accounts(),
             remote: default_remote(),
             guardian_lock: Mutex::new(()),
+            pc: default_pc(),
+            admin_lock: Mutex::new(()),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_pc(mut self, pc: Box<dyn crate::admin::Pc>) -> Server {
+        self.pc = pc;
+        self
+    }
+
+    fn admin(&self, request: &Value) -> Value {
+        let Ok(task) = serde_json::from_value::<crate::admin::Task>(request["task"].clone()) else {
+            return json!({ "ok": false, "error": "unknown task" });
+        };
+        let Ok(_guard) = self.admin_lock.lock() else {
+            return json!({ "ok": false, "error": "service is busy" });
+        };
+        let stored = |name: &str| {
+            self.read_trusted(name)
+                .and_then(|text| serde_json::from_str::<Map<String, Value>>(&text).ok())
+                .unwrap_or_default()
+        };
+        match crate::admin::perform(&task, &stored("savedPreferences.json"), &stored("blockData.json"), self.pc.as_ref()) {
+            Ok(()) => json!({ "ok": true }),
+            Err(error) => json!({ "ok": false, "error": error }),
         }
     }
 
@@ -402,6 +441,9 @@ impl Server {
         }
         if let Some(op) = request.get("op").and_then(Value::as_str).filter(|op| op.starts_with(guardian::PREFIX)) {
             return self.guardian(op, request, user_sid);
+        }
+        if request.get("op").and_then(Value::as_str) == Some(crate::admin::OP) {
+            return self.admin(request);
         }
         let file = request.get("file").and_then(Value::as_str).unwrap_or("");
         if !tracks(file) {
@@ -1285,6 +1327,57 @@ mod tests {
     fn memory_server(allowed_dir: Option<PathBuf>) -> (Server, MemoryStore) {
         let store = MemoryStore::default();
         (Server::with_store(r"\\.\pipe\unused", Box::new(store.clone()), allowed_dir), store)
+    }
+
+    struct RanCommands(Arc<Mutex<Vec<String>>>);
+
+    impl crate::admin::Pc for RanCommands {
+        fn interface(&self) -> Result<String, String> {
+            Ok("Wi-Fi".to_string())
+        }
+        fn dns_shown(&self, _: &str) -> Result<String, String> {
+            Ok(String::new())
+        }
+        fn hosts(&self) -> Option<String> {
+            None
+        }
+        fn stage_hosts(&self, _: &str) -> Option<PathBuf> {
+            None
+        }
+        fn extension_settings(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn exe(&self) -> Result<String, String> {
+            Ok(r"C:\Program Files\EagleBlocker\eagleblocker.exe".to_string())
+        }
+        fn startup_leftovers(&self) -> (bool, bool) {
+            (true, true)
+        }
+        fn run(&self, command: &str) -> Result<(), String> {
+            self.0.lock().unwrap().push(command.to_string());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn admin_tasks_need_the_app_and_obey_the_saved_locks() {
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let (server, _) = memory_server(Some(PathBuf::from(r"C:\Program Files\EagleBlocker")));
+        let server = server.with_pc(Box::new(RanCommands(Arc::clone(&ran))));
+        let app = Path::new(r"C:\Program Files\EagleBlocker\eagleblocker.exe");
+        let request = json!({ "op": "admin", "task": { "name": "dns_off" } });
+
+        let stranger = server.handle(&request, Some(Path::new(r"C:\other.exe")));
+        assert_eq!(stranger["error"], "caller is not the Eagle Blocker app");
+        assert_eq!(server.handle(&request, Some(app))["error"], "that protection is locked");
+        let made_up = json!({ "op": "admin", "task": { "name": "run", "command": "calc" } });
+        assert_eq!(server.handle(&made_up, Some(app))["error"], "unknown task");
+        assert!(ran.lock().unwrap().is_empty());
+
+        let unlock = json!({ "op": "put", "file": "savedPreferences.json", "content": r#"{"dnsUnlocked":true}"# });
+        assert_eq!(server.handle(&unlock, Some(app))["ok"], true);
+        assert_eq!(server.handle(&request, Some(app))["ok"], true);
+        assert_eq!(ran.lock().unwrap().len(), 1);
     }
 
     #[test]
