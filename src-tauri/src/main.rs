@@ -2672,6 +2672,10 @@ fn show_delay_for_priming_deletion(setting_id: String, app_handle: tauri::AppHan
     );
 }
 
+fn menu_shown_on(url: &str, has_account: bool) -> bool {
+    !url.contains("signIn.html") || (has_account && !url.contains("upgrade"))
+}
+
 fn build_menu() -> Menu {
     let home = CustomMenuItem::new("menu-home".to_string(), "Home");
     let block_apps = CustomMenuItem::new("menu-block-apps".to_string(), "Block Apps");
@@ -4050,6 +4054,17 @@ fn main() {
             Ok(())
         })
         .menu(build_menu())
+        .on_page_load(|window, payload| {
+            if window.label() != "main" {
+                return;
+            }
+            let has_account = account::get_account(window.app_handle()).ok().flatten().is_some();
+            let menu = window.menu_handle();
+            let done = if menu_shown_on(payload.url(), has_account) { menu.show() } else { menu.hide() };
+            if let Err(e) = done {
+                eprintln!("the menu could not be changed: {e}");
+            }
+        })
         .on_window_event(|event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event.event() {
                 let label  = event.window().label();
@@ -4751,6 +4766,15 @@ mod tests {
         assert_eq!(policy(&registry, r"Mozilla\Firefox\DNSOverHTTPS", "Enabled").as_deref(), Some("REG_DWORD:0"));
         assert_eq!(policy(&registry, r"Mozilla\Firefox\DNSOverHTTPS", "Locked").as_deref(), Some("REG_DWORD:1"));
         assert_eq!(registry.len(), 5);
+    }
+
+    #[test]
+    fn the_welcome_page_has_no_menu_bar() {
+        let welcome = "https://tauri.localhost/signIn.html";
+        assert!(!menu_shown_on(welcome, false));
+        assert!(!menu_shown_on("https://tauri.localhost/signIn.html?upgrade=1", true));
+        assert!(menu_shown_on(welcome, true));
+        assert!(menu_shown_on("https://tauri.localhost/index.html", false));
     }
 
     #[test]
