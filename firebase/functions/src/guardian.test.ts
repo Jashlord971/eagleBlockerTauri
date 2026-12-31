@@ -1,7 +1,7 @@
-const test = require('node:test');
-const assert = require('node:assert/strict');
-const crypto = require('node:crypto');
-const { MAX_PENDING, seal, open, handle, holds } = require('./guardian');
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import { MAX_PENDING, seal, open, handle, holds } from './guardian';
 
 const KEY = crypto.randomBytes(32);
 const secretText = KEY.toString('base64');
@@ -9,20 +9,20 @@ const PASSWORD = 'Aa1!aaaaaaaaaaaaaaaaaaaa';
 const NEWER = 'Bb2?bbbbbbbbbbbbbbbbbbbb';
 const HOUR = 60 * 60 * 1000;
 
-const google = uid => ({ uid, token: { email: `${uid}@example.com`, firebase: { sign_in_provider: 'google.com' } } });
+const google = (uid: string) => ({ uid, token: { email: `${uid}@example.com`, firebase: { sign_in_provider: 'google.com' } } });
 
-function fakeDatabase(initial = {}) {
-  const tree = structuredClone(initial);
+function fakeDatabase(initial: object = {}) {
+  const tree: any = structuredClone(initial);
   return {
     tree,
-    async get(path) {
-      const found = path.split('/').reduce((node, part) => (node ? node[part] : undefined), tree);
+    async get(path: string) {
+      const found = path.split('/').reduce((node: any, part) => (node ? node[part] : undefined), tree);
       return found === undefined ? null : structuredClone(found);
     },
-    async update(changes) {
+    async update(changes: Record<string, unknown>) {
       for (const [path, value] of Object.entries(changes)) {
         const parts = path.split('/');
-        const last = parts.pop();
+        const last = parts.pop() as string;
         let node = tree;
         for (const part of parts) node = node[part] = node[part] || {};
         if (value === null) delete node[last];
@@ -32,16 +32,18 @@ function fakeDatabase(initial = {}) {
   };
 }
 
-const call = (db, data, now = 0, uid = 'me') => handle({ db, secretText, auth: google(uid), now }, data);
+type Fake = ReturnType<typeof fakeDatabase>;
 
-async function lockedWith(db, delayMs = HOUR, password = PASSWORD, now = 0) {
+const call = (db: Fake, data: object, now = 0, uid = 'me') => handle({ db, secretText, auth: google(uid), now }, data);
+
+async function lockedWith(db: Fake, delayMs = HOUR, password = PASSWORD, now = 0) {
   const { id } = await call(db, { action: 'stage', password }, now);
   await call(db, { action: 'promote', id, delayMs }, now);
 }
 
 const partnered = () => fakeDatabase({ partnerships: { me: { partnerUid: 'pat', partnerEmail: 'pat@example.com' } } });
 
-const reply = (request, extra = {}) => ({
+const reply = (request: string, extra: object = {}) => ({
   fromUid: 'pat',
   action: 'change',
   isRequest: false,

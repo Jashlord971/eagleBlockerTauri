@@ -1,22 +1,40 @@
-const crypto = require('node:crypto');
+import crypto from 'node:crypto';
+import { Auth, Database, MAX_DELAY_MS, partnerApproved, partnerOf, partnerRequest, refuse, requireGoogle } from './shared';
 
-const SETTING_ID = 'guardianRelease';
-const MAX_PENDING = 5;
+export const SETTING_ID = 'guardianRelease';
+export const MAX_PENDING = 5;
 const MAX_PASSWORD = 128;
-const MAX_DELAY_MS = 90 * 24 * 60 * 60 * 1000;
 
-class GuardianError extends Error {
-  constructor(code, message) {
-    super(message);
-    this.code = code;
-  }
+interface Sealed {
+  sealed: string;
+  at: number;
 }
 
-const refuse = (code, message) => {
-  throw new GuardianError(code, message);
-};
+interface Request {
+  id: string;
+  method: 'delay' | 'partner';
+  endsAt?: number;
+  partner?: string;
+}
 
-function seal(secret, uid, password) {
+interface GuardianRecord {
+  active?: Sealed;
+  previous?: Sealed;
+  pending?: Record<string, Sealed>;
+  delayMs?: number;
+  request?: Request;
+  released?: boolean;
+}
+
+interface Context {
+  db: Database;
+  secret: Buffer;
+  uid: string;
+  email: string;
+  now: number;
+}
+
+export function seal(secret: Buffer, uid: string, password: string): string {
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', secret, iv);
   cipher.setAAD(Buffer.from(uid));
@@ -24,7 +42,7 @@ function seal(secret, uid, password) {
   return Buffer.concat([iv, cipher.getAuthTag(), body]).toString('base64');
 }
 
-function open(secret, uid, sealed) {
+export function open(secret: Buffer, uid: string, sealed: string): string {
   const bytes = Buffer.from(sealed, 'base64');
   const decipher = crypto.createDecipheriv('aes-256-gcm', secret, bytes.subarray(0, 12));
   decipher.setAAD(Buffer.from(uid));
@@ -32,33 +50,24 @@ function open(secret, uid, sealed) {
   return Buffer.concat([decipher.update(bytes.subarray(28)), decipher.final()]).toString('utf8');
 }
 
-function keyFrom(text) {
+function keyFrom(text: string): Buffer {
   const key = Buffer.from(String(text || '').trim(), 'base64');
   if (key.length !== 32) refuse('failed-precondition', 'The server key is not set up');
   return key;
 }
 
-function requireGoogle(auth) {
-  if (!auth) refuse('unauthenticated', 'Sign in first');
-  const provider = auth.token && auth.token.firebase && auth.token.firebase.sign_in_provider;
-  if (provider !== 'google.com') refuse('permission-denied', 'Uninstall protection needs a Google sign-in');
-}
-
-async function recordOf(db, uid) {
+async function recordOf(db: Database, uid: string): Promise<GuardianRecord> {
   return (await db.get(`guardian/${uid}`)) || {};
 }
 
-async function partnerOf(db, uid) {
-  const partnership = await db.get(`partnerships/${uid}`);
-  return (partnership && partnership.partnerUid) || null;
-}
-
-function delayFrom(value) {
-  if (!Number.isInteger(value) || value < 0 || value > MAX_DELAY_MS) refuse('invalid-argument', 'That delay is not allowed');
+function delayFrom(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > MAX_DELAY_MS) {
+    refuse('invalid-argument', 'That delay is not allowed');
+  }
   return value;
 }
 
-async function stage({ db, secret, uid, now }, { password }) {
+async function stage({ db, secret, uid, now }: Context, { password }: any) {
   if (typeof password !== 'string' || password.length < 16 || password.length > MAX_PASSWORD) {
     refuse('invalid-argument', 'That password cannot be stored');
   }
@@ -71,7 +80,7 @@ async function stage({ db, secret, uid, now }, { password }) {
   return { id, uid };
 }
 
-async function promote({ db, uid, now }, { id, delayMs }) {
+async function promote({ db, uid, now }: Context, { id, delayMs }: any) {
   const delay = delayFrom(delayMs);
   const record = await recordOf(db, uid);
   const staged = record.pending && typeof id === 'string' ? record.pending[id] : null;
@@ -88,43 +97,31 @@ async function promote({ db, uid, now }, { id, delayMs }) {
   return { locked: true };
 }
 
-async function approval(db, uid, request) {
-  const partner = await partnerOf(db, uid);
-  if (!partner) return false;
-  const inbox = (await db.get(`notifications/${uid}`)) || {};
-  return Object.values(inbox).some(
-    note =>
-      note.fromUid === partner &&
-      note.action === 'change' &&
-      note.isRequest === false &&
-      note.requestId === request.id &&
-      note.settingId === SETTING_ID &&
-      note.response === true,
-  );
-}
-
-async function ready(db, uid, request, now) {
+async function ready(db: Database, uid: string, request: Request | undefined, now: number): Promise<boolean> {
   if (!request) return false;
-  if (request.method === 'delay') return now >= request.endsAt;
-  return approval(db, uid, request);
+  if (request.method === 'delay') return now >= (request.endsAt as number);
+  return partnerApproved(db, uid, request.id, SETTING_ID);
 }
 
-async function status({ db, uid, now }) {
+async function status({ db, uid, now }: Context) {
   const record = await recordOf(db, uid);
-  const request = record.request || null;
+  const request = record.request;
   return {
     locked: Boolean(record.active),
     delayMs: record.delayMs || 0,
     hasPartner: Boolean(await partnerOf(db, uid)),
-    request: request && {
-      method: request.method,
-      remainingMs: request.method === 'delay' ? Math.max(request.endsAt - now, 0) : null,
-      ready: await ready(db, uid, request, now),
-    },
+    request: request
+      ? {
+          method: request.method,
+          remainingMs: request.method === 'delay' ? Math.max((request.endsAt as number) - now, 0) : null,
+          ready: await ready(db, uid, request, now),
+        }
+      : null,
   };
 }
 
-async function ask({ db, uid, email, now }, { method }) {
+async function ask(context: Context, { method }: any) {
+  const { db, uid, email, now } = context;
   const record = await recordOf(db, uid);
   if (!record.active && !record.pending) refuse('not-found', 'Uninstall protection is not on');
   if (record.request) refuse('already-exists', 'A request is already waiting. Cancel it first');
@@ -136,58 +133,62 @@ async function ask({ db, uid, email, now }, { method }) {
     if (!partner) refuse('failed-precondition', 'You do not have an accountability partner');
     await db.update({
       [`guardian/${uid}/request`]: { id, method, partner },
-      [`notifications/${partner}/${id}`]: {
-        fromUid: uid,
-        fromEmail: email,
-        action: 'change',
-        isRequest: true,
-        settingId: SETTING_ID,
-        target: 0,
-        at: now,
-      },
+      [`notifications/${partner}/${id}`]: partnerRequest(uid, email, SETTING_ID, now),
     });
   } else {
     refuse('invalid-argument', 'Choose the time delay or your accountability partner');
   }
-  return status({ db, uid, now });
+  return status(context);
 }
 
-async function cancel({ db, uid, now }) {
+async function cancel(context: Context) {
+  const { db, uid } = context;
   const { request } = await recordOf(db, uid);
-  const changes = { [`guardian/${uid}/request`]: null };
-  if (request && request.partner) changes[`notifications/${request.partner}/${request.id}`] = null;
+  const changes: Record<string, unknown> = { [`guardian/${uid}/request`]: null };
+  if (request?.partner) changes[`notifications/${request.partner}/${request.id}`] = null;
   await db.update(changes);
-  return status({ db, uid, now });
+  return status(context);
 }
 
-async function release({ db, secret, uid, now }) {
+async function release({ db, secret, uid, now }: Context) {
   const record = await recordOf(db, uid);
   if (!(await ready(db, uid, record.request, now))) refuse('permission-denied', 'The password is not released yet');
-  const entries = [record.active, record.previous, ...Object.values(record.pending || {})].filter(Boolean);
+  const entries = [record.active, record.previous, ...Object.values(record.pending || {})].filter(
+    (entry): entry is Sealed => Boolean(entry),
+  );
   await db.update({ [`guardian/${uid}/released`]: true });
   return { passwords: entries.map(entry => open(secret, uid, entry.sealed)) };
 }
 
-async function close({ db, uid, now }) {
+async function close({ db, uid, now }: Context) {
   const record = await recordOf(db, uid);
   if (!(await ready(db, uid, record.request, now))) refuse('permission-denied', 'The password is not released yet');
   await db.update({ [`guardian/${uid}`]: null });
   return { locked: false };
 }
 
-const ACTIONS = { stage, promote, status, ask, cancel, release, close };
+const ACTIONS: Record<string, (context: Context, data: any) => Promise<any>> = {
+  stage,
+  promote,
+  status,
+  ask,
+  cancel,
+  release,
+  close,
+};
 
-async function handle({ db, secretText, auth, now }, data) {
-  requireGoogle(auth);
-  const action = ACTIONS[data && data.action];
-  if (!action || !Object.hasOwn(ACTIONS, data.action)) refuse('invalid-argument', 'Unknown action');
+export async function handle(
+  { db, secretText, auth, now }: { db: Database; secretText: string; auth: Auth | null | undefined; now: number },
+  data: any,
+): Promise<any> {
+  requireGoogle(auth, 'Uninstall protection needs a Google sign-in');
+  const name = data?.action;
+  if (!Object.hasOwn(ACTIONS, name)) refuse('invalid-argument', 'Unknown action');
   const context = { db, secret: keyFrom(secretText), uid: auth.uid, email: auth.token.email || '', now };
-  return action(context, data);
+  return ACTIONS[name](context, data);
 }
 
-async function holds(db, uid) {
+export async function holds(db: Database, uid: string): Promise<boolean> {
   const record = await recordOf(db, uid);
   return Boolean(record.active || record.pending) && !record.released;
 }
-
-module.exports = { SETTING_ID, MAX_PENDING, GuardianError, seal, open, handle, holds };
