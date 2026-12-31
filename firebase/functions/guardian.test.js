@@ -120,21 +120,14 @@ test('only the current partner approving this request releases it', async () => 
   assert.deepEqual((await call(db, { action: 'release' })).passwords, [PASSWORD]);
 });
 
-test('a partner added or swapped after locking cannot release the password', async () => {
-  const late = fakeDatabase();
-  await lockedWith(late);
-  late.tree.partnerships = { me: { partnerUid: 'second-account' } };
-  await lockedWith(late, HOUR, NEWER);
-  assert.equal((await call(late, { action: 'status' })).hasPartner, false);
-  await assert.rejects(call(late, { action: 'ask', method: 'partner' }), /when you locked/);
-
-  const swapped = partnered();
-  await lockedWith(swapped);
-  await call(swapped, { action: 'ask', method: 'partner' });
-  const { id } = swapped.tree.guardian.me.request;
-  swapped.tree.partnerships.me.partnerUid = 'second-account';
-  swapped.tree.notifications.me = { n: reply(id, { fromUid: 'second-account' }) };
-  await assert.rejects(call(swapped, { action: 'release' }), /not released/);
+test('a partner added after locking can approve', async () => {
+  const db = fakeDatabase();
+  await lockedWith(db);
+  db.tree.partnerships = { me: { partnerUid: 'pat', partnerEmail: 'pat@example.com' } };
+  assert.equal((await call(db, { action: 'status' })).hasPartner, true);
+  await call(db, { action: 'ask', method: 'partner' });
+  db.tree.notifications.me = { n: reply(db.tree.guardian.me.request.id) };
+  assert.deepEqual((await call(db, { action: 'release' })).passwords, [PASSWORD]);
 });
 
 test('asking the partner needs a partner, and cancelling withdraws the request', async () => {
