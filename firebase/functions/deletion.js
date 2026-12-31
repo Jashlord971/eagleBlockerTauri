@@ -70,6 +70,7 @@ async function erase(db, auth, uid, now) {
   changes[`shared/${uid}`] = null;
   changes[`notifications/${uid}`] = null;
   changes[`users/${uid}`] = null;
+  changes[`guardian/${uid}`] = null;
   await db.update(changes);
 
   try {

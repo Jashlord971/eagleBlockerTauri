@@ -43,6 +43,7 @@ flowchart LR
 
 ## Rules
 
+- `guardian/{uid}` holds the uninstall protection password, encrypted with the `GUARDIAN_KEY` secret. No app can read or write it; only the `guardian` function can. A new password waits under `pending` until the PC has tested it, then moves to `active`. It is released only after the delay, timed by the server, or the partner's approval. Losing `GUARDIAN_KEY` loses every stored password.
 - One partner per person. A partnership is created only by the invited person, and removed only by the partner.
 - Logging out waits for the time delay or the partner, whichever the user chose.
 - Each change is approved by a time delay or by the partner, chosen at the time. A waiting request can be cancelled, which removes it from the partner's list.
