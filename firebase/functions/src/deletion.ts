@@ -77,6 +77,7 @@ export async function erase(db: Database, auth: Accounts, uid: string, now: numb
   changes[`notifications/${uid}`] = null;
   changes[`users/${uid}`] = null;
   changes[`guardian/${uid}`] = null;
+  changes[`moves/${uid}`] = null;
   await db.update(changes);
 
   try {

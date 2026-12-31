@@ -406,10 +406,14 @@ pub async fn sign_in_with_google(app_handle: tauri::AppHandle) -> Result<(), Str
     let main_window = tauri::Manager::get_window(&app_handle, "main");
     let handle = app_handle.clone();
     let local = account_data::RealDevice { app_handle: app_handle.clone() };
+    crate::account_release::forget();
     tauri::async_runtime::spawn_blocking(move || {
         let signed_in = google_sign_in(&RealSignIn::new(app_handle)?, &Client { id, secret })?;
         let database = Firebase { api_key: FIREBASE_API_KEY };
         crate::pc_account::check(&paths.account)?;
+        let token = &signed_in.session.id_token;
+        let holder = database.get(&format!("users/{}/device/id", signed_in.uid), token)?;
+        crate::account_release::before_sign_in(&holder, token, &device.id);
         finish_sign_in(&database, &crate::RealMachine, &WindowsVault, &paths, &device, &signed_in, &|saved| {
             account_data::adopt(&local, saved)
         })?;

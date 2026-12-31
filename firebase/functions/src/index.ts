@@ -4,6 +4,7 @@ import { defineSecret } from 'firebase-functions/params';
 import * as admin from 'firebase-admin';
 import { markForDeletion, eraseDue } from './deletion';
 import { handle, holds } from './guardian';
+import * as release from './release';
 import { CallError, Database } from './shared';
 
 const guardianKey = defineSecret('GUARDIAN_KEY');
@@ -45,7 +46,13 @@ export const guardian = onCall({ region: 'us-central1', secrets: [guardianKey] }
   ),
 );
 
-export const eraseDeletedAccounts = onSchedule({ region: 'us-central1', schedule: 'every 24 hours' }, async () => {
+export const accountRelease = onCall({ region: 'us-central1' }, request =>
+  answer('account release', () =>
+    release.handle({ db: database, auth: request.auth, now: Date.now() }, request.data),
+  ),
+);
+
+export const eraseDeletedAccounts =onSchedule({ region: 'us-central1', schedule: 'every 24 hours' }, async () => {
   const outcome = await eraseDue(database, admin.auth(), Date.now());
   console.log(`accounts erased: ${outcome.done.length}, failed: ${outcome.failed.length}`);
   for (const failure of outcome.failed) console.error(`erase failed for ${failure.uid}: ${failure.message}`);

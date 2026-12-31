@@ -58,4 +58,5 @@ flowchart LR
 - While signed in, changes made on the PC are uploaded, and `users` can only make the PC stricter.
 - Protective DNS, Safe Search and the watchdog need the administrator prompt, so a live change in the database never switches them on. Signing in does.
 - Unlock flags, running timers, previous DNS settings, autostart and raw usage counts stay on the PC.
-- One device per account: the newest sign-in takes over and the older PC is signed out.
+- One device per account: a second sign-in is refused until the first logs out. One signed-in account per PC, across its Windows users, while the service runs.
+- An account held by another PC can be freed from the refused one, after the saved delay or the partner's approval. `moves/{uid}` holds that request; only the `accountRelease` function can read or write it.

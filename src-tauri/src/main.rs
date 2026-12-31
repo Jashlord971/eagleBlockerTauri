@@ -15,6 +15,7 @@ mod bundled_lists;
 mod cloud;
 mod live_sync;
 mod account_data;
+mod account_release;
 mod overview_cache;
 mod dpapi;
 #[cfg(test)]
@@ -4166,6 +4167,7 @@ fn main() {
             account::get_account,
             account::continue_without_details,
             account::sign_in_with_google,
+            account_release::account_release,
             accountability::accountability_overview,
             accountability::partner_email,
             accountability::invite_partner,

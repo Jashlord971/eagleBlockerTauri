@@ -3,6 +3,7 @@
     ".read": false,
     ".write": false,
     "guardian": { ".read": false, ".write": false },
+    "moves": { ".read": false, ".write": false },
     "users": {
       "$uid": {
         ".read": "auth != null && auth.uid === $uid",

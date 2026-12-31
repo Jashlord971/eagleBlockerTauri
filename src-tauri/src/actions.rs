@@ -35,6 +35,7 @@ pub enum Action {
     Allow { list: &'static str, item: String, wording: &'static str },
     LogOut,
     SeeGuardianPassword,
+    MoveAccount,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -55,10 +56,14 @@ pub fn unlock_flag(setting_id: &str) -> Option<&'static str> {
 }
 
 pub const GUARDIAN_RELEASE: &str = "guardianRelease";
+pub const ACCOUNT_RELEASE: &str = "accountRelease";
 
 pub fn of(setting_id: &str, target: Option<u64>) -> Option<Action> {
     if setting_id == GUARDIAN_RELEASE {
         return Some(Action::SeeGuardianPassword);
+    }
+    if setting_id == ACCOUNT_RELEASE {
+        return Some(Action::MoveAccount);
     }
     if setting_id == crate::DELAY_SETTINGS {
         return target.map(Action::ShortenDelay);
@@ -111,7 +116,7 @@ impl Action {
             Action::SetApproval(choice) => vec![Write::Preference(change_approval::KEY, Value::from(*choice))],
             Action::Allow { list, item, .. } => vec![Write::Allow(list, item.clone())],
             Action::LogOut => vec![Write::SignOut],
-            Action::SeeGuardianPassword => Vec::new(),
+            Action::SeeGuardianPassword | Action::MoveAccount => Vec::new(),
         }
     }
 
@@ -127,6 +132,7 @@ impl Action {
             Action::Allow { item, wording, .. } => format!("{wording} {item}"),
             Action::LogOut => "log out".to_string(),
             Action::SeeGuardianPassword => "see the password that removes Eagle Blocker".to_string(),
+            Action::MoveAccount => "sign in on a new PC and sign out the old one".to_string(),
         }
     }
 }

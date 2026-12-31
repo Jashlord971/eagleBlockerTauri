@@ -60,19 +60,23 @@ pub fn result_in(reply: &str) -> Result<Value, String> {
     }
 }
 
+pub fn call_function(url: &str, id_token: &str, data: Value) -> Result<Value, String> {
+    let sent = ureq::post(url)
+        .set("Authorization", &format!("Bearer {id_token}"))
+        .set("Content-Type", "application/json")
+        .timeout(Duration::from_secs(30))
+        .send_string(&json!({ "data": data }).to_string());
+    let response = match sent {
+        Ok(response) => response,
+        Err(ureq::Error::Status(_, response)) => response,
+        Err(_) => return Err("The server could not be reached. Nothing was changed".to_string()),
+    };
+    result_in(&response.into_string().map_err(|e| e.to_string())?)
+}
+
 impl Server for Function {
     fn call(&self, data: Value) -> Result<Value, String> {
-        let sent = ureq::post(FUNCTION_URL)
-            .set("Authorization", &format!("Bearer {}", self.id_token))
-            .set("Content-Type", "application/json")
-            .timeout(Duration::from_secs(30))
-            .send_string(&json!({ "data": data }).to_string());
-        let response = match sent {
-            Ok(response) => response,
-            Err(ureq::Error::Status(_, response)) => response,
-            Err(_) => return Err("The server could not be reached. Nothing was changed".to_string()),
-        };
-        result_in(&response.into_string().map_err(|e| e.to_string())?)
+        call_function(FUNCTION_URL, &self.id_token, data)
     }
 }
 
