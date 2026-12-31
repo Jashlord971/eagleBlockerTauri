@@ -2958,6 +2958,19 @@ fn route_request(method: &str, waiting: bool, has_partner: bool) -> Result<Route
     }
 }
 
+fn logs_out_at_once(delay: u64) -> bool {
+    delay == 0
+}
+
+#[tauri::command]
+fn log_out_without_delay(app_handle: tauri::AppHandle) -> Result<bool, String> {
+    if !logs_out_at_once(get_delay_time_out(app_handle.clone())?) {
+        return Ok(false);
+    }
+    account::log_out(&app_handle);
+    Ok(true)
+}
+
 #[tauri::command]
 async fn request_change(
     setting_id: String,
@@ -4131,6 +4144,7 @@ fn main() {
             set_change_approval,
             get_delay_time_out,
             request_change,
+            log_out_without_delay,
             accountability::cancel_request,
             account_deletion::delete_account,
             cancel_countdown_timer,
@@ -4792,6 +4806,14 @@ mod tests {
         assert_eq!(policy(&registry, r"Mozilla\Firefox\DNSOverHTTPS", "Enabled").as_deref(), Some("REG_DWORD:0"));
         assert_eq!(policy(&registry, r"Mozilla\Firefox\DNSOverHTTPS", "Locked").as_deref(), Some("REG_DWORD:1"));
         assert_eq!(registry.len(), 5);
+    }
+
+    #[test]
+    fn logging_out_is_instant_only_with_no_delay() {
+        assert!(logs_out_at_once(0));
+        assert!(!logs_out_at_once(1));
+        let dashboard = include_str!("../../src/dashboard.js");
+        assert!(dashboard.contains("invoke('log_out_without_delay')"));
     }
 
     #[test]

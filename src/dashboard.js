@@ -366,7 +366,9 @@ async function init() {
         await invoke('ask_to_remove_partner');
         say('Your partner has been asked to approve this.');
     });
-    wire('logoutButton', () => openDelayedAction('logout', 'Log out'));
+    wire('logoutButton', async () => {
+        if (!await invoke('log_out_without_delay')) await openDelayedAction('logout', 'Log out');
+    });
     window.__TAURI__.event.listen('accountability-updated', () => {
         if (signedIn && signedInViews.some(name => !byId(`view-${name}`).hidden)) void run(load);
         else if (!byId('view-pending').hidden) void run(loadPending);
