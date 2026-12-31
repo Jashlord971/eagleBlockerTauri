@@ -81,12 +81,13 @@ fn sign_in_changes(existing: &Value, email: &str, device: &Device) -> Value {
     Value::Object(changes)
 }
 
+const SIGNED_IN_ELSEWHERE: &str = "This account is already signed in somewhere else. Log out there first.";
+
 pub fn record_sign_in(database: &dyn Database, uid: &str, id_token: &str, email: &str, device: &Device) -> Result<bool, String> {
     let path = format!("users/{uid}");
     let existing = database.get(&path, id_token)?;
     if existing["device"]["id"].as_str().is_some_and(|holder| holder != device.id) {
-        let name = existing["device"]["name"].as_str().unwrap_or("another PC");
-        return Err(format!("This account is already signed in on {name}. Log out there first."));
+        return Err(SIGNED_IN_ELSEWHERE.to_string());
     }
     database.update(&path, id_token, &sign_in_changes(&existing, email, device))?;
     Ok(existing.get("settings").is_some())
@@ -330,7 +331,8 @@ mod tests {
 
         let refused = record_sign_in(&database, "u1", "id", "person@example.com", &this_pc());
 
-        assert_eq!(refused, Err("This account is already signed in on DESK. Log out there first.".to_string()));
+        assert_eq!(refused, Err(SIGNED_IN_ELSEWHERE.to_string()));
+        assert!(!SIGNED_IN_ELSEWHERE.contains("DESK"));
         assert!(database.updates.borrow().is_empty());
     }
 
