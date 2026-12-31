@@ -2706,6 +2706,10 @@ fn handle_delay_changes(setting_id: String, value: Option<serde_json::Value>,app
         let _ = app_handle.emit_all("preferences-updated", json!({}));
     }
 
+    if turns_off_by_itself(&setting_id, cfg!(debug_assertions) && tor_policy_is_set()) {
+        turn_off_without_lock(setting_id.clone(), app_handle.clone());
+    }
+
     let _ = tauri::Manager::emit_all(
         &app_handle,
         "turn-off-setting",
@@ -2713,6 +2717,24 @@ fn handle_delay_changes(setting_id: String, value: Option<serde_json::Value>,app
     );
 
     Ok(())
+}
+
+fn turns_off_by_itself(setting_id: &str, tor_prompt_needed: bool) -> bool {
+    setting_id == SCREEN_KEY || (setting_id == "blockSettingsSwitch" && !tor_prompt_needed)
+}
+
+fn turn_off_without_lock(setting_id: String, app_handle: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let result = if setting_id == SCREEN_KEY {
+            turn_off_screen_protection(app_handle.clone())
+        } else {
+            stop_settings_and_app_protection(app_handle.clone()).await.map(|_| ())
+        };
+        if let Err(e) = result {
+            eprintln!("turn_off_without_lock {}: {}", setting_id, e);
+        }
+        let _ = app_handle.emit_all("preferences-updated", json!({}));
+    });
 }
 
 struct AppEffects<'a> {
@@ -4674,6 +4696,17 @@ mod tests {
         let delete = &screen[screen.find("function createDeleteButton").unwrap()..];
         let asked = delete.find("invoke('get_delay_time_out')").unwrap();
         assert!(asked < delete.find("openConfirmationDialog(deletionKey ||").unwrap());
+    }
+
+    #[test]
+    fn only_switches_with_no_admin_prompt_turn_off_without_a_lock() {
+        assert!(turns_off_by_itself(SCREEN_KEY, false));
+        assert!(turns_off_by_itself(SCREEN_KEY, true));
+        assert!(turns_off_by_itself("blockSettingsSwitch", false));
+        assert!(!turns_off_by_itself("blockSettingsSwitch", true));
+        for locked in ["enableProtectiveDNS", WATCHDOG_KEY, DNS_LENIENT_REQUEST, DELAY_SETTINGS, "logout"] {
+            assert!(!turns_off_by_itself(locked, false), "{locked}");
+        }
     }
 
     #[test]
