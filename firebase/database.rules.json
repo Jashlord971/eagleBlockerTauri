@@ -13,6 +13,12 @@
         "device": { "id": { ".validate": "newData.isString() && (!data.exists() || data.val() === newData.val())" } }
       }
     },
+    "overrideCodes": {
+      "$uid": {
+        ".read": "auth != null && auth.uid === $uid",
+        ".write": "auth != null && auth.uid === $uid && !newData.exists()"
+      }
+    },
     "emails": {
       "$emailKey": {
         ".read": "auth != null",

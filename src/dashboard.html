@@ -40,6 +40,7 @@
     <button data-view="mentees">View accountability mentees</button>
     <button data-view="notifications">Notifications</button>
     <button data-view="pending">Pending changes</button>
+    <button id="overrideOption" data-view="override" hidden>Override code</button>
     <button id="guardianOption" data-view="guardian" hidden>Uninstall protection</button>
     <button id="deleteButton" class="danger">Delete account and data</button>
     <button data-view="support">Request support</button>
@@ -93,6 +94,16 @@
     <section id="menteeSection" hidden>
       <h2 id="menteeTitle"></h2>
       <div id="menteeDetails"></div>
+    </section>
+  </div>
+
+  <div id="view-override" hidden>
+    <section>
+      <p>This sets the delay to 0 seconds. Use it only if the support team has given you an 8-digit code. A code works once, and you have 3 tries a day.</p>
+      <p>Email for this account: <strong id="overrideEmail"></strong></p>
+      <input id="overrideCode" type="text" inputmode="numeric" maxlength="8" placeholder="8-digit code">
+      <button id="overrideButton">Verify</button>
+      <p id="overrideAttempts"></p>
     </section>
   </div>
 

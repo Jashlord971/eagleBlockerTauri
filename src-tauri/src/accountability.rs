@@ -445,7 +445,7 @@ fn open(database: &dyn Database, files: &dyn Files, vault: &dyn Vault, paths: &P
 
 static STATE_LOCK: Mutex<()> = Mutex::new(());
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|since| since.as_millis() as u64).unwrap_or(0)
 }
 

@@ -53,6 +53,7 @@ const world = () => ({
   invites: { dee: { ann: true, bob: true } },
   shared: { ann: { settings: {} } },
   notifications: { ann: { n1: { action: 'change' } } },
+  overrideCodes: { ann: '12345678' },
   deletions: {},
 });
 
@@ -97,6 +98,7 @@ test('a due account loses its data, email index, links and sign-in', async () =>
   assert.equal(db.tree.users.ann, undefined);
   assert.equal(db.tree.shared.ann, undefined);
   assert.equal(db.tree.notifications.ann, undefined);
+  assert.equal(db.tree.overrideCodes.ann, undefined);
   assert.equal(db.tree.emails['ann,lee+x@gmail,com'], undefined);
   assert.equal(db.tree.emails['annlee@gmailcom'], undefined);
   assert.equal(db.tree.deletions.ann, undefined);

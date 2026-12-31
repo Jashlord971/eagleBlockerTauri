@@ -39,6 +39,7 @@ mod installed_apps;
 mod new_installs;
 mod overlay_guard;
 mod overlay_message;
+mod override_code;
 mod screen_guard;
 mod service;
 mod setting_keys;
@@ -2671,6 +2672,10 @@ fn show_delay_for_priming_deletion(setting_id: String, app_handle: tauri::AppHan
     );
 }
 
+fn menu_shown_on(url: &str, has_account: bool) -> bool {
+    !url.contains("signIn.html") || (has_account && !url.contains("upgrade"))
+}
+
 fn build_menu() -> Menu {
     let home = CustomMenuItem::new("menu-home".to_string(), "Home");
     let block_apps = CustomMenuItem::new("menu-block-apps".to_string(), "Block Apps");
@@ -2773,6 +2778,33 @@ async fn turn_off_without_delay(setting_id: String, app_handle: tauri::AppHandle
         }
     }
     Ok(true)
+}
+
+fn override_attempts_path(app_handle: &tauri::AppHandle) -> Result<PathBuf, String> {
+    get_app_file_path(app_handle, override_code::STATE_FILE)
+}
+
+#[tauri::command]
+fn override_attempts_left(app_handle: tauri::AppHandle) -> Result<u64, String> {
+    let path = override_attempts_path(&app_handle)?;
+    Ok(override_code::attempts_left(&RealMachine, &path, accountability::now_ms()))
+}
+
+#[tauri::command]
+async fn use_override_code(code: String, app_handle: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = override_attempts_path(&app_handle)?;
+        accountability::with_cloud(&app_handle, |database, me, _| {
+            override_code::redeem(database, &RealMachine, &path, &me.uid, &me.token, &code, accountability::now_ms(), || {
+                let action = actions::of(DELAY_SETTINGS, Some(0)).ok_or("the delay could not be changed")?;
+                actions::perform(&action, &mut AppEffects { app_handle: &app_handle })?;
+                let _ = cancel_countdown_timer(DELAY_SETTINGS.to_string(), app_handle.clone());
+                Ok(())
+            })
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 struct AppEffects<'a> {
@@ -4022,6 +4054,17 @@ fn main() {
             Ok(())
         })
         .menu(build_menu())
+        .on_page_load(|window, payload| {
+            if window.label() != "main" {
+                return;
+            }
+            let has_account = account::get_account(window.app_handle()).ok().flatten().is_some();
+            let menu = window.menu_handle();
+            let done = if menu_shown_on(payload.url(), has_account) { menu.show() } else { menu.hide() };
+            if let Err(e) = done {
+                eprintln!("the menu could not be changed: {e}");
+            }
+        })
         .on_window_event(|event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event.event() {
                 let label  = event.window().label();
@@ -4092,6 +4135,8 @@ fn main() {
             request_change,
             log_out_without_delay,
             turn_off_without_delay,
+            override_attempts_left,
+            use_override_code,
             accountability::cancel_request,
             account_deletion::delete_account,
             guardian_app::guardian_overview,
@@ -4721,6 +4766,15 @@ mod tests {
         assert_eq!(policy(&registry, r"Mozilla\Firefox\DNSOverHTTPS", "Enabled").as_deref(), Some("REG_DWORD:0"));
         assert_eq!(policy(&registry, r"Mozilla\Firefox\DNSOverHTTPS", "Locked").as_deref(), Some("REG_DWORD:1"));
         assert_eq!(registry.len(), 5);
+    }
+
+    #[test]
+    fn the_welcome_page_has_no_menu_bar() {
+        let welcome = "https://tauri.localhost/signIn.html";
+        assert!(!menu_shown_on(welcome, false));
+        assert!(!menu_shown_on("https://tauri.localhost/signIn.html?upgrade=1", true));
+        assert!(menu_shown_on(welcome, true));
+        assert!(menu_shown_on("https://tauri.localhost/index.html", false));
     }
 
     #[test]

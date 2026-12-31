@@ -182,6 +182,7 @@ const viewTitles = {
     notifications: 'Notifications',
     guardian: 'Uninstall protection',
     support: 'Request support',
+    override: 'Override code',
 };
 
 const signedInViews = ['partner', 'mentees', 'notifications'];
@@ -203,11 +204,28 @@ async function showView(name) {
     });
     byId('signInButton').hidden = !needsSignIn;
     say(needsSignIn ? 'Sign in with Google to use this.' : '');
+    if (name === 'override') return showOverrideAttempts();
     if (needsSignIn || !name || name === 'support' || name === 'account') return;
     say('Loading...');
     const loaders = { pending: loadPending, guardian: loadGuardian };
     await (loaders[name] || load)();
     say('');
+}
+
+async function showOverrideAttempts() {
+    byId('overrideAttempts').textContent = `Attempts remaining: ${await invoke('override_attempts_left')}`;
+}
+
+async function useOverrideCode() {
+    const input = byId('overrideCode');
+    say('Checking...');
+    try {
+        await invoke('use_override_code', { code: input.value });
+        input.value = '';
+        say('The delay is now 0 seconds.');
+    } finally {
+        await showOverrideAttempts();
+    }
 }
 
 const DELETE_NOTICE_DAYS = 15;
@@ -368,6 +386,7 @@ async function init() {
         await invoke('ask_to_remove_partner');
         say('Your partner has been asked to approve this.');
     });
+    wire('overrideButton', useOverrideCode);
     wire('logoutButton', async () => {
         if (!await invoke('log_out_without_delay')) await openDelayedAction('logout', 'Log out');
     });
@@ -398,7 +417,9 @@ async function init() {
     signedIn = Boolean(account && account.uid);
     if (account && account.email) {
         byId('accountEmail').textContent = account.email;
+        byId('overrideEmail').textContent = account.email;
         byId('accountOption').hidden = false;
+        byId('overrideOption').hidden = !signedIn;
     }
     byId('guardianOption').hidden = !(account && account.method === 'google' && account.uid);
     const view = new URLSearchParams(window.location.search).get('view');
