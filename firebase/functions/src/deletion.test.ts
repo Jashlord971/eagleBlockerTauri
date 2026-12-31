@@ -1,10 +1,10 @@
-const test = require('node:test');
-const assert = require('node:assert/strict');
-const { DAY_MS, canonicalKey, legacyKey, markForDeletion, erase, eraseDue } = require('./deletion');
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { DAY_MS, canonicalKey, legacyKey, markForDeletion, erase, eraseDue } from './deletion';
 
-function fakeDatabase(initial) {
+function fakeDatabase(initial: object) {
   const tree = JSON.parse(JSON.stringify(initial));
-  const walk = (path, create) => {
+  const walk = (path: string, create: boolean): any[] => {
     const parts = path.split('/').filter(Boolean);
     let node = tree;
     for (const part of parts.slice(0, -1)) {
@@ -18,12 +18,12 @@ function fakeDatabase(initial) {
   };
   return {
     tree,
-    async get(path) {
+    async get(path: string) {
       if (!path) return tree;
       const [node, key] = walk(path, false);
       return node === undefined ? null : node[key] ?? null;
     },
-    async update(changes) {
+    async update(changes: Record<string, unknown>) {
       for (const [path, value] of Object.entries(changes)) {
         const [node, key] = walk(path, value !== null);
         if (node === undefined) continue;
@@ -34,11 +34,11 @@ function fakeDatabase(initial) {
   };
 }
 
-const fakeAuth = (missing = []) => {
-  const removed = [];
+const fakeAuth = (missing: string[] = []) => {
+  const removed: string[] = [];
   return {
     removed,
-    async deleteUser(uid) {
+    async deleteUser(uid: string) {
       if (missing.includes(uid)) throw Object.assign(new Error('gone'), { code: 'auth/user-not-found' });
       removed.push(uid);
     },
@@ -151,7 +151,7 @@ test('one failure does not stop the others and keeps the failed mark', async () 
   const db = fakeDatabase(world());
   await markForDeletion(db, 'ann', 'ann@x', 1000);
   await markForDeletion(db, 'bob', 'bob@x', 1000);
-  const auth = { async deleteUser(uid) { if (uid === 'ann') throw new Error('boom'); } };
+  const auth = { async deleteUser(uid: string) { if (uid === 'ann') throw new Error('boom'); } };
   const outcome = await eraseDue(db, auth, 1000 + 15 * DAY_MS);
   assert.deepEqual(outcome.done, ['bob']);
   assert.equal(outcome.failed[0].uid, 'ann');

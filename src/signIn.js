@@ -14,14 +14,21 @@ window.addEventListener('DOMContentLoaded', async () => {
     const guestButton = document.getElementById('guestButton');
     const message = document.getElementById('signInMessage');
 
+    const releasePanel = document.getElementById('releasePanel');
+
     googleButton.addEventListener('click', () => {
         googleButton.disabled = true;
+        stopRelease();
+        releasePanel.textContent = '';
         message.textContent = 'Finish signing in from the Google window.';
         invoke('sign_in_with_google')
             .then(openMainPage)
             .catch(error => {
                 message.textContent = String(error);
                 googleButton.disabled = false;
+                invoke('account_release', { step: 'status' })
+                    .then(status => showRelease(invoke, releasePanel, message, status))
+                    .catch(() => {});
             });
     });
 

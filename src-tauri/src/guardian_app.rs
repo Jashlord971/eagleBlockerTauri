@@ -1,0 +1,130 @@
+use serde_json::{json, Value};
+
+use crate::account::{self, Account};
+use crate::guardian::{Function, Server};
+use crate::service::{self, ServiceError};
+
+const GOOGLE: &str = "google";
+const NOT_ELIGIBLE: &str = "Sign in with Google to use uninstall protection";
+const SERVICE_OFF: &str = "Turn on Settings and App Protection first, then try again";
+const SERVER_STEPS: [&str; 3] = ["status", "ask", "cancel"];
+const SERVICE_STEPS: [&str; 3] = ["setup", "renew", "restore"];
+
+fn eligible(account: Option<&Account>) -> bool {
+    account.is_some_and(|account| account.method == GOOGLE && account.uid.is_some())
+}
+
+fn signed_in_with_google(app_handle: &tauri::AppHandle) -> Result<bool, String> {
+    let paths = account::paths(app_handle)?;
+    Ok(eligible(account::load(&crate::RealMachine, &paths.account).as_ref()))
+}
+
+fn token(app_handle: &tauri::AppHandle) -> Result<String, String> {
+    if !signed_in_with_google(app_handle)? {
+        return Err(NOT_ELIGIBLE.to_string());
+    }
+    crate::accountability::with_cloud(app_handle, |_, me, _| Ok(me.token.clone()))
+}
+
+fn service_reply(sent: Result<Value, ServiceError>) -> Result<Value, String> {
+    let reply = sent.map_err(|_| SERVICE_OFF.to_string())?;
+    if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+        return Ok(reply);
+    }
+    match reply.get("error").and_then(Value::as_str) {
+        Some("unknown file") | None => Err(SERVICE_OFF.to_string()),
+        Some(error) => Err(error.to_string()),
+    }
+}
+
+fn server_request(step: &str, method: Option<&str>) -> Result<Value, String> {
+    if !SERVER_STEPS.contains(&step) {
+        return Err("That is not a step of uninstall protection".to_string());
+    }
+    Ok(json!({ "action": step, "method": method }))
+}
+
+fn service_request(step: &str, token: &str) -> Result<Value, String> {
+    if !SERVICE_STEPS.contains(&step) && step != "status" {
+        return Err("That is not a step of uninstall protection".to_string());
+    }
+    Ok(json!({ "op": format!("{}{step}", crate::guardian::PREFIX), "token": token }))
+}
+
+fn ask_service(step: &str, token: &str) -> Result<Value, String> {
+    service_reply(service::request_at(service::PIPE_NAME, &service_request(step, token)?))
+}
+
+async fn in_background<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(work).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn guardian_overview(app_handle: tauri::AppHandle) -> Result<Value, String> {
+    if !signed_in_with_google(&app_handle)? {
+        return Ok(json!({ "eligible": false }));
+    }
+    in_background(move || {
+        let server = Function { id_token: token(&app_handle)? }.call(server_request("status", None)?)?;
+        let computer = match ask_service("status", "") {
+            Ok(found) => found,
+            Err(problem) => json!({ "problem": problem }),
+        };
+        Ok(json!({ "eligible": true, "server": server, "computer": computer }))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn guardian_server(app_handle: tauri::AppHandle, step: String, method: Option<String>) -> Result<Value, String> {
+    let request = server_request(&step, method.as_deref())?;
+    in_background(move || Function { id_token: token(&app_handle)? }.call(request)).await
+}
+
+#[tauri::command]
+pub async fn guardian_computer(app_handle: tauri::AppHandle, step: String) -> Result<(), String> {
+    if !SERVICE_STEPS.contains(&step.as_str()) {
+        return Err("That is not a step of uninstall protection".to_string());
+    }
+    in_background(move || ask_service(&step, &token(&app_handle)?).map(|_| ())).await
+}
+
+#[tauri::command]
+pub async fn guardian_reveal(app_handle: tauri::AppHandle) -> Result<Value, String> {
+    in_background(move || Function { id_token: token(&app_handle)? }.call(json!({ "action": "release" }))).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn account(method: &str, uid: Option<&str>) -> Account {
+        Account { method: method.to_string(), uid: uid.map(str::to_string), email: None }
+    }
+
+    #[test]
+    fn only_a_google_sign_in_is_offered_protection() {
+        assert!(eligible(Some(&account("google", Some("u1")))));
+        for other in [Some(account("guest", None)), Some(account("google", None)), Some(account("email", Some("u1"))), None] {
+            assert!(!eligible(other.as_ref()));
+        }
+    }
+
+    #[test]
+    fn only_known_steps_are_sent() {
+        assert_eq!(service_request("setup", "t"), Ok(json!({ "op": "guardian_setup", "token": "t" })));
+        assert_eq!(server_request("ask", Some("delay")), Ok(json!({ "action": "ask", "method": "delay" })));
+        for step in ["release", "promote", "stage", "close"] {
+            assert!(server_request(step, None).is_err(), "{step}");
+            assert!(service_request(step, "t").is_err(), "{step}");
+        }
+    }
+
+    #[test]
+    fn service_answers_become_plain_messages() {
+        assert!(service_reply(Ok(json!({ "ok": true }))).is_ok());
+        assert_eq!(service_reply(Ok(json!({ "ok": false, "error": "no" }))), Err("no".to_string()));
+        assert_eq!(service_reply(Ok(json!({ "ok": false, "error": "unknown file" }))), Err(SERVICE_OFF.to_string()));
+        assert_eq!(service_reply(Err(ServiceError::Unreachable("x".to_string()))), Err(SERVICE_OFF.to_string()));
+    }
+}

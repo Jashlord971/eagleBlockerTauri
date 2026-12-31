@@ -15,6 +15,7 @@ mod bundled_lists;
 mod cloud;
 mod live_sync;
 mod account_data;
+mod account_release;
 mod overview_cache;
 mod dpapi;
 #[cfg(test)]
@@ -44,6 +45,10 @@ mod service;
 mod setting_keys;
 mod trusted_clock;
 mod vpn_extensions;
+mod guardian;
+mod guardian_app;
+mod guardian_windows;
+mod pc_account;
 
 use setting_keys::{CONTENT_KEY, DNS_STRICT, NEW_INSTALLS_KEY, OVERLAY_KEY, PROTECTIVE_DNS_KEY, SCREEN_KEY, WATCHDOG_KEY};
 
@@ -4119,6 +4124,10 @@ fn main() {
             use_override_code,
             accountability::cancel_request,
             account_deletion::delete_account,
+            guardian_app::guardian_overview,
+            guardian_app::guardian_server,
+            guardian_app::guardian_computer,
+            guardian_app::guardian_reveal,
             cancel_countdown_timer,
             get_delay_change_status,
             stop_settings_and_app_protection,
@@ -4144,6 +4153,7 @@ fn main() {
             account::get_account,
             account::continue_without_details,
             account::sign_in_with_google,
+            account_release::account_release,
             accountability::accountability_overview,
             accountability::partner_email,
             accountability::invite_partner,

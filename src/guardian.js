@@ -1,0 +1,112 @@
+const guardianErase = 'I understand that my Windows account will no longer be an administrator.';
+
+function guardianTime(ms) {
+    const minutes = Math.ceil(ms / 60000);
+    if (minutes < 60) return `${minutes} min`;
+    const hours = Math.ceil(minutes / 60);
+    return hours < 48 ? `${hours} hours` : `${Math.ceil(hours / 24)} days`;
+}
+
+function guardianScreen({ server, computer }) {
+    if (computer.problem) {
+        const notes = [computer.problem];
+        if (!server.locked) return { notes, actions: [] };
+        return { notes, actions: guardianRelease(server) };
+    }
+    if (computer.admin) {
+        const notes = [
+            'Your Windows account is an administrator, so Eagle Blocker can be removed at any time.',
+            'Turning this on creates a second administrator called EagleGuardian and makes your account a standard one. Its password is kept encrypted on the server and given back only after your delay or your partner\u2019s approval.',
+        ];
+        if (computer.other_admins.length) {
+            notes.push(`These other accounts are administrators and can still remove the app: ${computer.other_admins.join(', ')}.`);
+        }
+        return { notes, actions: ['setup'] };
+    }
+    if (!computer.locked) {
+        return { notes: ['Your Windows account is already not an administrator, so there is nothing to lock here.'], actions: [] };
+    }
+    return {
+        notes: ['Uninstall protection is on. Removing Eagle Blocker needs the EagleGuardian password.'],
+        actions: guardianRelease(server),
+    };
+}
+
+function guardianRelease(server) {
+    const request = server.request;
+    if (!request) return server.hasPartner ? ['ask-delay', 'ask-partner'] : ['ask-delay'];
+    if (!request.ready) return ['cancel'];
+    return ['reveal', 'restore', 'renew', 'cancel'];
+}
+
+function guardianWaiting(request) {
+    if (!request || request.ready) return '';
+    if (request.method === 'partner') return 'Waiting for your accountability partner to approve.';
+    return `The password is released in ${guardianTime(request.remainingMs)}.`;
+}
+
+const guardianButtons = {
+    setup: ['Turn on uninstall protection', () => invoke('guardian_computer', { step: 'setup' })],
+    'ask-delay': ['Get the password after my time delay', () => invoke('guardian_server', { step: 'ask', method: 'delay' })],
+    'ask-partner': ['Ask my accountability partner', () => invoke('guardian_server', { step: 'ask', method: 'partner' })],
+    cancel: ['Cancel this request', () => invoke('guardian_server', { step: 'cancel' })],
+    reveal: ['Show the password', showGuardianPasswords],
+    restore: ['Make me an administrator again', () => invoke('guardian_computer', { step: 'restore' })],
+    renew: ['Lock again with a new password', () => invoke('guardian_computer', { step: 'renew' })],
+};
+
+async function showGuardianPasswords() {
+    const { passwords } = await invoke('guardian_reveal');
+    const list = byId('guardianPasswords');
+    list.textContent = '';
+    if (passwords.length > 1) {
+        list.appendChild(element('li', 'An earlier change did not finish, so try these in order:'));
+    }
+    passwords.forEach(password => list.appendChild(element('li', password, 'password')));
+    return false;
+}
+
+function guardianActionButton(name) {
+    const [label, action] = guardianButtons[name];
+    const node = button(label, async () => {
+        if (name === 'setup' && !byId('guardianAgree').checked) {
+            say('Tick the box first.');
+            return;
+        }
+        say('Working...');
+        const reload = await action();
+        say('');
+        if (reload !== false) await loadGuardian();
+    }, name === 'setup' || name === 'restore' ? 'danger' : undefined);
+    return node;
+}
+
+async function loadGuardian() {
+    const overview = await invoke('guardian_overview');
+    const body = byId('guardianBody');
+    body.textContent = '';
+    byId('guardianPasswords').textContent = '';
+    if (!overview.eligible) {
+        body.appendChild(element('p', 'Sign in with Google to use this.'));
+        return;
+    }
+    const screen = guardianScreen(overview);
+    screen.notes.forEach(note => body.appendChild(element('p', note)));
+    const waiting = guardianWaiting(overview.server.request);
+    if (waiting) body.appendChild(element('p', waiting));
+    if (screen.actions.includes('setup')) {
+        const label = element('label', ` ${guardianErase}`);
+        const box = document.createElement('input');
+        box.type = 'checkbox';
+        box.id = 'guardianAgree';
+        box.style.width = 'auto';
+        label.prepend(box);
+        body.appendChild(label);
+        body.appendChild(document.createElement('br'));
+    }
+    screen.actions.forEach(name => body.appendChild(guardianActionButton(name)));
+}
+
+if (typeof module !== 'undefined') {
+    module.exports = { guardianScreen, guardianWaiting, guardianTime };
+}

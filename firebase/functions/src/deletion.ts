@@ -1,12 +1,18 @@
-const DAY_MS = 24 * 60 * 60 * 1000;
-const GRACE_DAYS = 15;
+import type { Database } from './shared';
+
+export interface Accounts {
+  deleteUser(uid: string): Promise<void>;
+}
+
+export const DAY_MS = 24 * 60 * 60 * 1000;
+export const GRACE_DAYS = 15;
 const PARTNER_LEFT = 'partner_left';
 
-function legacyKey(email) {
+export function legacyKey(email: string): string {
   return email.trim().toLowerCase().replaceAll('.', ',');
 }
 
-function canonicalKey(email) {
+export function canonicalKey(email: string): string {
   const clean = email.trim().toLowerCase();
   const at = clean.indexOf('@');
   if (at < 1) return legacyKey(clean);
@@ -17,11 +23,11 @@ function canonicalKey(email) {
   return name ? `${name}@gmailcom` : legacyKey(clean);
 }
 
-function scheduleFor(now) {
+export function scheduleFor(now: number) {
   return { requestedAt: now, deleteAt: now + GRACE_DAYS * DAY_MS };
 }
 
-async function markForDeletion(db, uid, email, now) {
+export async function markForDeletion(db: Database, uid: string, email: string, now: number) {
   const existing = await db.get(`deletions/${uid}`);
   if (existing && existing.deleteAt) return existing;
   const entry = { ...scheduleFor(now), email: email || '' };
@@ -29,14 +35,14 @@ async function markForDeletion(db, uid, email, now) {
   return entry;
 }
 
-function notice(uid, email, now) {
+function notice(uid: string, email: string, now: number) {
   return { fromUid: uid, fromEmail: email || '', action: PARTNER_LEFT, isRequest: false, at: now };
 }
 
-async function erase(db, auth, uid, now) {
+export async function erase(db: Database, auth: Accounts, uid: string, now: number): Promise<void> {
   const profile = await db.get(`users/${uid}/profile`);
-  const email = profile && profile.email ? profile.email : '';
-  const changes = {};
+  const email: string = profile && profile.email ? profile.email : '';
+  const changes: Record<string, unknown> = {};
 
   if (email) {
     for (const key of new Set([legacyKey(email), canonicalKey(email)])) {
@@ -61,7 +67,7 @@ async function erase(db, auth, uid, now) {
   }
   changes[`mentees/${uid}`] = null;
 
-  const invites = (await db.get('invites')) || {};
+  const invites: Record<string, Record<string, unknown>> = (await db.get('invites')) || {};
   changes[`invites/${uid}`] = null;
   for (const [menteeUid, partners] of Object.entries(invites)) {
     if (partners && partners[uid]) changes[`invites/${menteeUid}/${uid}`] = null;
@@ -71,30 +77,31 @@ async function erase(db, auth, uid, now) {
   changes[`notifications/${uid}`] = null;
   changes[`users/${uid}`] = null;
   changes[`overrideCodes/${uid}`] = null;
+  changes[`guardian/${uid}`] = null;
+  changes[`moves/${uid}`] = null;
+  changes[`delays/${uid}`] = null;
   await db.update(changes);
 
   try {
     await auth.deleteUser(uid);
-  } catch (error) {
+  } catch (error: any) {
     if (!error || error.code !== 'auth/user-not-found') throw error;
   }
   await db.update({ [`deletions/${uid}`]: null });
 }
 
-async function eraseDue(db, auth, now) {
-  const pending = (await db.get('deletions')) || {};
-  const done = [];
-  const failed = [];
+export async function eraseDue(db: Database, auth: Accounts, now: number) {
+  const pending: Record<string, any> = (await db.get('deletions')) || {};
+  const done: string[] = [];
+  const failed: { uid: string; message: string }[] = [];
   for (const [uid, entry] of Object.entries(pending)) {
     if (!entry || typeof entry.deleteAt !== 'number' || entry.deleteAt > now) continue;
     try {
       await erase(db, auth, uid, now);
       done.push(uid);
-    } catch (error) {
+    } catch (error: any) {
       failed.push({ uid, message: String(error && error.message) });
     }
   }
   return { done, failed };
 }
-
-module.exports = { DAY_MS, GRACE_DAYS, legacyKey, canonicalKey, scheduleFor, markForDeletion, erase, eraseDue };

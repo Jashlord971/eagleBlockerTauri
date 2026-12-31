@@ -2,12 +2,15 @@
   "rules": {
     ".read": false,
     ".write": false,
+    "guardian": { ".read": false, ".write": false },
+    "moves": { ".read": false, ".write": false },
+    "delays": { ".read": false, ".write": false },
     "users": {
       "$uid": {
         ".read": "auth != null && auth.uid === $uid",
         ".write": "auth != null && auth.uid === $uid",
         "profile": { ".validate": "!newData.hasChild('name')" },
-        "device": { "id": { ".validate": "newData.isString()" } }
+        "device": { "id": { ".validate": "newData.isString() && (!data.exists() || data.val() === newData.val())" } }
       }
     },
     "overrideCodes": {
