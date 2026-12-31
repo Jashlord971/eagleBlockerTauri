@@ -77,7 +77,10 @@ async function promote({ db, uid, now }, { id, delayMs }) {
   const staged = record.pending && typeof id === 'string' ? record.pending[id] : null;
   if (!staged) refuse('not-found', 'There is no password waiting to be confirmed');
   const kept = record.released ? delay : Math.max(delay, record.delayMs || 0);
+  const fresh = record.released || !record.active;
+  const partner = fresh ? await partnerOf(db, uid) : record.partner || null;
   await db.update({
+    [`guardian/${uid}/partner`]: partner,
     [`guardian/${uid}/previous`]: record.active || null,
     [`guardian/${uid}/active`]: { sealed: staged.sealed, at: now },
     [`guardian/${uid}/delayMs`]: kept,
@@ -88,8 +91,14 @@ async function promote({ db, uid, now }, { id, delayMs }) {
   return { locked: true };
 }
 
-async function approval(db, uid, request) {
+async function trustedPartner(db, uid, record) {
   const partner = await partnerOf(db, uid);
+  return partner && partner === record.partner ? partner : null;
+}
+
+async function approval(db, uid, record) {
+  const { request } = record;
+  const partner = await trustedPartner(db, uid, record);
   if (!partner) return false;
   const inbox = (await db.get(`notifications/${uid}`)) || {};
   return Object.values(inbox).some(
@@ -103,10 +112,11 @@ async function approval(db, uid, request) {
   );
 }
 
-async function ready(db, uid, request, now) {
+async function ready(db, uid, record, now) {
+  const { request } = record;
   if (!request) return false;
   if (request.method === 'delay') return now >= request.endsAt;
-  return approval(db, uid, request);
+  return approval(db, uid, record);
 }
 
 async function status({ db, uid, now }) {
@@ -115,11 +125,11 @@ async function status({ db, uid, now }) {
   return {
     locked: Boolean(record.active),
     delayMs: record.delayMs || 0,
-    hasPartner: Boolean(await partnerOf(db, uid)),
+    hasPartner: Boolean(await trustedPartner(db, uid, record)),
     request: request && {
       method: request.method,
       remainingMs: request.method === 'delay' ? Math.max(request.endsAt - now, 0) : null,
-      ready: await ready(db, uid, request, now),
+      ready: await ready(db, uid, record, now),
     },
   };
 }
@@ -132,8 +142,8 @@ async function ask({ db, uid, email, now }, { method }) {
   if (method === 'delay') {
     await db.update({ [`guardian/${uid}/request`]: { id, method, endsAt: now + (record.delayMs || 0) } });
   } else if (method === 'partner') {
-    const partner = await partnerOf(db, uid);
-    if (!partner) refuse('failed-precondition', 'You do not have an accountability partner');
+    const partner = await trustedPartner(db, uid, record);
+    if (!partner) refuse('failed-precondition', 'Only the accountability partner you had when you locked can approve this');
     await db.update({
       [`guardian/${uid}/request`]: { id, method, partner },
       [`notifications/${partner}/${id}`]: {
@@ -162,7 +172,7 @@ async function cancel({ db, uid, now }) {
 
 async function release({ db, secret, uid, now }) {
   const record = await recordOf(db, uid);
-  if (!(await ready(db, uid, record.request, now))) refuse('permission-denied', 'The password is not released yet');
+  if (!(await ready(db, uid, record, now))) refuse('permission-denied', 'The password is not released yet');
   const entries = [record.active, record.previous, ...Object.values(record.pending || {})].filter(Boolean);
   await db.update({ [`guardian/${uid}/released`]: true });
   return { passwords: entries.map(entry => open(secret, uid, entry.sealed)) };
@@ -170,7 +180,7 @@ async function release({ db, secret, uid, now }) {
 
 async function close({ db, uid, now }) {
   const record = await recordOf(db, uid);
-  if (!(await ready(db, uid, record.request, now))) refuse('permission-denied', 'The password is not released yet');
+  if (!(await ready(db, uid, record, now))) refuse('permission-denied', 'The password is not released yet');
   await db.update({ [`guardian/${uid}`]: null });
   return { locked: false };
 }
