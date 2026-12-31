@@ -11,7 +11,6 @@ use crate::block_page::BlockPageServer;
 use crate::dns_rules::blocked_websites;
 use crate::dns_sinkhole::{Resolver, Rules, Server};
 
-const SAFE_SEARCH_PREFERENCE: &str = "enforceSafeSearch";
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
 const STEP: Duration = Duration::from_millis(100);
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(3);
@@ -29,18 +28,16 @@ pub struct Local {
 pub struct Snapshot {
     sites: Vec<String>,
     allowed: Vec<String>,
-    safe_search: bool,
 }
 
-pub fn snapshot(block_data: &Map<String, Value>, preferences: &Map<String, Value>) -> Snapshot {
+pub fn snapshot(block_data: &Map<String, Value>, _preferences: &Map<String, Value>) -> Snapshot {
     let mut sites = blocked_websites(block_data);
     sites.sort();
     sites.dedup();
     let mut allowed = crate::site_rules::effective_whitelist(block_data);
     allowed.sort();
     allowed.dedup();
-    let safe_search = preferences.get(SAFE_SEARCH_PREFERENCE).and_then(Value::as_bool).unwrap_or(false);
-    Snapshot { sites, allowed, safe_search }
+    Snapshot { sites, allowed }
 }
 
 pub fn rules_for(snapshot: &Snapshot) -> Rules {
@@ -58,15 +55,13 @@ pub fn rules_for(snapshot: &Snapshot) -> Rules {
     for site in &snapshot.allowed {
         rules.allow(site);
     }
-    if snapshot.safe_search {
-        for (safe_host, domains) in crate::SAFE_SEARCH {
-            for name in domains.iter().flat_map(|domain| crate::with_www(domain)) {
-                rules.safe_search(&name, safe_host);
-            }
+    for (safe_host, domains) in crate::SAFE_SEARCH {
+        for name in domains.iter().flat_map(|domain| crate::with_www(domain)) {
+            rules.safe_search(&name, safe_host);
         }
-        for domain in crate::BLOCKED_SEARCH {
-            rules.block(domain);
-        }
+    }
+    for domain in crate::BLOCKED_SEARCH {
+        rules.block(domain);
     }
     rules
 }
@@ -501,13 +496,9 @@ mod tests {
     }
 
     #[test]
-    fn search_engines_follow_the_safe_search_setting() {
+    fn search_engines_are_forced_safe_whatever_the_old_setting_says() {
         let data = map(json!({ "blockedWebsites": [] }));
-        let off = rules_for(&snapshot(&data, &map(json!({ "enforceSafeSearch": false }))));
-        assert_eq!(off.verdict("www.google.com"), Verdict::Forward);
-        assert_eq!(off.verdict("search.yahoo.com"), Verdict::Forward);
-
-        let on = rules_for(&snapshot(&data, &map(json!({ "enforceSafeSearch": true }))));
+        let on = rules_for(&snapshot(&data, &map(json!({ "enforceSafeSearch": false }))));
         assert_eq!(on.verdict("www.google.com"), Verdict::SafeSearch("forcesafesearch.google.com".to_string()));
         assert_eq!(on.verdict("google.co.uk"), Verdict::SafeSearch("forcesafesearch.google.com".to_string()));
         assert_eq!(on.verdict("bing.com"), Verdict::SafeSearch("strict.bing.com".to_string()));
@@ -531,14 +522,6 @@ mod tests {
         assert_eq!(on.verdict("search.yahoo.com"), Verdict::Block);
         assert_eq!(on.verdict("html.duckduckgo.com"), Verdict::Block);
         assert_eq!(on.verdict("mail.yahoo.com"), Verdict::Forward);
-    }
-
-    #[test]
-    fn safe_search_defaults_to_off_when_the_setting_is_missing_or_wrong() {
-        for preferences in [json!({}), json!({ "enforceSafeSearch": "yes" }), json!({ "enforceSafeSearch": null })] {
-            let rules = rules_for(&snapshot(&Map::new(), &map(preferences)));
-            assert_eq!(rules.verdict("bing.com"), Verdict::Forward);
-        }
     }
 
     #[test]

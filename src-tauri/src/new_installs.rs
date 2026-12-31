@@ -4,7 +4,7 @@ use serde_json::{json, Map, Value};
 
 use crate::installed_apps::InstalledApp;
 
-pub const SWITCH: &str = "blockNewInstallations";
+pub const SWITCH: &str = crate::NEW_INSTALLS_KEY;
 pub const KNOWN: &str = "knownInstalledApps";
 
 fn key_of(app: &InstalledApp) -> String {

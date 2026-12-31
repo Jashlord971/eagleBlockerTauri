@@ -2,18 +2,17 @@ use serde_json::Value;
 
 use crate::{app_rules, approval, change_approval, overlay_guard, site_rules};
 
-const OVERLAY_SWITCH: &str = "overlayRestrictedContent";
+const OVERLAY_SWITCH: &str = crate::OVERLAY_KEY;
 
 const PLAIN_SWITCHES: [(&str, &str); 2] = [
     (OVERLAY_SWITCH, "turn off the restricted content overlay"),
     (crate::new_installs::SWITCH, "turn off blocking of new installations"),
 ];
 
-const SWITCHES: [(&str, &str, &str); 6] = [
-    ("enforceSafeSearch", crate::SAFE_SEARCH_UNLOCKED, "turn off Safe Search"),
-    ("enableProtectiveDNS", crate::DNS_UNLOCKED, "turn off Protective DNS"),
+const SWITCHES: [(&str, &str, &str); 5] = [
+    (crate::PROTECTIVE_DNS_KEY, crate::DNS_UNLOCKED, "turn off Protective DNS"),
     (crate::DNS_LENIENT_REQUEST, crate::DNS_LENIENT_UNLOCKED, "switch to less strict DNS"),
-    ("blockSettingsSwitch", crate::SETTINGS_UNLOCKED, "turn off Content Protection"),
+    (crate::CONTENT_KEY, crate::SETTINGS_UNLOCKED, "turn off Content Protection"),
     (crate::WATCHDOG_KEY, crate::WATCHDOG_UNLOCKED, "turn off Settings and App Protection"),
     (crate::SCREEN_KEY, crate::SCREEN_UNLOCKED, "turn off screen protection"),
 ];
@@ -177,7 +176,7 @@ mod tests {
             let key = [
                 crate::DELAY_SETTINGS,
                 crate::DELAY_UNLOCKED,
-                crate::SAFE_SEARCH_UNLOCKED,
+                crate::DNS_UNLOCKED,
                 OVERLAY_SWITCH,
             ]
             .into_iter()
@@ -203,14 +202,13 @@ mod tests {
         let cases = [
             ("delayTimeOut", Some(3_600_000), "shorten the delay to 1 hour", 3),
             ("overlayTimeout", Some(30_000), "shorten the overlay timeout to 30 seconds", 3),
-            ("enforceSafeSearch", None, "turn off Safe Search", 1),
-            ("enableProtectiveDNS", None, "turn off Protective DNS", 1),
+            (crate::PROTECTIVE_DNS_KEY, None, "turn off Protective DNS", 1),
             ("dnsLenient", None, "switch to less strict DNS", 1),
-            ("blockSettingsSwitch", None, "turn off Content Protection", 1),
-            ("watchdogService", None, "turn off Settings and App Protection", 1),
-            ("screenCaptureProtection", None, "turn off screen protection", 1),
-            ("overlayRestrictedContent", None, "turn off the restricted content overlay", 1),
-            ("blockNewInstallations", None, "turn off blocking of new installations", 1),
+            (crate::CONTENT_KEY, None, "turn off Content Protection", 1),
+            (crate::WATCHDOG_KEY, None, "turn off Settings and App Protection", 1),
+            (crate::SCREEN_KEY, None, "turn off screen protection", 1),
+            (crate::OVERLAY_KEY, None, "turn off the restricted content overlay", 1),
+            (crate::NEW_INSTALLS_KEY, None, "turn off blocking of new installations", 1),
             ("changeApproval", Some(1), "change how changes are approved to the time delay", 1),
             ("changeApproval", Some(0), "change how changes are approved to asking you every time", 1),
             ("allowedForUnblockWebsites-->a.com", None, "unblock the website a.com", 1),
@@ -234,7 +232,7 @@ mod tests {
             ("overlayUnlocked", None),
             ("delayUnlocked", None),
             ("autoStart", None),
-            ("enforceSafeSearch", Some(1)),
+            ("enforceSafeSearch", None),
             ("blockedWebsites-->a.com", None),
             ("allowedForUnblockApps-->", None),
             ("approvalMode", None),

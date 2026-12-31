@@ -178,7 +178,7 @@
             <button type="button" id="dnsButton" class="row-button is-hidden"></button>
         </div>
         <div class="timer-icon is-hidden" id="timer-enableProtectiveDNS" data-description="Is undergoing a delay change. Tap switch to see details.">⏱️</div>
-        <div class="info-icon" data-description="Protects your searches by filtering adult or harmful content and enforces that only our supported browsers will be allowed for browsing. In the case a proxy extension is found active in a supported browser, that supported browser will be blacklisted.">💡</div>
+        <div class="info-icon" data-description="Protects your searches by filtering adult or harmful content, enforces safe search on Google, Bing, DuckDuckGo and Brave Search, blocks other well-known search engines and enforces that only our supported browsers will be allowed for browsing. In the case a proxy extension is found active in a supported browser, that supported browser will be blacklisted.">💡</div>
         <label class="switch">
             <input type="checkbox" id="enableProtectiveDNS">
             <span class="slider"></span>
@@ -214,19 +214,6 @@
         <div id="contentNotice" class="row-notice is-hidden">Turn on Settings and App Protection first. Content Protection relies on its background service.</div>
     </div>
 
-    <div class="pref-row">
-        <div class="label-text" style="display: flex; align-items: center; justify-content: space-between; gap: 12px;">
-            <span>Enforce Safe Search</span>
-            <button type="button" id="safeSearchButton" class="row-button is-hidden"></button>
-        </div>
-        <div class="timer-icon is-hidden" id="timer-enforceSafeSearch" data-description="Is undergoing a delay change. Tap switch to see details.">⏱️</div>
-        <div class="info-icon" data-description="Enforces safe search on Google, Bing, DuckDuckGo and Brave Search, and blocks other well-known search engines. It also blocks unsupported browsers. Only Chrome, Edge and Brave are supported.">💡</div>
-        <label class="switch">
-            <input type="checkbox" id="enforceSafeSearch">
-            <span class="slider"></span>
-        </label>
-    </div>
-
 
     <div class="pref-row">
         <div class="label-text" style="display: flex; align-items: center; justify-content: space-between; gap: 12px;">
@@ -243,6 +230,7 @@
 
 </div>
 
+<script src="settingKeys.js"></script>
 <script src="mainConfig.js"></script>
 </body>
 </html>

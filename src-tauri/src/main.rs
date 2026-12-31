@@ -41,6 +41,7 @@ mod overlay_guard;
 mod overlay_message;
 mod screen_guard;
 mod service;
+mod setting_keys;
 mod trusted_clock;
 mod vpn_extensions;
 mod guardian;
@@ -48,8 +49,10 @@ mod guardian_app;
 mod guardian_windows;
 mod pc_account;
 
+use setting_keys::{CONTENT_KEY, DNS_STRICT, NEW_INSTALLS_KEY, OVERLAY_KEY, PROTECTIVE_DNS_KEY, SCREEN_KEY, WATCHDOG_KEY};
+
 use tauri::WindowEvent;
-use std::net::{IpAddr, TcpListener, ToSocketAddrs};
+use std::net::{IpAddr, TcpListener};
 use std::fs;
 use std::path::PathBuf;
 use tauri::api::path::app_data_dir;
@@ -250,18 +253,14 @@ const BLOCKED_SEARCH: [&str; 13] = [
 ];
 
 const RETIRED_SEARCH_ENTRY: &str = "yandex.com/images";
-const SAFE_SEARCH_UNLOCKED: &str = "safeSearchUnlocked";
 const DNS_UNLOCKED: &str = "dnsUnlocked";
 const DNS_LENIENT_UNLOCKED: &str = "dnsLenientUnlocked";
 const SETTINGS_UNLOCKED: &str = "settingsUnlocked";
-const WATCHDOG_KEY: &str = "watchdogService";
 const WATCHDOG_UNLOCKED: &str = "watchdogUnlocked";
-const SCREEN_KEY: &str = "screenCaptureProtection";
 const SCREEN_UNLOCKED: &str = "screenCaptureUnlocked";
 const SCREEN_SCAN_INTERVAL: Duration = Duration::ZERO;
 const SCREEN_RECHECK_INTERVAL: Duration = Duration::ZERO;
 const DNS_LENIENT_REQUEST: &str = "dnsLenient";
-const DNS_STRICT: &str = "dnsStrict";
 const DNS_BEFORE: &str = "dnsBefore";
 const CLOCK_JUMP_TOLERANCE_MS: u64 = 120_000;
 const STRICT_DNS: [&str; 2] = ["185.228.168.168", "185.228.169.168"];
@@ -309,14 +308,11 @@ fn write_preferences_file(path: &PathBuf, preferences: &Map<String, Value>) -> R
 }
 
 fn apply_preference(preferences: &mut Map<String, Value>, key: &str, value: Value) {
-    if key == "enforceSafeSearch" && value == Value::Bool(true) {
-        preferences.insert(SAFE_SEARCH_UNLOCKED.to_string(), Value::Bool(false));
-    }
-    if key == "enableProtectiveDNS" && value == Value::Bool(true) {
+    if key == PROTECTIVE_DNS_KEY && value == Value::Bool(true) {
         preferences.insert(DNS_UNLOCKED.to_string(), Value::Bool(false));
         preferences.insert(DNS_LENIENT_UNLOCKED.to_string(), Value::Bool(false));
     }
-    if key == "blockSettingsSwitch" && value == Value::Bool(true) {
+    if key == CONTENT_KEY && value == Value::Bool(true) {
         preferences.insert(SETTINGS_UNLOCKED.to_string(), Value::Bool(false));
     }
     if key == WATCHDOG_KEY && value == Value::Bool(true) {
@@ -330,7 +326,7 @@ fn apply_preference(preferences: &mut Map<String, Value>, key: &str, value: Valu
 
 fn ui_may_save(current_delay: u64, key: &str, value: &Value) -> bool {
     match key {
-        "enableProtectiveDNS" | "enforceSafeSearch" | "blockSettingsSwitch" | "overlayRestrictedContent" | new_installs::SWITCH | WATCHDOG_KEY | SCREEN_KEY => {
+        PROTECTIVE_DNS_KEY | CONTENT_KEY | OVERLAY_KEY | new_installs::SWITCH | WATCHDOG_KEY | SCREEN_KEY => {
             *value == Value::Bool(true)
         }
         DELAY_SETTINGS => value.as_u64().is_some_and(|delay| delay > current_delay),
@@ -403,7 +399,7 @@ fn write_backup(path: &PathBuf, content: &str) -> Result<(), String> {
 fn settings_for_damaged_file(path: &PathBuf) -> Map<String, Value> {
     let mut map = Map::new();
     if path.file_name().and_then(|n| n.to_str()) == Some("savedPreferences.json") {
-        map.insert("blockSettingsSwitch".to_string(), Value::Bool(true));
+        map.insert(CONTENT_KEY.to_string(), Value::Bool(true));
         map.insert(WATCHDOG_KEY.to_string(), Value::Bool(true));
     }
     map
@@ -413,10 +409,10 @@ static SERVICE_LOAD_FAILED: AtomicBool = AtomicBool::new(false);
 
 fn settings_while_service_is_down(path: &PathBuf, mut local: Map<String, Value>) -> Map<String, Value> {
     if path.file_name().and_then(|n| n.to_str()) == Some("savedPreferences.json") {
-        local.insert("blockSettingsSwitch".to_string(), Value::Bool(true));
+        local.insert(CONTENT_KEY.to_string(), Value::Bool(true));
         local.insert(WATCHDOG_KEY.to_string(), Value::Bool(true));
         local.insert(DELAY_UNLOCKED.to_string(), Value::Bool(false));
-        for key in ["enforceSafeSearch", "enableProtectiveDNS", DNS_LENIENT_REQUEST, "blockSettingsSwitch", WATCHDOG_KEY, SCREEN_KEY] {
+        for key in [PROTECTIVE_DNS_KEY, DNS_LENIENT_REQUEST, CONTENT_KEY, WATCHDOG_KEY, SCREEN_KEY] {
             if let Some(flag) = unlock_flag(key) {
                 local.insert(flag.to_string(), Value::Bool(false));
             }
@@ -790,7 +786,8 @@ async fn turn_on_dns(is_strict: bool, app_handle: tauri::AppHandle) -> Result<()
     let preferences = read_json_map(&get_preferences_path(&app_handle)?)?;
     let shown = show_dns_servers("ipv4", &interface_name)?;
 
-    if !is_strict && lenient_needs_delay(&preferences, &shown) {
+    let delay = get_delay_time_out(app_handle.clone())?;
+    if !is_strict && lenient_needs_delay(&preferences, &shown, delay) {
         return Err("switching to the less strict level needs the delay first".into());
     }
 
@@ -805,7 +802,8 @@ async fn turn_on_dns(is_strict: bool, app_handle: tauri::AppHandle) -> Result<()
     }
 
     let local = dns_runtime::start(is_strict, dns_source(&app_handle)?);
-    configure_safe_dns(&interface_name, is_strict, local).await.map_err(|e| {
+    let cleaned = stage_hosts_cleanup(&app_handle);
+    configure_safe_dns(&interface_name, is_strict, local, cleaned.as_deref()).await.map_err(|e| {
         dns_runtime::stop();
         eprintln!("turn_on_dns: configure_safe_dns failed: {}", e);
         let elow = e.to_lowercase();
@@ -820,7 +818,7 @@ async fn turn_on_dns(is_strict: bool, app_handle: tauri::AppHandle) -> Result<()
 
     store_preference(DNS_STRICT.to_string(), Value::Bool(is_strict), app_handle.clone())?;
     store_preference(
-        "enableProtectiveDNS".to_string(),
+        PROTECTIVE_DNS_KEY.to_string(),
         serde_json::Value::Bool(true),
         app_handle.clone(),
     )?;
@@ -890,9 +888,10 @@ fn strict_in_use(preferences: &Map<String, Value>, shown: &str) -> bool {
         .unwrap_or_else(|| STRICT_DNS.iter().all(|server| shown.contains(server)))
 }
 
-fn lenient_needs_delay(preferences: &Map<String, Value>, shown: &str) -> bool {
+fn lenient_needs_delay(preferences: &Map<String, Value>, shown: &str, delay: u64) -> bool {
     let is_set = |key: &str| preferences.get(key).and_then(Value::as_bool).unwrap_or(false);
-    is_set("enableProtectiveDNS")
+    delay != 0
+        && is_set(PROTECTIVE_DNS_KEY)
         && strict_in_use(preferences, shown)
         && !is_set(DNS_LENIENT_UNLOCKED)
         && !is_set(DNS_UNLOCKED)
@@ -942,7 +941,7 @@ fn start_local_dns_if_on(app_handle: tauri::AppHandle) {
     thread::spawn(move || {
         let Ok(path) = get_preferences_path(&app_handle) else { return };
         let preferences = read_preferences_file(&path).unwrap_or_default();
-        if !preferences.get("enableProtectiveDNS").and_then(Value::as_bool).unwrap_or(false) {
+        if !preferences.get(PROTECTIVE_DNS_KEY).and_then(Value::as_bool).unwrap_or(false) {
             return;
         }
         let is_strict = preferences.get(DNS_STRICT).and_then(Value::as_bool).unwrap_or(true);
@@ -1065,11 +1064,12 @@ async fn turn_off_dns(app_handle: tauri::AppHandle) -> Result<(), String> {
         dns_command("ipv6", &interface_name, &recorded_servers(before, "servers6")),
         secure_dns_restore_command(r"HKLM\SOFTWARE\Policies")
     );
-    run_elevated_command(command).await?;
+    let cleaned = stage_hosts_cleanup(&app_handle);
+    run_elevated_command(with_hosts_cleanup(command, cleaned.as_deref())).await?;
 
     dns_runtime::stop();
     dns_cache_set(false);
-    store_preference("enableProtectiveDNS".to_string(), Value::Bool(false), app_handle.clone())?;
+    store_preference(PROTECTIVE_DNS_KEY.to_string(), Value::Bool(false), app_handle.clone())?;
     store_preference(DNS_UNLOCKED.to_string(), Value::Bool(false), app_handle.clone())?;
     store_preference(DNS_STRICT.to_string(), Value::Bool(false), app_handle)
 }
@@ -1203,7 +1203,12 @@ fn nrpt_command(servers: &[&str]) -> String {
     format!("powershell -NoProfile -NonInteractive -Command \"{script}\" && ipconfig /flushdns >nul")
 }
 
-async fn configure_safe_dns(interface_name: &str, is_strict: bool, local: dns_runtime::Local) -> Result<(), String> {
+async fn configure_safe_dns(
+    interface_name: &str,
+    is_strict: bool,
+    local: dns_runtime::Local,
+    cleaned: Option<&Path>,
+) -> Result<(), String> {
     let (v4, v6) = dns_runtime::dns_servers(is_strict, local);
     let servers: Vec<&str> = v4.iter().chain(v6.iter()).map(String::as_str).collect();
     let command = format!(
@@ -1212,20 +1217,9 @@ async fn configure_safe_dns(interface_name: &str, is_strict: bool, local: dns_ru
         nrpt_command(&servers),
         secure_dns_off_command(r"HKLM\SOFTWARE\Policies")
     );
+    let command = with_hosts_cleanup(command, cleaned);
     println!("Command: {}", &command);
     run_elevated_command(command).await
-}
-
-#[tauri::command]
-fn is_safe_search_enabled() -> Result<bool, String> {
-
-    match std::fs::read_to_string(HOSTS_PATH) {
-        Ok(content) => Ok(search_hosts_enforced(&content)),
-        Err(e) => {
-            eprintln!("Error reading hosts file ({}): {}", HOSTS_PATH, e);
-            Ok(false)
-        }
-    }
 }
 
 fn with_www(domain: &str) -> [String; 2] {
@@ -1236,63 +1230,6 @@ fn host_line(line: &str) -> Option<(&str, &str)> {
     let mut parts = line.split_whitespace();
     let address = parts.next().filter(|address| !address.starts_with('#'))?;
     parts.next().map(|name| (address, name))
-}
-
-fn safe_address(host: &str) -> Option<IpAddr> {
-    (host, 443).to_socket_addrs().ok()?.map(|address| address.ip()).find(IpAddr::is_ipv4)
-}
-
-fn search_hosts(resolve: impl Fn(&str) -> Option<IpAddr>) -> Result<Vec<(String, String)>, String> {
-    let mut entries = Vec::new();
-    for (safe_host, domains) in SAFE_SEARCH {
-        let address = resolve(safe_host).ok_or_else(|| format!("could not look up {safe_host}"))?.to_string();
-        for name in domains.iter().flat_map(|domain| with_www(domain)) {
-            entries.push((address.clone(), name));
-        }
-    }
-    for name in BLOCKED_SEARCH.iter().flat_map(|domain| with_www(domain)) {
-        entries.push(("127.0.0.1".to_string(), name));
-    }
-    Ok(entries)
-}
-
-fn apply_search_hosts(current: &str, entries: &[(String, String)]) -> String {
-    let managed: HashSet<&str> = entries
-        .iter()
-        .map(|(_, name)| name.as_str())
-        .chain([RETIRED_SEARCH_ENTRY])
-        .collect();
-
-    let mut lines: Vec<String> = current
-        .lines()
-        .filter(|line| {
-            host_line(line).map_or(true, |(address, name)| address == "127.0.0.1" && name != RETIRED_SEARCH_ENTRY || !managed.contains(name))
-        })
-        .map(str::to_string)
-        .collect();
-
-    let kept: HashSet<String> = lines.iter().filter_map(|line| host_line(line)).map(|(_, name)| name.to_string()).collect();
-    lines.extend(
-        entries
-            .iter()
-            .filter(|(_, name)| !kept.contains(name))
-            .map(|(address, name)| format!("{address} {name}")),
-    );
-    lines.join("\r\n") + "\r\n"
-}
-
-fn search_hosts_enforced(current: &str) -> bool {
-    let entries: HashSet<(&str, &str)> = current.lines().filter_map(host_line).collect();
-    let forced = SAFE_SEARCH
-        .iter()
-        .flat_map(|(_, domains)| domains.iter())
-        .flat_map(|domain| with_www(domain))
-        .all(|name| entries.iter().any(|(_, existing)| *existing == name));
-    let blocked = BLOCKED_SEARCH
-        .iter()
-        .flat_map(|domain| with_www(domain))
-        .all(|name| entries.contains(&("127.0.0.1", name.as_str())));
-    forced && blocked
 }
 
 fn remove_search_hosts(current: &str, user_blocked: &HashSet<String>) -> String {
@@ -1320,9 +1257,10 @@ fn remove_search_hosts(current: &str, user_blocked: &HashSet<String>) -> String 
     lines.join("\r\n") + "\r\n"
 }
 
-async fn disable_safe_search(app_handle: &tauri::AppHandle) -> Result<(), String> {
-    let current = fs::read_to_string(HOSTS_PATH).map_err(|e| format!("failed to read hosts file: {}", e))?;
-    let user_blocked: HashSet<String> = load_block_data(app_handle)?
+fn stage_hosts_cleanup(app_handle: &tauri::AppHandle) -> Option<PathBuf> {
+    let current = fs::read_to_string(HOSTS_PATH).ok()?;
+    let user_blocked: HashSet<String> = load_block_data(app_handle)
+        .ok()?
         .get("blockedWebsites")
         .and_then(Value::as_array)
         .map(|sites| sites.iter().filter_map(Value::as_str).map(str::to_string).collect())
@@ -1330,66 +1268,19 @@ async fn disable_safe_search(app_handle: &tauri::AppHandle) -> Result<(), String
 
     let updated = remove_search_hosts(&current, &user_blocked);
     if updated.lines().eq(current.lines()) {
-        return Ok(());
+        return None;
     }
 
-    let temp_path = env::temp_dir().join("eagleblocker_hosts_search_off_tmp");
-    fs::write(&temp_path, updated).map_err(|e| format!("failed to write temp hosts file: {}", e))?;
-    let cmd = replace_file_command(&temp_path.to_string_lossy(), HOSTS_PATH);
-    let result = run_elevated_command(cmd).await;
-    let _ = fs::remove_file(&temp_path);
-    result
+    let temp_path = env::temp_dir().join("eagleblocker_hosts_cleanup_tmp");
+    fs::write(&temp_path, updated).ok()?;
+    Some(temp_path)
 }
 
-#[tauri::command]
-async fn turn_off_safe_search(app_handle: tauri::AppHandle) -> Result<(), String> {
-    if !read_preference(SAFE_SEARCH_UNLOCKED.to_string(), app_handle.clone())? {
-        return Err("safe search is locked".into());
+fn with_hosts_cleanup(command: String, cleaned: Option<&Path>) -> String {
+    match cleaned {
+        Some(path) => format!("{command} && ({} || ver >nul)", replace_file_command(&path.to_string_lossy(), HOSTS_PATH)),
+        None => command,
     }
-    disable_safe_search(&app_handle).await?;
-    store_preference("enforceSafeSearch".to_string(), Value::Bool(false), app_handle.clone())?;
-    store_preference(SAFE_SEARCH_UNLOCKED.to_string(), Value::Bool(false), app_handle)
-}
-
-#[tauri::command]
-async fn enable_safe_search(app_handle: tauri::AppHandle) -> Result<bool, String>{
-    let current = match std::fs::read_to_string(HOSTS_PATH) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("add_safe_search_hosts: failed to read hosts file: {}", e);
-            String::new()
-        }
-    };
-
-    if search_hosts_enforced(&current) {
-        return Ok(false);
-    }
-
-    let entries = search_hosts(safe_address)?;
-
-    let mut temp_path = env::temp_dir();
-    temp_path.push("eagleblocker_hosts_tmp");
-    let temp_path_str = temp_path.to_string_lossy().into_owned();
-    
-    fs::write(&temp_path, apply_search_hosts(&current, &entries))
-        .map_err(|e| format!("failed to write temp hosts file: {}", e))?;
-
-    let cmd = replace_file_command(&temp_path_str, HOSTS_PATH);
-
-    let result = run_elevated_command(cmd).await;
-    let _ = std::fs::remove_file(&temp_path);
-    result.map_err(|e| format!("elevated copy failed: {}", e))?;
-
-    if let Err(e) = store_preference(
-        "enforceSafeSearch".to_string(),
-        serde_json::Value::Bool(true),
-        app_handle.clone(),
-    ) {
-        eprintln!("add_safe_search_hosts: failed to save preference: {}", e);
-    }
-    let _ = turn_on_settings_and_app_protection(app_handle);
-
-    Ok(true)
 }
 
 fn get_active_window_title_fast() -> Result<String, String> {
@@ -1735,9 +1626,7 @@ fn remove_system_proxy(window: tauri::Window) -> Result<bool, String> {
 }
 
 fn requires_supported_browser(prefs: &Map<String, Value>) -> bool {
-    ["enableProtectiveDNS", "enforceSafeSearch"]
-        .iter()
-        .any(|key| prefs.get(*key).and_then(Value::as_bool).unwrap_or(false))
+    prefs.get(PROTECTIVE_DNS_KEY).and_then(Value::as_bool).unwrap_or(false)
 }
 
 fn exe_from_browser_command(command: &str) -> Option<String> {
@@ -2281,7 +2170,7 @@ fn turn_off_screen_protection(app_handle: tauri::AppHandle) -> Result<(), String
 }
 
 fn protection_is_on(prefs: &Map<String, Value>) -> bool {
-    prefs.get("blockSettingsSwitch").and_then(Value::as_bool).unwrap_or(false)
+    prefs.get(CONTENT_KEY).and_then(Value::as_bool).unwrap_or(false)
 }
 
 fn tamper_protection_on(prefs: &Map<String, Value>) -> bool {
@@ -2536,7 +2425,7 @@ async fn stop_settings_and_app_protection(app_handle: tauri::AppHandle) -> Resul
     if cfg!(debug_assertions) && tor_policy_is_set() {
         run_elevated_command(tor_restore_command(r"HKLM\SOFTWARE\Policies")).await?;
     }
-    store_preference("blockSettingsSwitch".to_string(), Value::Bool(false), app_handle.clone())?;
+    store_preference(CONTENT_KEY.to_string(), Value::Bool(false), app_handle.clone())?;
     store_preference(SETTINGS_UNLOCKED.to_string(), Value::Bool(false), app_handle.clone())?;
     let stopped = tauri::async_runtime::spawn_blocking(|| {
         stop_vpn_detector_worker();
@@ -2822,6 +2711,10 @@ fn handle_delay_changes(setting_id: String, value: Option<serde_json::Value>,app
         let _ = app_handle.emit_all("preferences-updated", json!({}));
     }
 
+    if turns_off_by_itself(&setting_id, cfg!(debug_assertions) && tor_policy_is_set()) {
+        turn_off_without_lock(setting_id.clone(), app_handle.clone());
+    }
+
     let _ = tauri::Manager::emit_all(
         &app_handle,
         "turn-off-setting",
@@ -2829,6 +2722,57 @@ fn handle_delay_changes(setting_id: String, value: Option<serde_json::Value>,app
     );
 
     Ok(())
+}
+
+fn turns_off_by_itself(setting_id: &str, tor_prompt_needed: bool) -> bool {
+    setting_id == SCREEN_KEY || (setting_id == CONTENT_KEY && !tor_prompt_needed)
+}
+
+fn turn_off_without_lock(setting_id: String, app_handle: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = turn_off_switch(&setting_id, app_handle.clone()).await {
+            eprintln!("turn_off_without_lock {}: {}", setting_id, e);
+        }
+        let _ = app_handle.emit_all("preferences-updated", json!({}));
+    });
+}
+
+async fn turn_off_switch(setting_id: &str, app_handle: tauri::AppHandle) -> Result<(), String> {
+    match setting_id {
+        PROTECTIVE_DNS_KEY => turn_off_dns(app_handle).await,
+        CONTENT_KEY => stop_settings_and_app_protection(app_handle).await.map(|_| ()),
+        WATCHDOG_KEY => stop_watchdog(app_handle).await.map(|_| ()),
+        SCREEN_KEY => turn_off_screen_protection(app_handle),
+        _ => Err(format!("{setting_id} has no switch to turn off")),
+    }
+}
+
+fn may_turn_off_at_once(setting_id: &str, delay: u64) -> bool {
+    let switches = [
+        PROTECTIVE_DNS_KEY,
+        CONTENT_KEY,
+        WATCHDOG_KEY,
+        SCREEN_KEY,
+        OVERLAY_KEY,
+        new_installs::SWITCH,
+    ];
+    delay == 0 && switches.contains(&setting_id)
+}
+
+#[tauri::command]
+async fn turn_off_without_delay(setting_id: String, app_handle: tauri::AppHandle) -> Result<bool, String> {
+    if !may_turn_off_at_once(&setting_id, get_delay_time_out(app_handle.clone())?) {
+        return Ok(false);
+    }
+    let action = actions::of(&setting_id, None).ok_or("that change is not one that can be asked for")?;
+    actions::perform(&action, &mut AppEffects { app_handle: &app_handle })?;
+    if let Some(flag) = actions::unlock_flag(&setting_id) {
+        if let Err(error) = turn_off_switch(&setting_id, app_handle.clone()).await {
+            let _ = store_preference(flag.to_string(), Value::Bool(false), app_handle);
+            return Err(error);
+        }
+    }
+    Ok(true)
 }
 
 struct AppEffects<'a> {
@@ -2873,7 +2817,7 @@ fn remote_switch_allowed(setting_id: &str, prefs: &Map<String, Value>, dev_build
     if !accountability::REMOTE_SWITCHES.contains(&setting_id) {
         return Err("this setting cannot be turned on remotely".to_string());
     }
-    if setting_id == "blockSettingsSwitch" && !content_may_turn_on(prefs, dev_build) {
+    if setting_id == CONTENT_KEY && !content_may_turn_on(prefs, dev_build) {
         return Err("turn on Settings and App Protection first".to_string());
     }
     Ok(())
@@ -2885,7 +2829,7 @@ fn apply_remote_switch(app_handle: &tauri::AppHandle, setting_id: &str) -> Resul
     cancel_countdown_timer(setting_id.to_string(), app_handle.clone())?;
     accountability::forget(app_handle, setting_id)?;
     store_preference(setting_id.to_string(), Value::Bool(true), app_handle.clone())?;
-    if setting_id == "blockSettingsSwitch" {
+    if setting_id == CONTENT_KEY {
         turn_on_settings_and_app_protection(app_handle.clone())?;
     }
     let _ = app_handle.emit_all("preferences-updated", json!({}));
@@ -2961,6 +2905,19 @@ fn route_request(method: &str, waiting: bool, has_partner: bool) -> Result<Route
         "partner" => Ok(Route::NeedsPartner),
         _ => Err("Choose a time delay or your accountability partner".to_string()),
     }
+}
+
+fn logs_out_at_once(delay: u64) -> bool {
+    delay == 0
+}
+
+#[tauri::command]
+fn log_out_without_delay(app_handle: tauri::AppHandle) -> Result<bool, String> {
+    if !logs_out_at_once(get_delay_time_out(app_handle.clone())?) {
+        return Ok(false);
+    }
+    account::log_out(&app_handle);
+    Ok(true)
 }
 
 #[tauri::command]
@@ -3618,7 +3575,7 @@ async fn activate_app_and_settings_protection(app_handle: tauri::AppHandle) -> R
     if cfg!(debug_assertions) {
         run_elevated_command(tor_off_command(r"HKLM\SOFTWARE\Policies")).await?;
     }
-    store_preference("blockSettingsSwitch".to_string(), Value::Bool(true), app_handle.clone())?;
+    store_preference(CONTENT_KEY.to_string(), Value::Bool(true), app_handle.clone())?;
     turn_on_settings_and_app_protection(app_handle).map_err(|e| format!("failed to turn on protection: {}", e))
 }
 
@@ -4111,9 +4068,6 @@ fn main() {
             turn_on_dns,
             turn_off_dns,
             is_dns_strict,
-            is_safe_search_enabled,
-            enable_safe_search,
-            turn_off_safe_search,
             turn_on_settings_and_app_protection,
             close_app,
             remove_system_proxy,
@@ -4136,6 +4090,8 @@ fn main() {
             set_change_approval,
             get_delay_time_out,
             request_change,
+            log_out_without_delay,
+            turn_off_without_delay,
             accountability::cancel_request,
             account_deletion::delete_account,
             guardian_app::guardian_overview,
@@ -4438,7 +4394,7 @@ mod tests {
         let machine = FakeMachine::default();
         let path = test_file("tamper");
         let mut prefs = Map::new();
-        prefs.insert("blockSettingsSwitch".to_string(), json!(true));
+        prefs.insert(CONTENT_KEY.to_string(), json!(true));
         write_json_map_on(&machine, &path, &prefs).unwrap();
 
         machine.put_file(&path, r#"{"blockSettingsSwitch":false}"#);
@@ -4469,8 +4425,8 @@ mod tests {
         forget(&path);
         machine.put_file(&path, "not json");
         let damaged = read_json_map_on(&machine, &path).unwrap();
-        assert_eq!(damaged.get("blockSettingsSwitch"), Some(&json!(true)));
-        assert_eq!(damaged.get("watchdogService"), Some(&json!(true)));
+        assert_eq!(damaged.get(CONTENT_KEY), Some(&json!(true)));
+        assert_eq!(damaged.get(WATCHDOG_KEY), Some(&json!(true)));
 
         forget(&path);
     }
@@ -4486,7 +4442,7 @@ mod tests {
         let loaded = read_json_map_on(&machine, &path).unwrap();
         assert_eq!(loaded.get("autoStart"), Some(&json!(false)));
         assert_eq!(loaded.get("enforceSafeSearch"), Some(&json!(true)));
-        assert_eq!(loaded.get("blockSettingsSwitch"), Some(&json!(true)));
+        assert_eq!(loaded.get(CONTENT_KEY), Some(&json!(true)));
         assert_eq!(loaded.get(WATCHDOG_KEY), Some(&json!(true)));
         assert_eq!(loaded.get("settingsUnlocked"), Some(&json!(false)));
         assert_eq!(loaded.get(WATCHDOG_UNLOCKED), Some(&json!(false)));
@@ -4595,7 +4551,7 @@ mod tests {
 
     #[test]
     fn ui_can_only_make_settings_stricter() {
-        for switch in ["enableProtectiveDNS", "enforceSafeSearch", "blockSettingsSwitch", "blockNewInstallations", WATCHDOG_KEY] {
+        for switch in [PROTECTIVE_DNS_KEY,CONTENT_KEY, NEW_INSTALLS_KEY, WATCHDOG_KEY] {
             assert!(ui_may_save(1000, switch, &json!(true)));
             assert!(!ui_may_save(1000, switch, &json!(false)));
         }
@@ -4603,7 +4559,7 @@ mod tests {
         for delay in [json!(1000), json!(1), json!(null), json!("5000")] {
             assert!(!ui_may_save(1000, DELAY_SETTINGS, &delay));
         }
-        for key in [SAFE_SEARCH_UNLOCKED, "timerInfo"] {
+        for key in [DNS_UNLOCKED, "timerInfo"] {
             assert!(!ui_may_save(1000, key, &json!(true)));
         }
     }
@@ -4668,81 +4624,44 @@ mod tests {
     }
 
     #[test]
-    fn either_dns_or_safe_search_requires_a_supported_browser() {
-        for (dns, safe_search, expected) in
-            [(false, false, false), (true, false, true), (false, true, true), (true, true, true)]
-        {
+    fn only_protective_dns_requires_a_supported_browser() {
+        for dns in [false, true] {
             let mut prefs = Map::new();
-            prefs.insert("enableProtectiveDNS".to_string(), json!(dns));
-            prefs.insert("enforceSafeSearch".to_string(), json!(safe_search));
-            assert_eq!(requires_supported_browser(&prefs), expected);
+            prefs.insert(PROTECTIVE_DNS_KEY.to_string(), json!(dns));
+            prefs.insert("enforceSafeSearch".to_string(), json!(true));
+            assert_eq!(requires_supported_browser(&prefs), dns);
         }
         assert!(!requires_supported_browser(&Map::new()));
     }
 
     #[test]
     fn protection_and_browser_checks_are_decided_separately() {
-        let only_dns = json!({ "enableProtectiveDNS": true, "blockSettingsSwitch": false }).as_object().unwrap().clone();
+        let only_dns = json!({ PROTECTIVE_DNS_KEY: true, CONTENT_KEY: false }).as_object().unwrap().clone();
         assert!(requires_supported_browser(&only_dns));
         assert!(!protection_is_on(&only_dns));
 
-        let only_protection = json!({ "blockSettingsSwitch": true }).as_object().unwrap().clone();
+        let only_protection = json!({ CONTENT_KEY: true }).as_object().unwrap().clone();
         assert!(protection_is_on(&only_protection));
         assert!(!requires_supported_browser(&only_protection));
         assert!(!protection_is_on(&Map::new()));
     }
 
     #[test]
-    fn search_engines_are_forced_safe_or_blocked() {
-        let entries = search_hosts(|_| Some("10.0.0.1".parse().unwrap())).unwrap();
-        let old = "# hosts\r\n204.79.197.220 bing.com\r\n213.180.204.92 www.yandex.com\r\n127.0.0.1 yandex.com/images\r\n127.0.0.1 duckduckgo.com\r\n127.0.0.1 example.com\r\n";
-        assert!(!search_hosts_enforced(old));
+    fn old_safe_search_hosts_entries_are_removed() {
+        let old = "# hosts\r\n216.239.38.120 www.google.com\r\n10.0.0.1 bing.com\r\n127.0.0.1 search.yahoo.com\r\n127.0.0.1 yandex.com/images\r\n127.0.0.1 ecosia.org\r\n127.0.0.1 example.com\r\n";
+        let user_blocked: HashSet<String> = ["ecosia.org"].map(String::from).into();
 
-        let new = apply_search_hosts(old, &entries);
-        let lines: Vec<&str> = new.lines().collect();
-        for expected in [
-            "# hosts",
-            "127.0.0.1 example.com",
-            "127.0.0.1 duckduckgo.com",
-            "10.0.0.1 bing.com",
-            "10.0.0.1 www.google.ca",
-            "127.0.0.1 www.yandex.com",
-            "127.0.0.1 search.yahoo.com",
-            "127.0.0.1 ecosia.org",
-        ] {
-            assert!(lines.contains(&expected), "{expected}");
-        }
-        for removed in ["204.79.197.220 bing.com", "213.180.204.92 www.yandex.com", "127.0.0.1 yandex.com/images", "10.0.0.1 duckduckgo.com"] {
-            assert!(!lines.contains(&removed), "{removed}");
-        }
-        assert!(search_hosts_enforced(&new));
-        let again = apply_search_hosts(&new, &entries);
-        let mut first: Vec<&str> = new.lines().collect();
-        let mut second: Vec<&str> = again.lines().collect();
-        first.sort();
-        second.sort();
-        assert_eq!(first, second);
+        let after = remove_search_hosts(old, &user_blocked);
+
+        assert_eq!(after, "# hosts\r\n127.0.0.1 ecosia.org\r\n127.0.0.1 example.com\r\n");
     }
 
     #[test]
-    fn turning_safe_search_on_again_locks_it() {
-        let mut prefs = Map::new();
-        apply_preference(&mut prefs, SAFE_SEARCH_UNLOCKED, json!(true));
-        apply_preference(&mut prefs, "enforceSafeSearch", json!(false));
-        assert_eq!(prefs.get(SAFE_SEARCH_UNLOCKED), Some(&json!(true)));
-        apply_preference(&mut prefs, "enforceSafeSearch", json!(true));
-        assert_eq!(prefs.get(SAFE_SEARCH_UNLOCKED), Some(&json!(false)));
-    }
-
-    #[test]
-    fn turning_safe_search_off_keeps_the_users_own_blocks() {
-        let entries = search_hosts(|_| Some("10.0.0.1".parse().unwrap())).unwrap();
-        let before = "# hosts\r\n127.0.0.1 example.com\r\n127.0.0.1 ecosia.org\r\n127.0.0.1 www.ecosia.org\r\n";
-        let user_blocked: HashSet<String> = ["example.com", "ecosia.org"].map(String::from).into();
-
-        let after = remove_search_hosts(&apply_search_hosts(before, &entries), &user_blocked);
-
-        assert_eq!(after, before);
+    fn the_hosts_cleanup_rides_on_the_dns_command_and_cannot_fail_it() {
+        assert_eq!(with_hosts_cleanup("netsh".to_string(), None), "netsh");
+        let command = with_hosts_cleanup("netsh".to_string(), Some(Path::new(r"C:\t\clean")));
+        assert!(command.starts_with(r#"netsh && (copy /Y "C:\t\clean" "#), "{command}");
+        assert!(command.ends_with("|| ver >nul)"), "{command}");
     }
 
     #[test]
@@ -4805,23 +4724,73 @@ mod tests {
     }
 
     #[test]
+    fn logging_out_is_instant_only_with_no_delay() {
+        assert!(logs_out_at_once(0));
+        assert!(!logs_out_at_once(1));
+        let dashboard = include_str!("../../src/dashboard.js");
+        assert!(dashboard.contains("invoke('log_out_without_delay')"));
+    }
+
+    #[test]
+    fn a_blocked_website_is_deleted_at_once_with_no_delay() {
+        let data = Map::new();
+        assert!(may_remove(&data, "allowedForUnblockWebsites", "a.com", 0));
+        assert!(!may_remove(&data, "allowedForUnblockWebsites", "a.com", 1000));
+        let screen = include_str!("../../src/blockWebsites.js");
+        let delete = &screen[screen.find("function createDeleteButton").unwrap()..];
+        let asked = delete.find("invoke('get_delay_time_out')").unwrap();
+        assert!(asked < delete.find("openConfirmationDialog(deletionKey ||").unwrap());
+    }
+
+    #[test]
+    fn only_switches_with_no_admin_prompt_turn_off_without_a_lock() {
+        assert!(turns_off_by_itself(SCREEN_KEY, false));
+        assert!(turns_off_by_itself(SCREEN_KEY, true));
+        assert!(turns_off_by_itself(CONTENT_KEY, false));
+        assert!(!turns_off_by_itself(CONTENT_KEY, true));
+        for locked in [PROTECTIVE_DNS_KEY, WATCHDOG_KEY, DNS_LENIENT_REQUEST, DELAY_SETTINGS, "logout"] {
+            assert!(!turns_off_by_itself(locked, false), "{locked}");
+        }
+    }
+
+    #[test]
+    fn switches_turn_off_with_no_dialog_only_at_zero_delay() {
+        for switch in [PROTECTIVE_DNS_KEY, CONTENT_KEY, WATCHDOG_KEY, SCREEN_KEY, OVERLAY_KEY, new_installs::SWITCH] {
+            assert!(may_turn_off_at_once(switch, 0), "{switch}");
+            assert!(!may_turn_off_at_once(switch, 1), "{switch}");
+            assert!(actions::of(switch, None).is_some(), "{switch}");
+        }
+        assert!(!may_turn_off_at_once(DELAY_SETTINGS, 0));
+        let main = include_str!("../../src/mainConfig.js");
+        let asked = main.matches("openConfirmationDialog(key)").count() - main.matches("function openConfirmationDialog(key)").count();
+        assert_eq!(asked, 1);
+        assert!(main.contains("invoke('turn_off_without_delay', {settingId: key})"));
+        let delay_screen = include_str!("../../src/delaySettings.js");
+        assert!(delay_screen.contains("invoke('turn_off_without_delay', {settingId: key})"));
+    }
+
+    #[test]
     fn going_from_strict_to_lenient_needs_the_delay() {
         let mut prefs = Map::new();
-        assert!(!lenient_needs_delay(&prefs, ""));
-        apply_preference(&mut prefs, "enableProtectiveDNS", json!(true));
-        assert!(lenient_needs_delay(&prefs, "185.228.168.168 185.228.169.168"));
+        assert!(!lenient_needs_delay(&prefs, "", 1000));
+        apply_preference(&mut prefs, PROTECTIVE_DNS_KEY, json!(true));
+        assert!(lenient_needs_delay(&prefs, "185.228.168.168 185.228.169.168", 1000));
         apply_preference(&mut prefs, DNS_STRICT, json!(true));
-        assert!(lenient_needs_delay(&prefs, ""));
+        assert!(lenient_needs_delay(&prefs, "", 1000));
+        assert!(!lenient_needs_delay(&prefs, "", 0));
+        let screen = include_str!("../../src/mainConfig.js");
+        let button = &screen[screen.find("function initializeDnsLevelButton").unwrap()..];
+        assert!(button.find("invoke('get_delay_time_out')").unwrap() < button.find("'Request less strict'").unwrap());
         apply_preference(&mut prefs, DNS_LENIENT_UNLOCKED, json!(true));
-        assert!(!lenient_needs_delay(&prefs, ""));
-        apply_preference(&mut prefs, "enableProtectiveDNS", json!(true));
-        assert!(lenient_needs_delay(&prefs, ""));
+        assert!(!lenient_needs_delay(&prefs, "", 1000));
+        apply_preference(&mut prefs, PROTECTIVE_DNS_KEY, json!(true));
+        assert!(lenient_needs_delay(&prefs, "", 1000));
         for key in [DNS_STRICT, DNS_UNLOCKED, DNS_LENIENT_UNLOCKED, DNS_BEFORE] {
             assert!(!ui_may_save(1000, key, &json!(true)));
         }
-        assert_eq!(unlock_flag("enableProtectiveDNS"), Some(DNS_UNLOCKED));
+        assert_eq!(unlock_flag(PROTECTIVE_DNS_KEY), Some(DNS_UNLOCKED));
         assert_eq!(unlock_flag(DNS_LENIENT_REQUEST), Some(DNS_LENIENT_UNLOCKED));
-        assert_eq!(unlock_flag("blockSettingsSwitch"), Some(SETTINGS_UNLOCKED));
+        assert_eq!(unlock_flag(CONTENT_KEY), Some(SETTINGS_UNLOCKED));
     }
 
     #[test]
@@ -4879,7 +4848,7 @@ mod tests {
             prefs.insert(WATCHDOG_KEY.to_string(), Value::Bool(value));
         }
         if let Some(value) = protection {
-            prefs.insert("blockSettingsSwitch".to_string(), Value::Bool(value));
+            prefs.insert(CONTENT_KEY.to_string(), Value::Bool(value));
         }
         prefs
     }
@@ -5118,10 +5087,10 @@ mod tests {
         assert!(!clock_moved_back(day, day + 1_000));
 
         let mut prefs = Map::new();
-        prefs.insert("timerInfo".to_string(), json!({ "blockSettingsSwitch": { "startTimeStamp": 1_000 } }));
-        shift_timer_start(&mut prefs, "blockSettingsSwitch", 4 * day);
+        prefs.insert("timerInfo".to_string(), json!({ CONTENT_KEY: { "startTimeStamp": 1_000 } }));
+        shift_timer_start(&mut prefs, CONTENT_KEY, 4 * day);
         shift_timer_start(&mut prefs, "missing", day);
-        assert_eq!(prefs["timerInfo"], json!({ "blockSettingsSwitch": { "startTimeStamp": 1_000 + 4 * day } }));
+        assert_eq!(prefs["timerInfo"], json!({ CONTENT_KEY: { "startTimeStamp": 1_000 + 4 * day } }));
     }
 
     #[test]
@@ -5201,23 +5170,23 @@ mod tests {
 
     #[test]
     fn app_protection_follows_the_watchdog_and_content_protection_follows_its_own_switch() {
-        let both = prefs_of(json!({ "watchdogService": true, "blockSettingsSwitch": true }));
+        let both = prefs_of(json!({ WATCHDOG_KEY: true, CONTENT_KEY: true }));
         assert!(tamper_protection_on(&both) && content_protection_on(&both));
 
-        let app_only = prefs_of(json!({ "watchdogService": true }));
+        let app_only = prefs_of(json!({ WATCHDOG_KEY: true }));
         assert!(tamper_protection_on(&app_only) && !content_protection_on(&app_only));
 
-        let content_only = prefs_of(json!({ "blockSettingsSwitch": true }));
+        let content_only = prefs_of(json!({ CONTENT_KEY: true }));
         assert!(!tamper_protection_on(&content_only) && content_protection_on(&content_only));
 
         assert!(!tamper_protection_on(&Map::new()) && !content_protection_on(&Map::new()));
-        assert!(!tamper_protection_on(&prefs_of(json!({ "watchdogService": "true" }))));
+        assert!(!tamper_protection_on(&prefs_of(json!({ WATCHDOG_KEY: "true" }))));
     }
 
     #[test]
     fn content_protection_needs_the_watchdog_except_in_a_dev_build() {
-        let off = prefs_of(json!({ "blockSettingsSwitch": false }));
-        let on = prefs_of(json!({ "watchdogService": true }));
+        let off = prefs_of(json!({ CONTENT_KEY: false }));
+        let on = prefs_of(json!({ WATCHDOG_KEY: true }));
         assert!(!content_may_turn_on(&off, false));
         assert!(content_may_turn_on(&on, false));
         assert!(content_may_turn_on(&off, true));
@@ -5225,8 +5194,8 @@ mod tests {
 
     #[test]
     fn the_watchdog_cannot_be_turned_off_while_content_protection_is_on_except_in_a_dev_build() {
-        let content = prefs_of(json!({ "watchdogService": true, "blockSettingsSwitch": true }));
-        let none = prefs_of(json!({ "watchdogService": true }));
+        let content = prefs_of(json!({ WATCHDOG_KEY: true, CONTENT_KEY: true }));
+        let none = prefs_of(json!({ WATCHDOG_KEY: true }));
         assert!(!watchdog_may_turn_off(&content, false));
         assert!(watchdog_may_turn_off(&none, false));
         assert!(watchdog_may_turn_off(&content, true));
@@ -5234,10 +5203,10 @@ mod tests {
 
     #[test]
     fn old_protection_is_carried_over_to_the_watchdog_once() {
-        assert!(old_protection_needs_the_watchdog(&prefs_of(json!({ "blockSettingsSwitch": true }))));
-        assert!(old_protection_needs_the_watchdog(&prefs_of(json!({ "blockSettingsSwitch": true, "watchdogService": false }))));
-        assert!(!old_protection_needs_the_watchdog(&prefs_of(json!({ "blockSettingsSwitch": true, "watchdogService": true }))));
-        assert!(!old_protection_needs_the_watchdog(&prefs_of(json!({ "watchdogService": true }))));
+        assert!(old_protection_needs_the_watchdog(&prefs_of(json!({ CONTENT_KEY: true }))));
+        assert!(old_protection_needs_the_watchdog(&prefs_of(json!({ CONTENT_KEY: true, WATCHDOG_KEY: false }))));
+        assert!(!old_protection_needs_the_watchdog(&prefs_of(json!({ CONTENT_KEY: true, WATCHDOG_KEY: true }))));
+        assert!(!old_protection_needs_the_watchdog(&prefs_of(json!({ WATCHDOG_KEY: true }))));
         assert!(!old_protection_needs_the_watchdog(&Map::new()));
     }
 
@@ -5300,32 +5269,26 @@ mod tests {
 
     #[test]
     fn a_site_safe_search_already_blocks_is_still_added_to_the_list() {
-        let entries = search_hosts(|_| Some("10.0.0.1".parse().unwrap())).unwrap();
-        let on = apply_search_hosts("", &entries);
+        let on = "127.0.0.1 yandex.com\r\n127.0.0.1 www.yandex.com\r\n";
 
         let mut data = Map::new();
         assert!(add_to_block_list(&mut data, "blockedWebsites", "yandex.com"));
         assert!(!add_to_block_list(&mut data, "blockedWebsites", "yandex.com"));
         assert_eq!(data["blockedWebsites"], json!(["yandex.com"]));
 
-        let off = remove_search_hosts(&on, &HashSet::from(["yandex.com".to_string()]));
+        let off = remove_search_hosts(on, &HashSet::from(["yandex.com".to_string()]));
         assert!(off.lines().any(|line| line == "127.0.0.1 yandex.com"));
         assert!(off.lines().any(|line| line == "127.0.0.1 www.yandex.com"));
     }
 
     #[test]
-    fn safe_search_fails_when_a_safe_address_cannot_be_found() {
-        assert!(search_hosts(|_| None).is_err());
-    }
-
-    #[test]
     fn a_partner_cannot_turn_on_content_protection_before_settings_and_app_protection() {
         let mut prefs = Map::new();
-        assert!(remote_switch_allowed("blockSettingsSwitch", &prefs, false).is_err());
-        assert!(remote_switch_allowed("screenCaptureProtection", &prefs, false).is_ok());
+        assert!(remote_switch_allowed(CONTENT_KEY, &prefs, false).is_err());
+        assert!(remote_switch_allowed(SCREEN_KEY, &prefs, false).is_ok());
         assert!(remote_switch_allowed("enforceSafeSearch", &prefs, false).is_err());
         prefs.insert(WATCHDOG_KEY.to_string(), json!(true));
-        assert!(remote_switch_allowed("blockSettingsSwitch", &prefs, false).is_ok());
+        assert!(remote_switch_allowed(CONTENT_KEY, &prefs, false).is_ok());
     }
 
     #[test]
