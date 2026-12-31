@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Map, Value};
 use crate::firewall_sync::Syncer;
 use crate::guardian;
+use crate::pc_account;
 use crate::vpn_adapters::{self, Adapter};
 use windows::core::{HSTRING, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE};
@@ -391,6 +392,11 @@ impl Server {
         }
         if request.get("op").and_then(Value::as_str) == Some("disable_vpn_adapters") {
             return self.disable_vpn_adapters();
+        }
+        if request.get("op").and_then(Value::as_str) == Some(pc_account::OP) {
+            let users = pc_account::users_folder();
+            let profiles = if cfg!(test) { Vec::new() } else { pc_account::profiles(&users) };
+            return pc_account::perform(request, &users, &profiles, &crate::RealMachine);
         }
         if let Some(op) = request.get("op").and_then(Value::as_str).filter(|op| op.starts_with(guardian::PREFIX)) {
             return self.guardian(op, request, user_sid);
@@ -1276,6 +1282,19 @@ mod tests {
     fn memory_server(allowed_dir: Option<PathBuf>) -> (Server, MemoryStore) {
         let store = MemoryStore::default();
         (Server::with_store(r"\\.\pipe\unused", Box::new(store.clone()), allowed_dir), store)
+    }
+
+    #[test]
+    fn only_the_app_may_ask_who_else_is_signed_in_on_this_pc() {
+        let (server, _) = memory_server(Some(PathBuf::from(r"C:\Program Files\EagleBlocker")));
+        let own = pc_account::users_folder().join(r"amy\AppData\Roaming\app\account.json");
+        let request = json!({ "op": pc_account::OP, "uid": "u1", "path": own.to_string_lossy() });
+
+        let stranger = server.handle(&request, Some(Path::new(r"C:\other.exe")));
+        assert_eq!(stranger["error"], "caller is not the Eagle Blocker app");
+
+        let app = Path::new(r"C:\Program Files\EagleBlocker\eagleblocker.exe");
+        assert_eq!(server.handle(&request, Some(app)), json!({ "ok": true, "taken": false }));
     }
 
     #[test]

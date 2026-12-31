@@ -399,6 +399,7 @@ pub async fn sign_in_with_google(app_handle: tauri::AppHandle) -> Result<(), Str
     tauri::async_runtime::spawn_blocking(move || {
         let signed_in = google_sign_in(&RealSignIn::new(app_handle)?, &Client { id, secret })?;
         let database = Firebase { api_key: FIREBASE_API_KEY };
+        crate::pc_account::check(&signed_in.uid, &paths.account)?;
         finish_sign_in(&database, &crate::RealMachine, &WindowsVault, &paths, &device, &signed_in, &|saved| {
             account_data::adopt(&local, saved)
         })?;

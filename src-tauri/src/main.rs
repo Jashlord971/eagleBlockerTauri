@@ -45,6 +45,7 @@ mod vpn_extensions;
 mod guardian;
 mod guardian_app;
 mod guardian_windows;
+mod pc_account;
 
 use tauri::WindowEvent;
 use std::net::{IpAddr, TcpListener, ToSocketAddrs};
