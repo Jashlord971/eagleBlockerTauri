@@ -8,7 +8,7 @@
         ".read": "auth != null && auth.uid === $uid",
         ".write": "auth != null && auth.uid === $uid",
         "profile": { ".validate": "!newData.hasChild('name')" },
-        "device": { "id": { ".validate": "newData.isString()" } }
+        "device": { "id": { ".validate": "newData.isString() && (!data.exists() || data.val() === newData.val())" } }
       }
     },
     "emails": {

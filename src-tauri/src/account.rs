@@ -344,9 +344,19 @@ static LOGGING_OUT: AtomicBool = AtomicBool::new(false);
 
 fn clear_and_forget(app_handle: &tauri::AppHandle) -> Result<(), String> {
     let _sync = crate::live_sync::lock();
+    release_account(app_handle)?;
     account_data::wipe(&account_data::RealDevice { app_handle: app_handle.clone() })?;
     let _guard = crate::accountability::lock()?;
     cloud::forget(&crate::RealMachine, &paths(app_handle)?)
+}
+
+fn release_account(app_handle: &tauri::AppHandle) -> Result<(), String> {
+    let database = Firebase { api_key: FIREBASE_API_KEY };
+    let paths = paths(app_handle)?;
+    let device = this_device(app_handle)?;
+    let _guard = crate::accountability::lock()?;
+    cloud::release_device(&database, &crate::RealMachine, &WindowsVault, &paths, &device)
+        .map_err(|e| format!("Could not log out, check your internet connection and try again ({e})"))
 }
 
 pub fn log_out(app_handle: &tauri::AppHandle) {
@@ -399,7 +409,7 @@ pub async fn sign_in_with_google(app_handle: tauri::AppHandle) -> Result<(), Str
     tauri::async_runtime::spawn_blocking(move || {
         let signed_in = google_sign_in(&RealSignIn::new(app_handle)?, &Client { id, secret })?;
         let database = Firebase { api_key: FIREBASE_API_KEY };
-        crate::pc_account::check(&signed_in.uid, &paths.account)?;
+        crate::pc_account::check(&paths.account)?;
         finish_sign_in(&database, &crate::RealMachine, &WindowsVault, &paths, &device, &signed_in, &|saved| {
             account_data::adopt(&local, saved)
         })?;
@@ -423,10 +433,29 @@ fn this_device(app_handle: &tauri::AppHandle) -> Result<Device, String> {
     let path = crate::get_app_file_path(app_handle, "device.id")?;
     let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".to_string());
     cloud::device(&crate::RealMachine, &path, name, || {
+        if let Some(machine) = machine_guid() {
+            let user = format!(r"{}\{}", std::env::var("USERDOMAIN").unwrap_or_default(), std::env::var("USERNAME").unwrap_or_default());
+            return Ok(stable_id(&machine, &user));
+        }
         let mut bytes = [0u8; 16];
         getrandom::getrandom(&mut bytes).map_err(|e| e.to_string())?;
         Ok(bytes)
     })
+}
+
+fn machine_guid() -> Option<String> {
+    winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(r"SOFTWARE\Microsoft\Cryptography", winreg::enums::KEY_READ | winreg::enums::KEY_WOW64_64KEY)
+        .and_then(|key| key.get_value::<String, _>("MachineGuid"))
+        .ok()
+        .filter(|guid| !guid.is_empty())
+}
+
+fn stable_id(machine: &str, user: &str) -> [u8; 16] {
+    let digest = Sha256::digest(format!("{machine}|{}", user.to_lowercase()).as_bytes());
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&digest[..16]);
+    id
 }
 
 pub fn check_now(app_handle: &tauri::AppHandle) -> Result<(), String> {
@@ -464,6 +493,13 @@ mod tests {
 
     #[derive(Default)]
     struct FakeFiles(RefCell<HashMap<PathBuf, String>>);
+
+    #[test]
+    fn a_reinstall_gets_the_same_id_but_another_pc_or_windows_user_does_not() {
+        assert_eq!(stable_id("pc", r"D\Amy"), stable_id("pc", r"d\amy"));
+        assert_ne!(stable_id("pc", r"D\amy"), stable_id("other", r"D\amy"));
+        assert_ne!(stable_id("pc", r"D\amy"), stable_id("pc", r"D\ben"));
+    }
 
     impl Files for FakeFiles {
         fn read(&self, path: &PathBuf) -> Option<String> {

@@ -6,7 +6,7 @@ use crate::account;
 use crate::service::{self, ServiceError};
 
 pub const OP: &str = "pc_account";
-pub const TAKEN: &str = "Another account is already signed in on this PC. Log it out first.";
+pub const TAKEN: &str = "Someone is already signed in to Eagle Blocker on this PC. Log out there first.";
 const ACCOUNT_FILE: &str = "account.json";
 
 fn inside_profile(users: &Path, own: &Path) -> Option<PathBuf> {
@@ -16,19 +16,18 @@ fn inside_profile(users: &Path, own: &Path) -> Option<PathBuf> {
     (inside.file_name()? == ACCOUNT_FILE).then_some(inside)
 }
 
-fn taken_by_another(users: &Path, profiles: &[PathBuf], own: &Path, uid: &str, files: &dyn account::Files) -> Option<bool> {
+fn taken_by_another(users: &Path, profiles: &[PathBuf], own: &Path, files: &dyn account::Files) -> Option<bool> {
     let inside = inside_profile(users, own)?;
     Some(profiles.iter().map(|profile| profile.join(&inside)).filter(|path| path != own).any(|path| {
-        account::load(files, &path).and_then(|held| held.uid).is_some_and(|held| held != uid)
+        account::load(files, &path).and_then(|held| held.uid).is_some()
     }))
 }
 
 pub fn perform(request: &Value, users: &Path, profiles: &[PathBuf], files: &dyn account::Files) -> Value {
-    let text = |key: &str| request.get(key).and_then(Value::as_str).filter(|value| !value.is_empty());
-    let (Some(uid), Some(own)) = (text("uid"), text("path")) else {
+    let Some(own) = request.get("path").and_then(Value::as_str).filter(|path| !path.is_empty()) else {
         return json!({ "ok": false, "error": "missing account" });
     };
-    match taken_by_another(users, profiles, Path::new(own), uid, files) {
+    match taken_by_another(users, profiles, Path::new(own), files) {
         Some(taken) => json!({ "ok": true, "taken": taken }),
         None => json!({ "ok": false, "error": "not an account file" }),
     }
@@ -52,8 +51,8 @@ fn verdict(sent: Result<Value, ServiceError>) -> Result<(), String> {
     }
 }
 
-pub fn check(uid: &str, own: &Path) -> Result<(), String> {
-    let request = json!({ "op": OP, "uid": uid, "path": own.to_string_lossy() });
+pub fn check(own: &Path) -> Result<(), String> {
+    let request = json!({ "op": OP, "path": own.to_string_lossy() });
     verdict(service::request_at(service::PIPE_NAME, &request))
 }
 
@@ -83,9 +82,9 @@ mod tests {
         Path::new(r"C:\Users").join(user).join(INSIDE)
     }
 
-    fn ask(files: &Memory, own: &Path, uid: &str) -> Value {
+    fn ask(files: &Memory, own: &Path) -> Value {
         let profiles = [PathBuf::from(r"C:\Users\amy"), PathBuf::from(r"C:\Users\ben")];
-        perform(&json!({ "uid": uid, "path": own.to_string_lossy() }), Path::new(r"C:\Users"), &profiles, files)
+        perform(&json!({ "path": own.to_string_lossy() }), Path::new(r"C:\Users"), &profiles, files)
     }
 
     fn signed_in(uid: &str) -> String {
@@ -93,29 +92,28 @@ mod tests {
     }
 
     #[test]
-    fn a_second_account_is_refused_until_the_first_logs_out() {
+    fn no_other_windows_user_can_sign_in_until_the_first_logs_out() {
         let files = Memory::default();
         account::Files::write(&files, &path("amy"), &signed_in("u1")).unwrap();
-        assert_eq!(ask(&files, &path("ben"), "u2")["taken"], true);
-        assert_eq!(ask(&files, &path("ben"), "u1")["taken"], false);
-        assert_eq!(ask(&files, &path("amy"), "u2")["taken"], false);
+        assert_eq!(ask(&files, &path("ben"))["taken"], true);
+        assert_eq!(ask(&files, &path("amy"))["taken"], false);
 
         account::Files::write(&files, &path("amy"), "").unwrap();
-        assert_eq!(ask(&files, &path("ben"), "u2")["taken"], false);
+        assert_eq!(ask(&files, &path("ben"))["taken"], false);
     }
 
     #[test]
     fn a_guest_does_not_hold_the_pc() {
         let files = Memory::default();
         account::Files::write(&files, &path("amy"), r#"{"method":"guest"}"#).unwrap();
-        assert_eq!(ask(&files, &path("ben"), "u2")["taken"], false);
+        assert_eq!(ask(&files, &path("ben"))["taken"], false);
     }
 
     #[test]
     fn only_an_account_file_inside_a_profile_is_accepted() {
         let files = Memory::default();
         for bad in [r"C:\Windows\account.json", r"C:\Users\amy\secrets.txt", r"C:\Users\account.json"] {
-            assert_eq!(ask(&files, Path::new(bad), "u1")["ok"], false, "{bad}");
+            assert_eq!(ask(&files, Path::new(bad))["ok"], false, "{bad}");
         }
     }
 

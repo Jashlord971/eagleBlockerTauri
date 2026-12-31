@@ -1288,7 +1288,7 @@ mod tests {
     fn only_the_app_may_ask_who_else_is_signed_in_on_this_pc() {
         let (server, _) = memory_server(Some(PathBuf::from(r"C:\Program Files\EagleBlocker")));
         let own = pc_account::users_folder().join(r"amy\AppData\Roaming\app\account.json");
-        let request = json!({ "op": pc_account::OP, "uid": "u1", "path": own.to_string_lossy() });
+        let request = json!({ "op": pc_account::OP, "path": own.to_string_lossy() });
 
         let stranger = server.handle(&request, Some(Path::new(r"C:\other.exe")));
         assert_eq!(stranger["error"], "caller is not the Eagle Blocker app");

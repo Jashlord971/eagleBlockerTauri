@@ -84,8 +84,35 @@ fn sign_in_changes(existing: &Value, email: &str, device: &Device) -> Value {
 pub fn record_sign_in(database: &dyn Database, uid: &str, id_token: &str, email: &str, device: &Device) -> Result<bool, String> {
     let path = format!("users/{uid}");
     let existing = database.get(&path, id_token)?;
+    if existing["device"]["id"].as_str().is_some_and(|holder| holder != device.id) {
+        let name = existing["device"]["name"].as_str().unwrap_or("another PC");
+        return Err(format!("This account is already signed in on {name}. Log out there first."));
+    }
     database.update(&path, id_token, &sign_in_changes(&existing, email, device))?;
     Ok(existing.get("settings").is_some())
+}
+
+pub fn release_device(
+    database: &dyn Database,
+    files: &dyn Files,
+    vault: &dyn Vault,
+    paths: &Paths,
+    device: &Device,
+) -> Result<(), String> {
+    let Some(Account { uid: Some(uid), .. }) = account::load(files, &paths.account) else {
+        return Ok(());
+    };
+    let protected = files.read(&paths.session).ok_or("no saved session")?;
+    let session = match database.refresh(&vault.reveal(&protected)?) {
+        Err(e) if e == SIGN_IN_ENDED => return Ok(()),
+        refreshed => refreshed?,
+    };
+    save_session(files, vault, &paths.session, &session.refresh_token)?;
+    let holder = database.get(&format!("users/{uid}/device/id"), &session.id_token)?;
+    if holder.as_str() == Some(device.id.as_str()) {
+        database.update(&format!("users/{uid}"), &session.id_token, &json!({ "device": null }))?;
+    }
+    Ok(())
 }
 
 pub fn save_session(files: &dyn Files, vault: &dyn Vault, path: &PathBuf, refresh_token: &str) -> Result<(), String> {
@@ -297,7 +324,33 @@ mod tests {
     }
 
     #[test]
-    fn a_later_sign_in_keeps_the_saved_settings_and_moves_the_device() {
+    fn a_sign_in_is_refused_while_another_pc_holds_the_account() {
+        let stored = json!({ "device": { "id": "other", "name": "DESK" } });
+        let database = FakeDatabase { stored, ..FakeDatabase::default() };
+
+        let refused = record_sign_in(&database, "u1", "id", "person@example.com", &this_pc());
+
+        assert_eq!(refused, Err("This account is already signed in on DESK. Log out there first.".to_string()));
+        assert!(database.updates.borrow().is_empty());
+    }
+
+    #[test]
+    fn logging_out_frees_the_account_only_from_the_pc_that_holds_it() {
+        let (files, paths) = signed_in_files();
+        let mine = FakeDatabase { stored: json!("this"), ..FakeDatabase::default() };
+        release_device(&mine, &files, &FakeVault, &paths, &this_pc()).unwrap();
+        assert_eq!(mine.updates.borrow()[0].1, json!({ "device": null }));
+
+        let theirs = FakeDatabase { stored: json!("other"), ..FakeDatabase::default() };
+        release_device(&theirs, &files, &FakeVault, &paths, &this_pc()).unwrap();
+        assert!(theirs.updates.borrow().is_empty());
+
+        let offline = FakeDatabase { offline: true, ..FakeDatabase::default() };
+        assert!(release_device(&offline, &files, &FakeVault, &paths, &this_pc()).is_err());
+    }
+
+    #[test]
+    fn a_later_sign_in_on_the_same_pc_keeps_the_saved_settings() {
         let database = FakeDatabase { stored: json!({ "settings": { "delayTimeOutMs": 9 } }), ..FakeDatabase::default() };
 
         assert!(record_sign_in(&database, "u1", "id", "person@example.com", &this_pc()).unwrap());
@@ -309,7 +362,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sign_in_on_another_pc_signs_this_one_out() {
+    fn a_pc_that_no_longer_holds_the_account_signs_out() {
         let (files, paths) = signed_in_files();
         let database = FakeDatabase { stored: json!("other"), ..FakeDatabase::default() };
 
