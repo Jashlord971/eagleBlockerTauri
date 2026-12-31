@@ -1,4 +1,5 @@
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -50,6 +51,38 @@ pub fn forget() {
     keep(None);
 }
 
+const RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
+
+struct Sent {
+    uid: String,
+    ms: u64,
+    at: Instant,
+    accepted: bool,
+}
+
+static SENT: Mutex<Option<Sent>> = Mutex::new(None);
+
+fn due(last: Option<&Sent>, uid: &str, ms: u64, now: Instant) -> bool {
+    match last {
+        Some(sent) if sent.uid == uid && sent.ms == ms => !sent.accepted && now.duration_since(sent.at) >= RETRY_AFTER,
+        _ => true,
+    }
+}
+
+pub fn report_delay(uid: &str, id_token: &str, device_id: &str, ms: u64) {
+    let Ok(mut last) = SENT.lock() else {
+        return;
+    };
+    if !due(last.as_ref(), uid, ms, Instant::now()) {
+        return;
+    }
+    let sent = call(id_token, json!({ "action": "delay", "ms": ms, "deviceId": device_id }));
+    if let Err(problem) = &sent {
+        eprintln!("delay report: {problem}");
+    }
+    *last = Some(Sent { uid: uid.to_string(), ms, at: Instant::now(), accepted: sent.is_ok() });
+}
+
 #[tauri::command]
 pub async fn account_release(step: String, method: Option<String>) -> Result<Value, String> {
     if !STEPS.contains(&step.as_str()) {
@@ -69,6 +102,18 @@ mod tests {
 
     fn me() -> Refused {
         Refused { id_token: "t".to_string(), device_id: "new".to_string() }
+    }
+
+    #[test]
+    fn the_delay_is_reported_when_it_changes_and_retried_at_most_hourly() {
+        let start = Instant::now();
+        let sent = |accepted| Sent { uid: "u1".to_string(), ms: 5, at: start, accepted };
+        assert!(due(None, "u1", 5, start));
+        assert!(!due(Some(&sent(true)), "u1", 5, start + RETRY_AFTER));
+        assert!(due(Some(&sent(true)), "u1", 6, start));
+        assert!(due(Some(&sent(true)), "u2", 5, start));
+        assert!(!due(Some(&sent(false)), "u1", 5, start + Duration::from_secs(60)));
+        assert!(due(Some(&sent(false)), "u1", 5, start + RETRY_AFTER));
     }
 
     #[test]

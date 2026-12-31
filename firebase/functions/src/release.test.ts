@@ -54,6 +54,25 @@ test('a missing delay falls back to the default', async () => {
   assert.equal(asked.request.totalMs, DEFAULT_DELAY_MS);
 });
 
+test('a longer delay applies at once and a shorter one waits out the old one', async () => {
+  const db = heldElsewhere();
+  const report = (ms: number, at = NOW) => call(db, { action: 'delay', deviceId: 'old', ms }, at);
+  assert.deepEqual(await report(HOUR), { ms: HOUR });
+  assert.deepEqual(await report(2 * HOUR), { ms: 2 * HOUR });
+  assert.deepEqual(await report(0), { ms: 2 * HOUR });
+  assert.deepEqual(await report(0, NOW + HOUR), { ms: 2 * HOUR });
+  assert.equal(db.tree.delays.me.next.at, NOW + 2 * HOUR);
+  db.tree.users.me.settings.delayTimeOutMs = 0;
+  assert.equal((await call(db, { action: 'ask', method: 'delay' }, NOW + HOUR)).request.totalMs, 2 * HOUR);
+  assert.deepEqual(await report(0, NOW + 2 * HOUR), { ms: 0 });
+});
+
+test('only the PC holding the account may change the delay', async () => {
+  const db = heldElsewhere();
+  await assert.rejects(call(db, { action: 'delay', ms: 0 }), /Another PC/);
+  await assert.rejects(call(db, { action: 'delay', deviceId: 'old', ms: -1 }), /not allowed/);
+});
+
 test('a request serves only the PC that asked and the PC it was asked about', async () => {
   const db = heldElsewhere();
   await call(db, { action: 'ask', method: 'delay' });

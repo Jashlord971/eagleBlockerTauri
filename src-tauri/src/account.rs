@@ -476,7 +476,17 @@ pub fn check_now(app_handle: &tauri::AppHandle) -> Result<(), String> {
         .is_some_and(|account| account.uid.is_some())
     {
         crate::accountability::sync_now(app_handle)?;
+        report_delay(app_handle)?;
     }
+    Ok(())
+}
+
+fn report_delay(app_handle: &tauri::AppHandle) -> Result<(), String> {
+    let preferences = crate::read_preferences_file(&crate::get_preferences_path(app_handle)?)?;
+    let device = this_device(app_handle)?;
+    let (uid, token) = crate::accountability::with_cloud(app_handle, |_, me, _| Ok((me.uid.clone(), me.token.clone())))?;
+    let delay = crate::service::delay_of(Some(&preferences));
+    crate::account_release::report_delay(&uid, &token, &device.id, delay);
     Ok(())
 }
 
