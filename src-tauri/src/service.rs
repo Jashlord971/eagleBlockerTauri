@@ -750,11 +750,65 @@ pub fn action_for(exe: &Path, state: &Condition, roots: &[String]) -> Option<(St
     }
 }
 
-const SERVICE_SECURITY: &str =
-    "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;LCRPLORC;;;IU)";
+const OPEN_SECURITY: &str =
+    "D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;LCRPLORC;;;IU)";
+const LOCKED_SECURITY: &str =
+    "D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCLCSWRPLOCRRC;;;BA)(A;;LCRPLORC;;;IU)";
+const LOCK_REAPPLY_EVERY: Duration = Duration::from_secs(60);
+const LOCK_CHECK_MS: u64 = 1000;
 
-pub fn security_command() -> (String, Vec<String>) {
-    ("sc.exe".to_string(), vec!["sdset".to_string(), SERVICE_NAME.to_string(), SERVICE_SECURITY.to_string()])
+pub fn security_command(locked: bool) -> (String, Vec<String>) {
+    let security = if locked { LOCKED_SECURITY } else { OPEN_SECURITY };
+    ("sc.exe".to_string(), vec!["sdset".to_string(), SERVICE_NAME.to_string(), security.to_string()])
+}
+
+pub fn lock_wanted(preferences_text: Option<&str>) -> Option<bool> {
+    let Some(text) = preferences_text else {
+        return Some(false);
+    };
+    let preferences: Map<String, Value> = serde_json::from_str(text).ok()?;
+    let on = |key: &str| preferences.get(key).and_then(Value::as_bool).unwrap_or(false);
+    Some(!crate::signed_out(&preferences) && (on(crate::SERVICE_KEY) || on(crate::WATCHDOG_KEY)))
+}
+
+pub fn lock_step(
+    preferences_text: Option<&str>,
+    applied: &mut Option<(bool, Instant)>,
+    now: Instant,
+    apply: &dyn Fn(bool) -> bool,
+) {
+    let Some(locked) = lock_wanted(preferences_text).or(applied.map(|(locked, _)| locked)) else {
+        return;
+    };
+    let settled = applied.is_some_and(|(last, at)| {
+        last == locked && (!locked || now.saturating_duration_since(at) < LOCK_REAPPLY_EVERY)
+    });
+    if !settled && apply(locked) {
+        *applied = Some((locked, now));
+    }
+}
+
+fn saved_preferences_text() -> Result<Option<String>, std::io::Error> {
+    match fs::read_to_string(Path::new(TRUSTED_DIR).join(PREFERENCES_FILE)) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn set_security(locked: bool) -> bool {
+    let (program, args) = security_command(locked);
+    Command::new(program).args(args).output().is_ok_and(|output| output.status.success())
+}
+
+fn keep_locked(stop: Arc<AtomicBool>) {
+    let mut applied = None;
+    while !stop.load(Ordering::SeqCst) {
+        if let Ok(text) = saved_preferences_text() {
+            lock_step(text.as_deref(), &mut applied, Instant::now(), &set_security);
+        }
+        thread::sleep(Duration::from_millis(LOCK_CHECK_MS));
+    }
 }
 
 pub fn start_command() -> (String, Vec<String>) {
@@ -806,7 +860,8 @@ pub fn install_service(exe: &Path) -> Result<(), String> {
         })
         .map_err(|e| format!("could not set the restart actions: {e}"))?;
     service.set_failure_actions_on_non_crash_failures(true).map_err(|e| format!("could not set failure handling: {e}"))?;
-    let (program, args) = security_command();
+    let locked = saved_preferences_text().ok().and_then(|text| lock_wanted(text.as_deref())).unwrap_or(false);
+    let (program, args) = security_command(locked);
     let output = Command::new(program).args(args).output().map_err(|e| format!("could not set who may start the service: {e}"))?;
     if !output.status.success() {
         return Err(format!("could not set who may start the service: {}", String::from_utf8_lossy(&output.stdout)));
@@ -1100,8 +1155,14 @@ fn run() -> Result<(), String> {
         thread::spawn(move || watch_firewall(&server, &stop, &signals))
     };
 
+    let lock = {
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || keep_locked(stop))
+    };
+
     let _ = stop_rx.recv();
     stop_server(PIPE_NAME, &stop);
+    let _ = lock.join();
     let _ = worker.join();
     let _ = firewall.join();
     if let Some(watcher) = watcher {
@@ -1257,15 +1318,75 @@ mod tests {
 
     #[test]
     fn normal_users_may_start_the_service_but_only_admins_may_change_or_delete_it() {
-        let (program, args) = security_command();
-        assert_eq!(program, "sc.exe");
-        assert_eq!(&args[..2], ["sdset", SERVICE_NAME]);
-        let sddl = &args[2];
-        assert!(sddl.contains("(A;;LCRPLORC;;;IU)"));
-        assert!(sddl.contains(";;;BA)"));
-        assert!(!sddl.contains("WD)"));
-        assert!(!sddl.contains(";;;AU)"));
+        for locked in [false, true] {
+            let (program, args) = security_command(locked);
+            assert_eq!(program, "sc.exe");
+            assert_eq!(&args[..2], ["sdset", SERVICE_NAME]);
+            let sddl = &args[2];
+            assert!(sddl.contains("(A;;LCRPLORC;;;IU)"));
+            assert!(sddl.contains(";;;BA)"));
+            assert!(!sddl.contains("WD)"));
+            assert!(!sddl.contains(";;;AU)"));
+        }
         assert_eq!(start_command(), ("sc.exe".to_string(), vec!["start".to_string(), SERVICE_NAME.to_string()]));
+    }
+
+    fn rights(sddl: &str, account: &str) -> Vec<String> {
+        let entry = sddl.split('(').find(|entry| entry.ends_with(&format!(";;;{account})"))).unwrap();
+        let codes: Vec<char> = entry.split(';').nth(2).unwrap().chars().collect();
+        codes.chunks(2).map(|code| code.iter().collect()).collect()
+    }
+
+    #[test]
+    fn a_locked_service_lets_admins_look_and_start_but_not_stop_delete_or_change_it() {
+        let locked = &security_command(true).1[2];
+        let admins = rights(locked, "BA");
+        for denied in ["DC", "WP", "DT", "SD", "WD", "WO"] {
+            assert!(!admins.contains(&denied.to_string()), "{denied}");
+        }
+        for allowed in ["CC", "LC", "RP"] {
+            assert!(admins.contains(&allowed.to_string()), "{allowed}");
+        }
+        for text in [locked, &security_command(false).1[2]] {
+            let system = rights(text, "SY");
+            for needed in ["DC", "WP", "SD", "WD"] {
+                assert!(system.contains(&needed.to_string()), "{needed}");
+            }
+        }
+        let open = rights(&security_command(false).1[2], "BA");
+        assert!(open.contains(&"WP".to_string()) && open.contains(&"SD".to_string()));
+    }
+
+    #[test]
+    fn the_service_is_locked_only_while_protection_is_on() {
+        assert_eq!(lock_wanted(None), Some(false));
+        assert_eq!(lock_wanted(Some("not json")), None);
+        assert_eq!(lock_wanted(Some("{}")), Some(false));
+        assert_eq!(lock_wanted(Some(r#"{"protectiveService":true}"#)), Some(true));
+        assert_eq!(lock_wanted(Some(r#"{"watchdogService":true}"#)), Some(true));
+    }
+
+    #[test]
+    fn the_lock_is_applied_on_change_and_put_back_while_on() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let apply = |locked: bool| {
+            calls.borrow_mut().push(locked);
+            true
+        };
+        let start = Instant::now();
+        let mut applied = None;
+        let on = Some(r#"{"protectiveService":true}"#);
+        lock_step(Some("{}"), &mut applied, start, &apply);
+        lock_step(Some("{}"), &mut applied, start + LOCK_REAPPLY_EVERY, &apply);
+        lock_step(on, &mut applied, start + LOCK_REAPPLY_EVERY, &apply);
+        lock_step(on, &mut applied, start + LOCK_REAPPLY_EVERY, &apply);
+        lock_step(Some("broken"), &mut applied, start + LOCK_REAPPLY_EVERY * 2, &apply);
+        lock_step(Some("{}"), &mut applied, start + LOCK_REAPPLY_EVERY * 2, &apply);
+        assert_eq!(*calls.borrow(), vec![false, true, true, false]);
+
+        let mut failed = None;
+        lock_step(on, &mut failed, start, &|_| false);
+        assert!(failed.is_none());
     }
 
     #[test]

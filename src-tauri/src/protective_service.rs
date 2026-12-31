@@ -81,7 +81,7 @@ pub fn restore_command(state: &service::Condition, exe: &str) -> Option<String> 
     let name = service::SERVICE_NAME;
     match state {
         service::Condition::Running => None,
-        service::Condition::Stopped => Some(format!("sc.exe config {name} start= auto && sc.exe start {name}")),
+        service::Condition::Stopped => Some(format!("sc.exe config {name} start= auto & sc.exe start {name}")),
         service::Condition::Missing => Some(format!(r#""{exe}" --install-service"#)),
     }
 }
