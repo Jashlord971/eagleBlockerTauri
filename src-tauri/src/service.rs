@@ -13,6 +13,7 @@ use serde_json::{json, Map, Value};
 use crate::firewall_sync::Syncer;
 use crate::guardian;
 use crate::pc_account;
+use crate::safe_mode;
 use crate::uninstall_listing;
 use crate::vpn_adapters::{self, Adapter};
 use windows::core::{HSTRING, PWSTR};
@@ -867,10 +868,11 @@ pub fn install_service(exe: &Path) -> Result<(), String> {
         return Err(format!("could not set who may start the service: {}", String::from_utf8_lossy(&output.stdout)));
     }
     match service.start::<&str>(&[]) {
-        Ok(()) => Ok(()),
-        Err(windows_service::Error::Winapi(e)) if already_running(e.raw_os_error()) => Ok(()),
-        Err(e) => Err(format!("could not start the service: {e}")),
+        Ok(()) => {}
+        Err(windows_service::Error::Winapi(e)) if already_running(e.raw_os_error()) => {}
+        Err(e) => return Err(format!("could not start the service: {e}")),
     }
+    safe_mode::register(&safe_mode::RealSafeBoot)
 }
 
 pub fn update_service(exe: &Path) -> Result<(), String> {
@@ -893,7 +895,8 @@ pub fn remove_service() -> Result<(), String> {
     let _ = service.stop();
     thread::sleep(Duration::from_secs(2));
     let _ = Syncer::real().remove();
-    service.delete().map_err(|e| format!("could not delete the service: {e}"))
+    service.delete().map_err(|e| format!("could not delete the service: {e}"))?;
+    safe_mode::unregister(&safe_mode::RealSafeBoot)
 }
 
 pub fn remove_trusted_data() {
@@ -1068,6 +1071,19 @@ fn watch_app(exe: PathBuf, stop: Arc<AtomicBool>) {
     }
 }
 
+fn keep_safe_mode_entries(stop: Arc<AtomicBool>) {
+    let mut next_check = Instant::now();
+    while !stop.load(Ordering::SeqCst) {
+        if Instant::now() >= next_check {
+            if let Err(e) = safe_mode::restore(&safe_mode::RealSafeBoot) {
+                let _ = fs::write(Path::new(TRUSTED_DIR).join("safe-boot-error.txt"), e);
+            }
+            next_check = Instant::now() + safe_mode::CHECK_EVERY;
+        }
+        thread::sleep(Duration::from_millis(RELAUNCH_CHECK_MS));
+    }
+}
+
 define_windows_service!(ffi_service_main, service_main);
 
 const FIREWALL_EVERY: Duration = Duration::from_secs(60);
@@ -1099,16 +1115,36 @@ fn service_main(_args: Vec<OsString>) {
     }
 }
 
+fn accepted_controls() -> ServiceControlAccept {
+    ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN
+}
+
+fn handle_control(control: ServiceControl, write_entries: &dyn Fn(), request_stop: &dyn Fn()) -> ServiceControlHandlerResult {
+    match control {
+        ServiceControl::Stop => request_stop(),
+        ServiceControl::Shutdown => {
+            write_entries();
+            request_stop();
+        }
+        ServiceControl::Interrogate => {}
+        _ => return ServiceControlHandlerResult::NotImplemented,
+    }
+    ServiceControlHandlerResult::NoError
+}
+
 fn run() -> Result<(), String> {
     let (stop_tx, stop_rx) = mpsc::channel();
     let failure_tx = stop_tx.clone();
-    let handler = move |control| match control {
-        ServiceControl::Stop => {
+    let handler = move |control| {
+        let write_entries = || {
+            if let Err(e) = safe_mode::restore(&safe_mode::RealSafeBoot) {
+                let _ = fs::write(Path::new(TRUSTED_DIR).join("safe-boot-error.txt"), e);
+            }
+        };
+        let request_stop = || {
             let _ = stop_tx.send(());
-            ServiceControlHandlerResult::NoError
-        }
-        ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
-        _ => ServiceControlHandlerResult::NotImplemented,
+        };
+        handle_control(control, &write_entries, &request_stop)
     };
     let status_handle = service_control_handler::register(SERVICE_NAME, handler).map_err(|e| e.to_string())?;
     let status = |state, accept| ServiceStatus {
@@ -1120,7 +1156,7 @@ fn run() -> Result<(), String> {
         wait_hint: Duration::default(),
         process_id: None,
     };
-    status_handle.set_service_status(status(ServiceState::Running, ServiceControlAccept::STOP)).map_err(|e| e.to_string())?;
+    status_handle.set_service_status(status(ServiceState::Running, accepted_controls())).map_err(|e| e.to_string())?;
 
     let dir = PathBuf::from(TRUSTED_DIR);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -1144,15 +1180,23 @@ fn run() -> Result<(), String> {
         })
     };
 
-    let watcher = std::env::current_exe().ok().map(|exe| {
+    let duties = safe_mode::duties(safe_mode::active());
+    let watcher = std::env::current_exe().ok().filter(|_| duties.watch_app).map(|exe| {
         let stop = Arc::clone(&stop);
         thread::spawn(move || watch_app(exe, stop))
     });
 
-    let firewall = {
-        let signals = server.run_firewall_in_background();
+    let signals = server.run_firewall_in_background();
+    let (firewall, _unheard) = if duties.firewall {
         let (server, stop) = (Arc::clone(&server), Arc::clone(&stop));
-        thread::spawn(move || watch_firewall(&server, &stop, &signals))
+        (Some(thread::spawn(move || watch_firewall(&server, &stop, &signals))), None)
+    } else {
+        (None, Some(signals))
+    };
+
+    let safe_boot = {
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || keep_safe_mode_entries(stop))
     };
 
     let lock = {
@@ -1163,8 +1207,11 @@ fn run() -> Result<(), String> {
     let _ = stop_rx.recv();
     stop_server(PIPE_NAME, &stop);
     let _ = lock.join();
+    let _ = safe_boot.join();
     let _ = worker.join();
-    let _ = firewall.join();
+    if let Some(firewall) = firewall {
+        let _ = firewall.join();
+    }
     if let Some(watcher) = watcher {
         let _ = watcher.join();
     }
@@ -1387,6 +1434,28 @@ mod tests {
         let mut failed = None;
         lock_step(on, &mut failed, start, &|_| false);
         assert!(failed.is_none());
+    }
+
+    #[test]
+    fn a_shutdown_writes_the_safe_mode_entries_before_stopping() {
+        let log = std::cell::RefCell::new(Vec::new());
+        let write = || log.borrow_mut().push("write");
+        let stop = || log.borrow_mut().push("stop");
+        let send = |control| matches!(handle_control(control, &write, &stop), ServiceControlHandlerResult::NoError);
+
+        assert!(accepted_controls().contains(ServiceControlAccept::SHUTDOWN));
+        assert!(accepted_controls().contains(ServiceControlAccept::STOP));
+        assert!(send(ServiceControl::Shutdown));
+        assert_eq!(*log.borrow(), vec!["write", "stop"]);
+
+        log.borrow_mut().clear();
+        assert!(send(ServiceControl::Stop));
+        assert_eq!(*log.borrow(), vec!["stop"]);
+
+        log.borrow_mut().clear();
+        assert!(send(ServiceControl::Interrogate));
+        assert!(!send(ServiceControl::Pause));
+        assert!(log.borrow().is_empty());
     }
 
     #[test]
