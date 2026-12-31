@@ -352,6 +352,17 @@ mod tests {
     }
 
     #[test]
+    fn logging_out_without_details_needs_no_internet() {
+        let files = FakeFiles::default();
+        let paths = Paths { account: PathBuf::from("account"), session: PathBuf::from("session") };
+        files.write(&paths.account, r#"{"method":"guest"}"#).unwrap();
+        let offline = FakeDatabase { offline: true, ..FakeDatabase::default() };
+
+        assert_eq!(release_device(&offline, &files, &FakeVault, &paths, &this_pc()), Ok(()));
+        assert!(offline.updates.borrow().is_empty());
+    }
+
+    #[test]
     fn a_later_sign_in_on_the_same_pc_keeps_the_saved_settings() {
         let database = FakeDatabase { stored: json!({ "settings": { "delayTimeOutMs": 9 } }), ..FakeDatabase::default() };
 
