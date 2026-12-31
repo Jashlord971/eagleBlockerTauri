@@ -71,6 +71,11 @@ function describe(note) {
     }
     if (note.action === 'turn_on') return `${who} turned on ${settingNames[note.settingId] || note.settingId}.`;
     if (note.action === 'partner_left') return `${who} is no longer your accountability partner.`;
+    if (note.action === 'not_seen') {
+        return `${who}'s computer has not been seen for 3 days. It may be off or offline, or Eagle Blocker may have been removed.`;
+    }
+    if (note.action === 'seen_again') return `${who}'s computer has been seen again.`;
+    if (note.action === 'app_removed') return `An uninstall of Eagle Blocker was started on ${who}'s computer.`;
     return `Message from ${who}.`;
 }
 

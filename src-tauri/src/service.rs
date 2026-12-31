@@ -13,6 +13,7 @@ use serde_json::{json, Map, Value};
 use crate::firewall_sync::Syncer;
 use crate::guardian;
 use crate::pc_account;
+use crate::uninstall_listing;
 use crate::vpn_adapters::{self, Adapter};
 use windows::core::{HSTRING, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE};
@@ -1001,6 +1002,10 @@ fn watch_app(exe: PathBuf, stop: Arc<AtomicBool>) {
             let preferences = fs::read_to_string(Path::new(TRUSTED_DIR).join(PREFERENCES_FILE)).ok();
             if let Some(Err(e)) = relaunch_if_wanted(&machine, &exe, &mut last_launch, now, preferences.as_deref()) {
                 let _ = fs::write(Path::new(TRUSTED_DIR).join("relaunch-error.txt"), e);
+            }
+            let protection = fs::read_to_string(Path::new(TRUSTED_DIR).join(guardian::STATE_FILE)).ok();
+            if let Err(e) = uninstall_listing::sync(&uninstall_listing::InstalledApps, protection.as_deref()) {
+                let _ = fs::write(Path::new(TRUSTED_DIR).join("listing-error.txt"), e);
             }
             next_check = now + RELAUNCH_EVERY;
         }

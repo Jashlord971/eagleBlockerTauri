@@ -48,6 +48,7 @@ mod protective_service;
 #[cfg(test)]
 mod signed_out_tests;
 mod trusted_clock;
+mod uninstall_listing;
 mod vpn_extensions;
 mod guardian;
 mod guardian_app;
@@ -3952,6 +3953,7 @@ fn run_service_command(argument: &str) -> Option<i32> {
         "--install-service" => env::current_exe().map_err(|e| e.to_string()).and_then(|exe| service::install_service(&exe)),
         "--update-service" => env::current_exe().map_err(|e| e.to_string()).and_then(|exe| service::update_service(&exe)),
         "--remove-service" => service::remove_service().map(|_| service::remove_trusted_data()),
+        "--report-removal" => account::report_removal(),
         _ => return None,
     };
     Some(match outcome {

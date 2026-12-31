@@ -32,7 +32,7 @@ flowchart LR
   "notifications": {
     "<recipientUid>": {
       "<id>": {
-        "fromUid": "", "fromEmail": "", "action": "add_partner | remove_partner | change | partner_left | turn_on",
+        "fromUid": "", "fromEmail": "", "action": "add_partner | remove_partner | change | partner_left | turn_on | not_seen | seen_again | app_removed",
         "isRequest": true, "at": 0, "response": false, "requestId": "",
         "settingId": "", "target": 0, "read": false, "handled": false
       }
@@ -52,6 +52,8 @@ flowchart LR
 - A partner reads `shared` and their own `notifications`, never `users`.
 - Support can put an 8-digit code at `overrideCodes/<uid>`, from the Firebase console. The account holder can use it once to set the delay to 0. They can read and delete it, never create or change it.
 - `shared` is uploaded only while there is a partner.
+- A partner is told once when a signed-in PC has not been seen for 3 days, and again when it returns. A PC that is off or offline looks the same as a removed app. Logging out sends nothing. `presence/{uid}` remembers what was sent; only functions can read or write it.
+- Uninstalling writes `users/{uid}/device/removedAt`, and the partner is told at once.
 - A signed-in PC listens to `users`, `partnerships`, `mentees` and `notifications` for its own uid and syncs on sign-in, app start and every change.
 - Signing in to an account that already exists replaces the settings and lists on the PC with the saved ones, even where they are looser, except that a main protection already on for the PC stays as it is. A new account takes the PC's.
 - Logging out keeps the main protection settings (Protective DNS, Content Protection, Settings and App Protection, screen protection) and clears the lists, other settings, usage and partner details on the PC. The saved account is kept.

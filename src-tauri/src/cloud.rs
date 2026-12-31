@@ -100,6 +100,27 @@ pub fn release_device(
     paths: &Paths,
     device: &Device,
 ) -> Result<(), String> {
+    change_if_held(database, files, vault, paths, device, json!({ "device": null }))
+}
+
+pub fn report_removal(
+    database: &dyn Database,
+    files: &dyn Files,
+    vault: &dyn Vault,
+    paths: &Paths,
+    device: &Device,
+) -> Result<(), String> {
+    change_if_held(database, files, vault, paths, device, json!({ "device/removedAt": server_time() }))
+}
+
+fn change_if_held(
+    database: &dyn Database,
+    files: &dyn Files,
+    vault: &dyn Vault,
+    paths: &Paths,
+    device: &Device,
+    changes: Value,
+) -> Result<(), String> {
     let Some(Account { uid: Some(uid), .. }) = account::load(files, &paths.account) else {
         return Ok(());
     };
@@ -111,7 +132,7 @@ pub fn release_device(
     save_session(files, vault, &paths.session, &session.refresh_token)?;
     let holder = database.get(&format!("users/{uid}/device/id"), &session.id_token)?;
     if holder.as_str() == Some(device.id.as_str()) {
-        database.update(&format!("users/{uid}"), &session.id_token, &json!({ "device": null }))?;
+        database.update(&format!("users/{uid}"), &session.id_token, &changes)?;
     }
     Ok(())
 }
@@ -349,6 +370,19 @@ mod tests {
 
         let offline = FakeDatabase { offline: true, ..FakeDatabase::default() };
         assert!(release_device(&offline, &files, &FakeVault, &paths, &this_pc()).is_err());
+    }
+
+    #[test]
+    fn an_uninstall_is_reported_only_by_the_pc_that_holds_the_account() {
+        let (files, paths) = signed_in_files();
+        let mine = FakeDatabase { stored: json!("this"), ..FakeDatabase::default() };
+        report_removal(&mine, &files, &FakeVault, &paths, &this_pc()).unwrap();
+        assert_eq!(mine.updates.borrow()[0].0, "users/u1");
+        assert_eq!(mine.updates.borrow()[0].1, json!({ "device/removedAt": { ".sv": "timestamp" } }));
+
+        let theirs = FakeDatabase { stored: json!("other"), ..FakeDatabase::default() };
+        report_removal(&theirs, &files, &FakeVault, &paths, &this_pc()).unwrap();
+        assert!(theirs.updates.borrow().is_empty());
     }
 
     #[test]

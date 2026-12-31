@@ -355,6 +355,25 @@ fn clear_and_forget(app_handle: &tauri::AppHandle) -> Result<(), String> {
     cloud::forget(&crate::RealMachine, &paths(app_handle)?)
 }
 
+const APP_FOLDER: &str = "com.eagleblocker.app";
+
+fn files_in(app_data: &std::path::Path) -> (Paths, PathBuf) {
+    let folder = app_data.join(APP_FOLDER);
+    let paths = Paths { account: folder.join(ACCOUNT_FILE), session: folder.join("session.dat") };
+    (paths, folder.join("device.id"))
+}
+
+pub fn report_removal() -> Result<(), String> {
+    let app_data = std::env::var_os("APPDATA").ok_or("no app data folder")?;
+    let (paths, device_path) = files_in(std::path::Path::new(&app_data));
+    let Some(id) = Files::read(&crate::RealMachine, &device_path) else {
+        return Ok(());
+    };
+    let device = Device { id: id.trim().to_string(), name: String::new() };
+    let database = Firebase { api_key: FIREBASE_API_KEY };
+    cloud::report_removal(&database, &crate::RealMachine, &WindowsVault, &paths, &device)
+}
+
 fn release_account(app_handle: &tauri::AppHandle) -> Result<(), String> {
     let database = Firebase { api_key: FIREBASE_API_KEY };
     let paths = paths(app_handle)?;
@@ -523,6 +542,19 @@ mod tests {
 
     #[derive(Default)]
     struct FakeFiles(RefCell<HashMap<PathBuf, String>>);
+
+    #[test]
+    fn the_uninstall_report_reads_the_files_the_app_writes() {
+        let config: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(config["tauri"]["bundle"]["identifier"], json!(APP_FOLDER));
+
+        let (paths, device) = files_in(Path::new("data"));
+
+        let folder = Path::new("data").join(APP_FOLDER);
+        assert_eq!(paths.account, folder.join("account.json"));
+        assert_eq!(paths.session, folder.join("session.dat"));
+        assert_eq!(device, folder.join("device.id"));
+    }
 
     #[test]
     fn a_reinstall_gets_the_same_id_but_another_pc_or_windows_user_does_not() {
