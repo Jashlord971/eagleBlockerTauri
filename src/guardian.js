@@ -155,7 +155,7 @@ async function guardianRun(action) {
         guardianSay('');
         await action();
     } catch (error) {
-        guardianSay(String(error));
+        guardianSay(String(error), true);
     }
 }
 
@@ -273,7 +273,10 @@ function guardianRender(overview) {
         return;
     }
     const screen = guardianScreen(overview);
-    body.appendChild(guardianNotes(screen.notes));
+    const notes = guardianNotes(screen.notes);
+    const { problem, serviceOff } = overview.computer;
+    if (problem && !serviceOff) notes.children[0].className = 'warning';
+    body.appendChild(notes);
     const request = overview.server.request;
     const waiting = guardianWaiting(request);
     if (waiting) {

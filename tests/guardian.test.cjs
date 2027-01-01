@@ -84,10 +84,15 @@ function popup(overview, localStorage = storage()) {
     });
     const ids = {};
     const asked = [];
+    const fail = {};
     const answers = { guardian_switch: true, guardian_local: overview.computer, guardian_overview: overview };
     const page = {
         module: { exports: {} },
-        invoke: async command => { asked.push(command); return answers[command]; },
+        invoke: async command => {
+            asked.push(command);
+            if (command === fail.command) throw 'only from an installed copy';
+            return answers[command];
+        },
         document: { getElementById: id => ids[id] || (ids[id] = node('div')), createElement: node },
         setInterval: () => 1,
         clearInterval() {},
@@ -97,7 +102,7 @@ function popup(overview, localStorage = storage()) {
     ids.guardianModal = node('div');
     ids.guardianModal.hidden = true;
     vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../src/guardian.js'), 'utf8'), page);
-    return { ids, asked, ...page.module.exports };
+    return { ids, asked, fail, ...page.module.exports };
 }
 
 test('an administrator sees the pop-up without waiting for the server', async () => {
@@ -150,7 +155,27 @@ test('the reminder to tick the box is shown in red', async () => {
     assert.equal(shown.ids.guardianMessage.textContent, 'Tick the box first.');
     assert.equal(shown.ids.guardianMessage.className, 'warning');
     assert.ok(!shown.asked.includes('guardian_computer'));
-    assert.match(fs.readFileSync(path.join(__dirname, '../src/index.html'), 'utf8'), /#guardianMessage\.warning \{\s*color: #ff6b6b;/);
+    assert.match(fs.readFileSync(path.join(__dirname, '../src/index.html'), 'utf8'), /#guardianBox \.warning \{\s*color: #ff6b6b;/);
+});
+
+test('an error from a button is shown in red', async () => {
+    const shown = popup({ eligible: true, server: server({ locked: false }), computer: computer({ admin: true }) });
+    await shown.openGuardian();
+    shown.ids.guardianBody.children[1].children[0].checked = true;
+    shown.ids.guardianAgree = shown.ids.guardianBody.children[1].children[0];
+    shown.fail.command = 'guardian_computer';
+    await shown.ids.guardianActions.children[0].listeners.click();
+    assert.equal(shown.ids.guardianMessage.textContent, 'only from an installed copy');
+    assert.equal(shown.ids.guardianMessage.className, 'warning');
+});
+
+test('a problem reading this PC is shown in red, but a stopped service is not an error', async () => {
+    const broken = popup({ eligible: true, server: server({ locked: false }), computer: { problem: 'x', serviceOff: false } });
+    await broken.openGuardian();
+    assert.equal(broken.ids.guardianBody.children[0].children[0].className, 'warning');
+    const off = popup({ eligible: true, server: server({ locked: false }), computer: { problem: 'off', serviceOff: true } });
+    await off.openGuardian();
+    assert.ok(off.ids.guardianBody.children[0].children.every(item => item.className !== 'warning'));
 });
 
 test('what was loaded beforehand is on screen the moment the pop-up opens', async () => {
