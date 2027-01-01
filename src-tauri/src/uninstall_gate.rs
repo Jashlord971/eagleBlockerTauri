@@ -100,6 +100,15 @@ mod tests {
     }
 
     #[test]
+    fn an_update_closes_the_open_app_before_replacing_its_files() {
+        let installer = include_str!("../installer/forget_settings.wxs");
+        let action = installer.lines().find(|line| line.contains(r#"Id="CloseEagleApp""#)).unwrap();
+        assert!(action.contains("taskkill /F /FI &quot;SESSION ne 0&quot; /IM eagleblocker.exe"));
+        assert!(action.contains(r#"Execute="deferred" Impersonate="no" Return="ignore""#));
+        assert!(installer.contains(r#"<Custom Action="CloseEagleApp" After="StopEagleService">NOT (REMOVE="ALL")</Custom>"#));
+    }
+
+    #[test]
     fn no_step_is_placed_before_the_old_version_is_removed() {
         let installer = include_str!("../installer/forget_settings.wxs");
         assert!(!installer.contains(r#"After="InstallInitialize""#));

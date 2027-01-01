@@ -8,6 +8,7 @@
     </DirectoryRef>
     <CustomAction Id="ForgetEagleSettings" Directory="TARGETDIR" ExeCommand="&quot;[SystemFolder]cmd.exe&quot; /c reg delete HKCU\Software\EagleBlocker /f &amp; rmdir /s /q &quot;%APPDATA%\com.eagleblocker.app&quot;" Execute="deferred" Impersonate="yes" Return="ignore" />
     <CustomAction Id="StopEagleService" Directory="TARGETDIR" ExeCommand="&quot;[SystemFolder]cmd.exe&quot; /c sc query EagleBlockerService &gt;nul 2&gt;&amp;1 &amp;&amp; (sc stop EagleBlockerService &amp; ping -n 6 127.0.0.1 &gt;nul)" Execute="deferred" Impersonate="no" Return="ignore" />
+    <CustomAction Id="CloseEagleApp" Directory="TARGETDIR" ExeCommand="&quot;[SystemFolder]cmd.exe&quot; /c taskkill /F /FI &quot;SESSION ne 0&quot; /IM eagleblocker.exe" Execute="deferred" Impersonate="no" Return="ignore" />
     <CustomAction Id="RemoveEagleService" Directory="TARGETDIR" ExeCommand="&quot;[SystemFolder]cmd.exe&quot; /c sc config EagleBlockerService start= disabled &amp; sc stop EagleBlockerService &amp; ping -n 6 127.0.0.1 &gt;nul &amp; taskkill /F /IM eagleblocker.exe &amp; &quot;[SystemFolder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -Command &quot;Get-NetFirewallRule -Group 'EagleBlocker Firewall' -ErrorAction SilentlyContinue | Remove-NetFirewallRule&quot; &amp; schtasks /Delete /TN &quot;Eagle Recurring Start&quot; /F &amp; schtasks /Delete /TN &quot;Eagle Task Schedule&quot; /F &amp; sc delete EagleBlockerService &amp; reg delete HKLM\SYSTEM\CurrentControlSet\Control\SafeBoot\Minimal\EagleBlockerService /f &amp; reg delete HKLM\SYSTEM\CurrentControlSet\Control\SafeBoot\Network\EagleBlockerService /f &amp; rmdir /s /q &quot;%ProgramData%\EagleBlocker&quot;" Execute="deferred" Impersonate="no" Return="ignore" />
     <CustomAction Id="SetUpdateEagleService" Property="EAGLE_SERVICE_EXE" Value="[INSTALLDIR]eagleblocker.exe" />
     <CustomAction Id="UpdateEagleService" Property="EAGLE_SERVICE_EXE" ExeCommand="--update-service" Execute="deferred" Impersonate="no" Return="ignore" />
@@ -21,6 +22,7 @@
       <Custom Action="ReportEagleRemoval" Before="RemoveEagleService">(REMOVE="ALL") AND NOT UPGRADINGPRODUCTCODE</Custom>
       <Custom Action="SetReportEagleRemoval" Before="ReportEagleRemoval">(REMOVE="ALL") AND NOT UPGRADINGPRODUCTCODE</Custom>
       <Custom Action="StopEagleService" After="RemoveExistingProducts">NOT (REMOVE="ALL")</Custom>
+      <Custom Action="CloseEagleApp" After="StopEagleService">NOT (REMOVE="ALL")</Custom>
       <Custom Action="UpdateEagleService" After="InstallFiles">NOT (REMOVE="ALL")</Custom>
       <Custom Action="SetUpdateEagleService" Before="UpdateEagleService">NOT (REMOVE="ALL")</Custom>
       <Custom Action="RemoveEagleService" Before="RemoveFiles">(REMOVE="ALL") AND NOT UPGRADINGPRODUCTCODE</Custom>
