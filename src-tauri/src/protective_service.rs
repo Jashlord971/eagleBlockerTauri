@@ -77,6 +77,61 @@ pub fn needs_overlay(control: &dyn Control, wanted: bool, excused: bool, failure
     *failures >= FAILURES_BEFORE_OVERLAY
 }
 
+const NOTICE_TITLE: &str = "Eagle Blocker protection stopped";
+const NOTICE_DETAIL_LIMIT: usize = 400;
+
+#[derive(Debug, PartialEq)]
+pub enum Response {
+    Cover,
+    Tell,
+    Recover,
+    Nothing,
+}
+
+pub fn without_details(account: Option<&crate::account::Account>) -> bool {
+    account.is_some_and(|account| *account == crate::account::Account::guest())
+}
+
+pub fn response(down: bool, failures: u32, guest: bool, covered: bool, told: bool) -> Response {
+    if down && !guest {
+        Response::Cover
+    } else if down && !told {
+        Response::Tell
+    } else if !down && failures == 0 && (covered || told) {
+        Response::Recover
+    } else {
+        Response::Nothing
+    }
+}
+
+pub fn notice(state: &service::Condition, detail: &str) -> String {
+    let found = match state {
+        service::Condition::Missing => "not installed",
+        service::Condition::Stopped => "stopped",
+        service::Condition::Running => "running",
+    };
+    let detail: String = detail.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(NOTICE_DETAIL_LIMIT).collect();
+    let error = if detail.is_empty() { "Windows gave no further details".to_string() } else { detail };
+    format!(
+        "The background service that guards your protections is not running and could not be started.\n\nService: {} ({found})\nError: {error}",
+        service::SERVICE_NAME
+    )
+}
+
+fn start_error() -> String {
+    let (program, args) = service::start_command();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match crate::run_hidden_output(&program, &args) {
+        Ok(output) => format!("{} {}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)),
+        Err(error) => error.to_string(),
+    }
+}
+
+fn signed_in_without_details(app_handle: &tauri::AppHandle) -> bool {
+    crate::account::paths(app_handle)
+        .is_ok_and(|paths| without_details(crate::account::load(&crate::RealMachine, &paths.account).as_ref()))
+}
+
 pub fn restore_command(state: &service::Condition, exe: &str) -> Option<String> {
     let name = service::SERVICE_NAME;
     match state {
@@ -93,6 +148,7 @@ pub fn watch(app_handle: tauri::AppHandle) {
     }
     thread::spawn(move || {
         let mut failures = 0;
+        let mut told = false;
         loop {
             let preferences = crate::get_preferences_path(&app_handle)
                 .and_then(|path| crate::read_preferences_file(&path))
@@ -104,17 +160,35 @@ pub fn watch(app_handle: tauri::AppHandle) {
             if let Some(path) = grant.as_ref().filter(|_| Windows.running()) {
                 service_parachute::end(&crate::RealMachine, path);
             }
-            if needs_overlay(&Windows, wanted(&preferences), excused, &mut failures) {
-                let shown = app_handle
-                    .get_window(crate::OVERLAY_LABEL)
-                    .is_some_and(|window| window.is_visible().unwrap_or(false));
-                if !DOWN.swap(true, Ordering::SeqCst) || !shown {
-                    let arguments = serde_json::json!({ "displayName": "", "processName": "", "code": OVERLAY_CODE });
-                    let _ = crate::show_overlay(&app_handle, arguments);
+            let down = needs_overlay(&Windows, wanted(&preferences), excused, &mut failures);
+            let guest = down && signed_in_without_details(&app_handle);
+            let covered = DOWN.load(Ordering::SeqCst);
+            match response(down, failures, guest, covered, told) {
+                Response::Cover => {
+                    let shown = app_handle
+                        .get_window(crate::OVERLAY_LABEL)
+                        .is_some_and(|window| window.is_visible().unwrap_or(false));
+                    if !DOWN.swap(true, Ordering::SeqCst) || !shown {
+                        let arguments = serde_json::json!({ "displayName": "", "processName": "", "code": OVERLAY_CODE });
+                        let _ = crate::show_overlay(&app_handle, arguments);
+                    }
                 }
-            } else if failures == 0 && DOWN.swap(false, Ordering::SeqCst) {
-                crate::reload_from_service();
-                crate::close_overlay_window(app_handle.clone());
+                Response::Tell => {
+                    told = true;
+                    if DOWN.swap(false, Ordering::SeqCst) {
+                        crate::close_overlay_window(app_handle.clone());
+                    }
+                    let text = notice(&service::state(), &start_error());
+                    tauri::api::dialog::message(None::<&tauri::Window>, NOTICE_TITLE, text);
+                }
+                Response::Recover => {
+                    told = false;
+                    crate::reload_from_service();
+                    if DOWN.swap(false, Ordering::SeqCst) {
+                        crate::close_overlay_window(app_handle.clone());
+                    }
+                }
+                Response::Nothing => {}
             }
             thread::sleep(CHECK_EVERY);
         }
@@ -186,6 +260,38 @@ mod tests {
 
     fn map(value: Value) -> Map<String, Value> {
         value.as_object().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn a_user_without_details_is_told_once_and_never_covered() {
+        assert_eq!(response(true, 2, true, false, false), Response::Tell);
+        assert_eq!(response(true, 3, true, false, true), Response::Nothing);
+        assert_eq!(response(false, 0, false, false, true), Response::Recover);
+        assert_eq!(response(false, 1, false, false, true), Response::Nothing);
+    }
+
+    #[test]
+    fn a_signed_in_user_is_still_covered_until_the_service_returns() {
+        assert_eq!(response(true, 2, false, false, false), Response::Cover);
+        assert_eq!(response(true, 3, false, true, false), Response::Cover);
+        assert_eq!(response(false, 0, false, true, false), Response::Recover);
+        assert_eq!(response(false, 0, false, false, false), Response::Nothing);
+    }
+
+    #[test]
+    fn only_the_sign_in_without_details_counts() {
+        assert!(without_details(Some(&crate::account::Account::guest())));
+        let google = crate::account::Account { method: "google".to_string(), uid: Some("u1".to_string()), email: None };
+        assert!(!without_details(Some(&google)));
+        assert!(!without_details(None));
+    }
+
+    #[test]
+    fn the_notice_says_what_failed_and_why() {
+        let text = notice(&service::Condition::Stopped, "[SC] StartService FAILED 1058:\r\n\r\nThe service is disabled.");
+        assert!(text.contains("(stopped)"));
+        assert!(text.contains("Error: [SC] StartService FAILED 1058: The service is disabled."));
+        assert!(notice(&service::Condition::Missing, "  ").contains("Windows gave no further details"));
     }
 
     struct Fake {
