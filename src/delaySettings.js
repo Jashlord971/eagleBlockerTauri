@@ -342,8 +342,7 @@ async function initializeChangeApproval(){
     });
 }
 
-async function initializeBlockNewInstallations(){
-    const key = NEW_INSTALLS_KEY;
+async function initializeBlockSwitch(key){
     const toggle = document.getElementById(key);
     if(!toggle){
         return;
@@ -432,7 +431,8 @@ async function init(){
     initializeConfirmButton(confirmBtn);
     window.__TAURI__.event.listen('timer-updated', () => window.location.reload());
     void initializeOverlayTimeout();
-    void initializeBlockNewInstallations();
+    void initializeBlockSwitch(NEW_INSTALLS_KEY);
+    void initializeBlockSwitch(BLOCK_VMS_KEY);
     void initializeChangeApproval();
     void initializeOverlayMessage();
     initializeCancelButton(confirmBtn, progressContainer, delayTimesDialog);

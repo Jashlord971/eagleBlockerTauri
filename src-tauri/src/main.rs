@@ -38,6 +38,7 @@ mod firewall_sync;
 mod change_approval;
 mod installed_apps;
 mod new_installs;
+mod virtual_machines;
 mod overlay_guard;
 mod overlay_message;
 mod override_code;
@@ -61,7 +62,7 @@ mod guardian_windows;
 mod pc_account;
 mod uninstall_gate;
 
-use setting_keys::{signed_out, CONTENT_KEY, DNS_STRICT, LOGOUT_UNLOCKED, NEW_INSTALLS_KEY, OVERLAY_KEY, PROTECTIVE_DNS_KEY, SCREEN_KEY, SERVICE_KEY, SERVICE_UNLOCKED, SIGNED_OUT_KEY, WATCHDOG_KEY};
+use setting_keys::{signed_out, BLOCK_VMS_KEY, CONTENT_KEY,DNS_STRICT, LOGOUT_UNLOCKED, NEW_INSTALLS_KEY, OVERLAY_KEY, PROTECTIVE_DNS_KEY, SCREEN_KEY, SERVICE_KEY, SERVICE_UNLOCKED, SIGNED_OUT_KEY, WATCHDOG_KEY};
 
 use tauri::WindowEvent;
 use std::net::{IpAddr, TcpListener};
@@ -352,7 +353,7 @@ fn apply_preference(preferences: &mut Map<String, Value>, key: &str, value: Valu
 
 fn ui_may_save(current_delay: u64, key: &str, value: &Value) -> bool {
     match key {
-        PROTECTIVE_DNS_KEY | CONTENT_KEY | OVERLAY_KEY | new_installs::SWITCH | WATCHDOG_KEY | SCREEN_KEY => {
+        PROTECTIVE_DNS_KEY | CONTENT_KEY | OVERLAY_KEY | new_installs::SWITCH | BLOCK_VMS_KEY | WATCHDOG_KEY | SCREEN_KEY => {
             *value == Value::Bool(true)
         }
         DELAY_SETTINGS => value.as_u64().is_some_and(|delay| delay > current_delay),
@@ -377,7 +378,12 @@ fn save_preference(key: String, value: serde_json::Value, app_handle: tauri::App
     if key == SCREEN_KEY {
         require_protective_service(&app_handle)?;
     }
-    store_preference(key, value, app_handle)
+    let blocks_vms = key == BLOCK_VMS_KEY;
+    store_preference(key, value, app_handle.clone())?;
+    if blocks_vms {
+        turn_on_settings_and_app_protection(app_handle)?;
+    }
+    Ok(())
 }
 
 fn store_preference(key: String, value: serde_json::Value, app_handle: tauri::AppHandle) -> Result<(), String> {
@@ -1482,6 +1488,18 @@ fn save_app_usage(app_handle: &tauri::AppHandle, usage: &Map<String, Value>) {
     }
 }
 
+fn flag_virtual_machines(app_handle: &tauri::AppHandle, running: &HashSet<String>) -> bool {
+    let Some((display, process)) = virtual_machines::find(running) else { return false };
+    println!("flag path: virtual-machine (display='{}', process='{}')", display, process);
+    let arguments = serde_json::json!({
+        "displayName": display,
+        "processName": process,
+        "code" : "virtual-machine"
+    });
+    let _ = show_overlay(app_handle, arguments);
+    true
+}
+
 fn flag_bypass_tools(app_clone: tauri::AppHandle, running: HashSet<String>) -> Result<bool, String> {
     if let Some((display_name, process_name)) = bypass_tools::find_bypass_tool(&running) {
         println!(
@@ -1841,7 +1859,7 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
         return Ok(true);
     }
 
-    if !tamper_is_on && !content_is_on && !requires_supported_browser(&prefs) {
+    if !tamper_is_on && !content_is_on && !requires_supported_browser(&prefs) && !enforced(&prefs, BLOCK_VMS_KEY) {
         println!("turn_on_settings_and_app_protection: exiting because nothing needs checking");
         return Ok(false);
     }
@@ -1866,7 +1884,8 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
         let mut block_unsupported_browsers = false;
         let mut tamper_on = tamper_is_on;
         let mut content_on = content_is_on;
-        let mut protection_on = tamper_is_on || content_is_on;
+        let mut vms_blocked = enforced(&prefs, BLOCK_VMS_KEY);
+        let mut protection_on = tamper_is_on || content_is_on || vms_blocked;
         let mut usage_tracker = get_app_file_path(&app_clone, "appUsage.json")
             .and_then(|path| read_json_map(&path))
             .map(|saved| app_rules::Tracker::new(app_rules::Usage::from_map(&saved)))
@@ -1895,7 +1914,8 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
                 block_unsupported_browsers = requires_supported_browser(&prefs);
                 tamper_on = tamper_protection_on(&prefs);
                 content_on = content_protection_on(&prefs);
-                protection_on = tamper_on || content_on;
+                vms_blocked = enforced(&prefs, BLOCK_VMS_KEY);
+                protection_on = tamper_on || content_on || vms_blocked;
                 last_dns_pref_refresh = std::time::Instant::now();
             }
 
@@ -1958,6 +1978,10 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
 
                 if !has_flagged && content_on {
                     has_flagged = flag_blocked_apps(app_clone.clone(), running_snapshot.clone()).unwrap_or(false);
+                }
+
+                if !has_flagged && vms_blocked {
+                    has_flagged = flag_virtual_machines(&app_clone, &running_snapshot);
                 }
 
                 if !has_flagged && content_on {
@@ -2607,7 +2631,9 @@ fn pinned_flag_still_offending(
     vpn_up: impl Fn() -> bool,
 ) -> Option<bool> {
     match code {
-        "protected-system-app" | "blocked-app" | "vpn-or-tor-app" => Some(process_matches_running(process, running)),
+        "protected-system-app" | "blocked-app" | "vpn-or-tor-app" | "virtual-machine" => {
+            Some(process_matches_running(process, running))
+        }
         "system-proxy" => Some(proxy_on()),
         "vpn-adapter" => Some(vpn_up()),
         _ => None,
@@ -2752,6 +2778,7 @@ fn may_turn_off_at_once(setting_id: &str, delay: u64) -> bool {
         SCREEN_KEY,
         OVERLAY_KEY,
         new_installs::SWITCH,
+        BLOCK_VMS_KEY,
         SERVICE_KEY,
     ];
     delay == 0 && switches.contains(&setting_id)
@@ -4992,7 +5019,7 @@ mod tests {
 
     #[test]
     fn switches_turn_off_with_no_dialog_only_at_zero_delay() {
-        for switch in [PROTECTIVE_DNS_KEY, CONTENT_KEY, WATCHDOG_KEY, SCREEN_KEY, OVERLAY_KEY, new_installs::SWITCH] {
+        for switch in [PROTECTIVE_DNS_KEY, CONTENT_KEY, WATCHDOG_KEY, SCREEN_KEY, OVERLAY_KEY, new_installs::SWITCH, BLOCK_VMS_KEY] {
             assert!(may_turn_off_at_once(switch, 0), "{switch}");
             assert!(!may_turn_off_at_once(switch, 1), "{switch}");
             assert!(actions::of(switch, None).is_some(), "{switch}");
@@ -5151,7 +5178,7 @@ mod tests {
     #[test]
     fn a_program_flag_holds_while_its_program_runs() {
         let running = names(&["explorer.exe", "openvpn-gui.exe"]);
-        for code in ["protected-system-app", "blocked-app", "vpn-or-tor-app"] {
+        for code in ["protected-system-app", "blocked-app", "vpn-or-tor-app", "virtual-machine"] {
             assert_eq!(pinned_flag_still_offending(code, "openvpn-gui.exe", &running, || false, || false), Some(true));
             assert_eq!(pinned_flag_still_offending(code, "OpenVPN-GUI", &running, || false, || false), Some(true));
             assert_eq!(pinned_flag_still_offending(code, "psiphon3.exe", &running, || false, || false), Some(false));

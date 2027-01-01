@@ -5,3 +5,4 @@ const OVERLAY_KEY = 'overlayRestrictedContent';
 const WATCHDOG_KEY = 'watchdogService';
 const SCREEN_KEY = 'screenCaptureProtection';
 const NEW_INSTALLS_KEY = 'blockNewInstallations';
+const BLOCK_VMS_KEY = 'blockVirtualMachines';

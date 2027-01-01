@@ -232,6 +232,17 @@
 </div>
 
 <div class="modal-content">
+    <div class="switch-row">
+        <h2>Block virtual machines</h2>
+        <label class="switch">
+            <input type="checkbox" id="blockVirtualMachines">
+            <span class="slider"></span>
+        </label>
+    </div>
+    <p>VirtualBox, VMware, Hyper-V windows, Windows Sandbox and QEMU are overlaid until you close them. Browsing inside a virtual machine can get past your protection. Turning this off goes through the delay, or your accountability partner.</p>
+</div>
+
+<div class="modal-content">
     <h2>Overlay message</h2>
     <p>The message shown on the warning overlay. Up to 250 characters. It has to be clean: clearly vulgar language is not accepted.</p>
     <textarea id="overlayMessage" maxlength="250" rows="3" style="width: 100%; box-sizing: border-box;"></textarea>
