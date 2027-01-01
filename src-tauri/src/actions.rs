@@ -4,9 +4,10 @@ use crate::{accountability, app_rules, approval, change_approval, overlay_guard,
 
 const OVERLAY_SWITCH: &str = crate::OVERLAY_KEY;
 
-const PLAIN_SWITCHES: [(&str, &str); 2] = [
+const PLAIN_SWITCHES: [(&str, &str); 3] = [
     (OVERLAY_SWITCH, "turn off the restricted content overlay"),
     (crate::new_installs::SWITCH, "turn off blocking of new installations"),
+    (crate::BLOCK_VMS_KEY, "turn off blocking of virtual machines"),
 ];
 
 const SWITCHES: [(&str, &str, &str); 6] = [
@@ -223,6 +224,7 @@ mod tests {
             (crate::SCREEN_KEY, None, "turn off screen protection", 1),
             (crate::OVERLAY_KEY, None, "turn off the restricted content overlay", 1),
             (crate::NEW_INSTALLS_KEY, None, "turn off blocking of new installations", 1),
+            (crate::BLOCK_VMS_KEY, None, "turn off blocking of virtual machines", 1),
             ("changeApproval", Some(1), "change how changes are approved to the time delay", 1),
             ("changeApproval", Some(0), "change how changes are approved to asking you every time", 1),
             ("allowedForUnblockWebsites-->a.com", None, "unblock the website a.com", 1),

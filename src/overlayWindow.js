@@ -264,6 +264,11 @@ function setUpAppInfo(){
                 "We detected a VPN or Tor program running: " + (friendlyAppName || exactProcessName) + ". " +
                 "Please close it to allow this overlay to close automatically.";
     }
+    else if(code === "virtual-machine"){
+        paragraph.textContent =
+                "Virtual machines are blocked in your settings, and one is open: " + (exactDisplayName || exactProcessName) + ". " +
+                "Close it to allow this overlay to close automatically.";
+    }
     else if(code === "service-down"){
         paragraph.textContent =
                 "The Eagle Blocker Protective Service has stopped and could not be started again. " +
