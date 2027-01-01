@@ -1071,11 +1071,17 @@ fn dns_goes_with_content(prefs: &Map<String, Value>) -> bool {
     dns_is_on(prefs) && prefs.get(DNS_UNLOCKED).and_then(Value::as_bool).unwrap_or(false)
 }
 
-async fn remove_dns(app_handle: tauri::AppHandle) -> Result<(), String> {
+async fn release_system_dns(app_handle: tauri::AppHandle) -> Result<(), String> {
     admin::run(admin::Task::DnsOff, &app_handle).await?;
 
     dns_runtime::stop();
     dns_cache_set(false);
+    Ok(())
+}
+
+async fn remove_dns(app_handle: tauri::AppHandle) -> Result<(), String> {
+    release_system_dns(app_handle.clone()).await?;
+
     store_preference(PROTECTIVE_DNS_KEY.to_string(), Value::Bool(false), app_handle.clone())?;
     store_preference(DNS_UNLOCKED.to_string(), Value::Bool(false), app_handle.clone())?;
     store_preference(DNS_STRICT.to_string(), Value::Bool(false), app_handle)

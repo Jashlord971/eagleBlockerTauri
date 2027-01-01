@@ -49,6 +49,8 @@ pub trait Device {
     fn write_blocks(&self, blocks: &Map<String, Value>) -> Result<(), String>;
     fn turn_on(&self, protection: Protection, strict_dns: bool) -> Result<(), String>;
     fn remove(&self, file: &str) -> Result<(), String>;
+    fn release_dns(&self) -> Result<(), String>;
+    fn restore_dns(&self, strict_dns: bool);
     fn stop_blocking(&self);
     fn start_blocking(&self);
 }
@@ -81,6 +83,12 @@ pub fn sign_out(device: &dyn Device) -> Result<(), String> {
     set(device, &[(crate::SIGNED_OUT_KEY, json!(true))])?;
     device.stop_blocking();
     replace_blocks(device, &Map::new())?;
+    if on(&device.preferences()?, crate::PROTECTIVE_DNS_KEY) {
+        set(device, &[(crate::DNS_UNLOCKED, json!(true))])?;
+        if let Err(e) = device.release_dns() {
+            eprintln!("logout: could not put the DNS back to automatic: {e}");
+        }
+    }
     let mut kept = device.preferences()?;
     kept.retain(|key, _| KEPT_AT_SIGN_OUT.contains(&key.as_str()));
     device.write_preferences(&kept)?;
@@ -92,7 +100,11 @@ pub fn sign_out(device: &dyn Device) -> Result<(), String> {
 }
 
 pub fn resume(device: &dyn Device) -> Result<(), String> {
+    let before = device.preferences()?;
     set(device, &[(crate::SIGNED_OUT_KEY, json!(false)), (crate::LOGOUT_UNLOCKED, json!(false))])?;
+    if crate::signed_out(&before) && on(&before, crate::PROTECTIVE_DNS_KEY) {
+        device.restore_dns(before.get(crate::DNS_STRICT).and_then(Value::as_bool).unwrap_or(true));
+    }
     device.start_blocking();
     Ok(())
 }
@@ -188,6 +200,19 @@ impl Device for RealDevice {
         }
     }
 
+    fn release_dns(&self) -> Result<(), String> {
+        tauri::async_runtime::block_on(crate::release_system_dns(self.app_handle.clone()))
+    }
+
+    fn restore_dns(&self, strict_dns: bool) {
+        let device = RealDevice { app_handle: self.app_handle.clone() };
+        std::thread::spawn(move || {
+            if let Err(e) = device.turn_on(Protection::Dns, strict_dns) {
+                eprintln!("sign in: could not turn the protective DNS back on: {e}");
+            }
+        });
+    }
+
     fn stop_blocking(&self) {
         crate::stop_settings_protection_worker();
         crate::stop_vpn_detector_worker();
@@ -213,6 +238,7 @@ mod tests {
         preferences: RefCell<Map<String, Value>>,
         blocks: RefCell<Map<String, Value>>,
         calls: RefCell<Vec<String>>,
+        dns_fails: bool,
     }
 
     fn map(value: Value) -> Map<String, Value> {
@@ -257,6 +283,21 @@ mod tests {
             Ok(())
         }
 
+        fn release_dns(&self) -> Result<(), String> {
+            let preferences = self.preferences.borrow();
+            let ready = crate::signed_out(&preferences) && on(&preferences, crate::DNS_UNLOCKED);
+            self.calls.borrow_mut().push(format!("release dns {ready}"));
+            if self.dns_fails {
+                Err("declined".to_string())
+            } else {
+                Ok(())
+            }
+        }
+
+        fn restore_dns(&self, strict_dns: bool) {
+            self.calls.borrow_mut().push(format!("restore dns {strict_dns}"));
+        }
+
         fn stop_blocking(&self) {}
 
         fn start_blocking(&self) {}
@@ -289,8 +330,45 @@ mod tests {
         assert!(device.blocks.borrow().is_empty());
         assert_eq!(
             *device.calls.borrow(),
-            ["remove appUsage.json", "remove accountability.json", "remove live_sync.json", "remove overview_cache.json"]
+            ["release dns true", "remove appUsage.json", "remove accountability.json", "remove live_sync.json", "remove overview_cache.json"]
         );
+    }
+
+    #[test]
+    fn logging_out_without_protective_dns_leaves_the_dns_alone() {
+        let device = protected();
+        device.preferences.borrow_mut().remove(crate::PROTECTIVE_DNS_KEY);
+        sign_out(&device).unwrap();
+        assert!(!device.calls.borrow().iter().any(|call| call.contains("dns")));
+    }
+
+    #[test]
+    fn a_dns_that_cannot_be_released_does_not_stop_the_logout() {
+        let device = FakeDevice { dns_fails: true, ..protected() };
+        sign_out(&device).unwrap();
+        assert!(crate::signed_out(&device.preferences.borrow()));
+        assert!(!device.preferences.borrow().contains_key(crate::DNS_UNLOCKED));
+        assert!(device.calls.borrow().contains(&"remove overview_cache.json".to_string()));
+    }
+
+    #[test]
+    fn signing_in_again_turns_the_protective_dns_back_on_at_the_same_level() {
+        let device = protected();
+        device.preferences.borrow_mut().insert(crate::DNS_STRICT.to_string(), json!(false));
+        sign_out(&device).unwrap();
+        device.calls.borrow_mut().clear();
+        resume(&device).unwrap();
+        resume(&device).unwrap();
+        assert_eq!(*device.calls.borrow(), ["restore dns false"]);
+    }
+
+    #[test]
+    fn signing_in_without_protective_dns_does_not_turn_it_on() {
+        let device = protected();
+        device.preferences.borrow_mut().remove(crate::PROTECTIVE_DNS_KEY);
+        sign_out(&device).unwrap();
+        resume(&device).unwrap();
+        assert!(!device.calls.borrow().iter().any(|call| call.contains("dns")));
     }
 
     #[test]
