@@ -4181,6 +4181,7 @@ fn main() {
             accountability::cancel_request,
             account_deletion::delete_account,
             guardian_app::guardian_switch,
+            guardian_app::guardian_local,
             guardian_app::guardian_overview,
             guardian_app::guardian_server,
             guardian_app::guardian_computer,

@@ -74,9 +74,11 @@ function popup(overview) {
         addEventListener(type, listener) { this.listeners[type] = listener; },
     });
     const ids = {};
+    const asked = [];
+    const answers = { guardian_switch: true, guardian_local: overview.computer, guardian_overview: overview };
     const page = {
         module: { exports: {} },
-        invoke: async command => (command === 'guardian_switch' ? true : overview),
+        invoke: async command => { asked.push(command); return answers[command]; },
         document: { getElementById: id => ids[id] || (ids[id] = node('div')), createElement: node },
         setInterval: () => 1,
         clearInterval() {},
@@ -85,8 +87,22 @@ function popup(overview) {
     ids.guardianModal = node('div');
     ids.guardianModal.hidden = true;
     vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../src/guardian.js'), 'utf8'), page);
-    return { ids, ...page.module.exports };
+    return { ids, asked, ...page.module.exports };
 }
+
+test('an administrator sees the pop-up without waiting for the server', async () => {
+    const shown = popup({ eligible: true, server: server({ locked: false }), computer: computer({ admin: true }) });
+    await shown.openGuardian();
+    assert.deepEqual(shown.asked, ['guardian_local']);
+    assert.equal(shown.ids.guardianActions.children.length, 1);
+});
+
+test('a locked account still asks the server which buttons to offer', async () => {
+    const shown = popup({ eligible: true, server: server(), computer: computer() });
+    await shown.openGuardian();
+    assert.deepEqual(shown.asked, ['guardian_local', 'guardian_overview']);
+    assert.equal(shown.ids.guardianActions.children.length, 1);
+});
 
 test('the pop-up lists its notes as bullet points', async () => {
     const shown = popup({ eligible: true, server: server({ locked: false }), computer: computer({ admin: true }) });

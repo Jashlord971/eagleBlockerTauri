@@ -88,6 +88,21 @@ pub async fn guardian_switch(app_handle: tauri::AppHandle) -> Result<Option<bool
     in_background(|| Ok(Some(switched_on(ask_service("status", ""))))).await
 }
 
+fn computer_status(asked: Result<Value, String>) -> Value {
+    match asked {
+        Ok(found) => found,
+        Err(problem) => json!({ "serviceOff": problem == SERVICE_OFF, "problem": problem }),
+    }
+}
+
+#[tauri::command]
+pub async fn guardian_local(app_handle: tauri::AppHandle) -> Result<Option<Value>, String> {
+    if !signed_in_with_google(&app_handle)? {
+        return Ok(None);
+    }
+    in_background(|| Ok(Some(computer_status(ask_service("status", ""))))).await
+}
+
 #[tauri::command]
 pub async fn guardian_overview(app_handle: tauri::AppHandle) -> Result<Value, String> {
     if !signed_in_with_google(&app_handle)? {
@@ -95,10 +110,7 @@ pub async fn guardian_overview(app_handle: tauri::AppHandle) -> Result<Value, St
     }
     in_background(move || {
         let server = Function { id_token: token(&app_handle)? }.call(server_request("status", None)?)?;
-        let computer = match ask_service("status", "") {
-            Ok(found) => found,
-            Err(problem) => json!({ "serviceOff": problem == SERVICE_OFF, "problem": problem }),
-        };
+        let computer = computer_status(ask_service("status", ""));
         Ok(json!({ "eligible": true, "server": server, "computer": computer }))
     })
     .await
@@ -176,6 +188,13 @@ mod tests {
         asked = 0;
         wait_until_answering(|| { asked += 1; false }, 5, Duration::ZERO);
         assert_eq!(asked, 5);
+    }
+
+    #[test]
+    fn a_stopped_service_is_told_apart_from_other_problems() {
+        assert_eq!(computer_status(Ok(json!({ "admin": true }))), json!({ "admin": true }));
+        assert_eq!(computer_status(Err(SERVICE_OFF.to_string()))["serviceOff"], json!(true));
+        assert_eq!(computer_status(Err("x".to_string())), json!({ "serviceOff": false, "problem": "x" }));
     }
 
     #[test]

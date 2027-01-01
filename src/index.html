@@ -186,20 +186,20 @@
         }
 
         #guardianBox {
-            background: white;
-            color: #222;
-            border-radius: 10px;
-            padding: 20px 24px;
-            width: 480px;
-            max-width: 90vw;
+            background: #0047AB;
+            color: white;
+            border-radius: 8px;
+            box-shadow: 0 4px 8px rgba(0, 0, 0, 0.2);
+            padding: 20px;
+            width: 400px;
+            max-width: 90%;
             max-height: 90vh;
             overflow-y: auto;
         }
 
         #guardianBox h2 {
-            margin: 0 0 12px;
-            font-size: 19px;
-            color: #0047AB;
+            margin: 0;
+            font-size: 20px;
         }
 
         #guardianBox ul {
@@ -216,23 +216,34 @@
             display: none;
         }
 
-        #guardianBox button {
-            margin: 10px 8px 0 0;
-            padding: 6px 14px;
-            border: none;
-            border-radius: 4px;
-            background: #0047AB;
-            color: white;
-            cursor: pointer;
+        .guardian-buttons {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: flex-end;
+            gap: 10px;
+            margin-top: 20px;
         }
 
-        #guardianBox button.danger {
-            background: #c0392b;
+        #guardianActions {
+            display: contents;
+        }
+
+        #guardianBox button {
+            padding: 8px 16px;
+            font-size: 14px;
+            font-weight: bold;
+            border: none;
+            border-radius: 4px;
+            background: white;
+            color: #0047AB;
+            cursor: pointer;
         }
 
         #guardianBox button:disabled {
             opacity: 0.6;
-            cursor: default;
+            cursor: not-allowed;
+            background: #cccccc;
+            color: #666666;
         }
     </style>
 </head>
@@ -317,7 +328,10 @@
         <div id="guardianBody"></div>
         <ul id="guardianPasswords"></ul>
         <p id="guardianMessage"></p>
-        <button type="button" id="guardianClose">Close</button>
+        <div class="guardian-buttons">
+            <span id="guardianActions"></span>
+            <button type="button" id="guardianClose">Close</button>
+        </div>
     </div>
 </div>
 

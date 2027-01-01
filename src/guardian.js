@@ -93,6 +93,7 @@ async function turnOnGuardian() {
     if (!signOutInMs) return true;
     const body = guardianById('guardianBody');
     body.textContent = '';
+    guardianById('guardianActions').textContent = '';
     const notice = guardianElement('p', '');
     body.appendChild(notice);
     guardianTick(signOutInMs, left => {
@@ -144,6 +145,7 @@ function guardianIsOpen() {
 function guardianClear() {
     clearInterval(guardianTimer);
     guardianById('guardianBody').textContent = '';
+    guardianById('guardianActions').textContent = '';
     guardianById('guardianPasswords').textContent = '';
 }
 
@@ -167,7 +169,7 @@ async function closeGuardian() {
 
 function guardianActionButton(name) {
     const [label, action] = guardianButtons[name];
-    const node = guardianElement('button', label, name === 'setup' || name === 'restore' ? 'danger' : undefined);
+    const node = guardianElement('button', label);
     node.addEventListener('click', async () => {
         node.disabled = true;
         await guardianRun(async () => {
@@ -185,21 +187,43 @@ function guardianActionButton(name) {
     return node;
 }
 
+function guardianNotes(notes) {
+    const list = guardianElement('ul', '');
+    notes.forEach(note => list.appendChild(guardianElement('li', note)));
+    return list;
+}
+
 async function loadGuardian() {
     clearInterval(guardianTimer);
+    const computer = await invoke('guardian_local');
+    if (!guardianIsOpen()) return;
+    if (computer && !computer.problem) {
+        const early = { server: { request: null }, computer };
+        if (computer.admin) {
+            guardianRender({ eligible: true, ...early });
+            return;
+        }
+        const body = guardianById('guardianBody');
+        body.textContent = '';
+        body.appendChild(guardianNotes(guardianScreen(early).notes));
+    }
     const overview = await invoke('guardian_overview');
     if (!guardianIsOpen()) return;
+    guardianRender(overview);
+}
+
+function guardianRender(overview) {
     const body = guardianById('guardianBody');
+    const actions = guardianById('guardianActions');
     body.textContent = '';
+    actions.textContent = '';
     guardianById('guardianPasswords').textContent = '';
     if (!overview.eligible) {
         body.appendChild(guardianElement('p', 'Sign in with Google to use this.'));
         return;
     }
     const screen = guardianScreen(overview);
-    const list = guardianElement('ul', '');
-    screen.notes.forEach(note => list.appendChild(guardianElement('li', note)));
-    body.appendChild(list);
+    body.appendChild(guardianNotes(screen.notes));
     const request = overview.server.request;
     const waiting = guardianWaiting(request);
     if (waiting) {
@@ -219,9 +243,8 @@ async function loadGuardian() {
         box.style.width = 'auto';
         label.prepend(box);
         body.appendChild(label);
-        body.appendChild(document.createElement('br'));
     }
-    screen.actions.forEach(name => body.appendChild(guardianActionButton(name)));
+    screen.actions.forEach(name => actions.appendChild(guardianActionButton(name)));
 }
 
 if (typeof module !== 'undefined') {
