@@ -85,7 +85,24 @@ mod tests {
         assert!(action.contains(r#"ExeCommand="--check-uninstall""#));
         assert!(action.contains(r#"Return="check""#));
         assert!(installer.contains(
-            r#"<Custom Action="CheckEagleUninstall" After="InstallInitialize">(REMOVE="ALL") AND NOT UPGRADINGPRODUCTCODE</Custom>"#
+            r#"<Custom Action="CheckEagleUninstall" After="RemoveExistingProducts">(REMOVE="ALL") AND NOT UPGRADINGPRODUCTCODE</Custom>"#
         ));
+    }
+
+    #[test]
+    fn the_service_cannot_be_restarted_while_it_is_being_removed() {
+        let installer = include_str!("../installer/forget_settings.wxs");
+        let action = installer.lines().find(|line| line.contains(r#"Id="RemoveEagleService""#)).unwrap();
+        let at = |step: &str| action.find(step).unwrap_or_else(|| panic!("{step}"));
+        assert!(at("sc config EagleBlockerService start= disabled") < at("sc stop EagleBlockerService"));
+        assert!(at("sc stop EagleBlockerService") < at("taskkill /F /IM eagleblocker.exe"));
+        assert!(at("taskkill /F /IM eagleblocker.exe") < at("sc delete EagleBlockerService"));
+    }
+
+    #[test]
+    fn no_step_is_placed_before_the_old_version_is_removed() {
+        let installer = include_str!("../installer/forget_settings.wxs");
+        assert!(!installer.contains(r#"After="InstallInitialize""#));
+        assert!(!installer.contains(r#"Before="RemoveExistingProducts""#));
     }
 }
