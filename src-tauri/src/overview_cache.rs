@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use serde_json::{json, Value};
 
 use crate::account::Files;
-use crate::cloud::{Database, Session};
+use crate::firebase_ops::{Database, Session};
 
 pub const FILE: &str = "overview_cache.json";
 pub const ROOTS: [&str; 3] = ["partnerships", "mentees", "notifications"];

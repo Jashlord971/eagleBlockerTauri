@@ -12,7 +12,7 @@ mod site_rules;
 #[allow(dead_code)]
 mod block_page;
 mod bundled_lists;
-mod cloud;
+mod firebase_ops;
 mod live_sync;
 mod account_data;
 mod partner_edits;

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use serde_json::{json, Value};
 
 use crate::account::Files;
-use crate::cloud::Database;
+use crate::firebase_ops::Database;
 
 pub const STATE_FILE: &str = "overrideAttempts.json";
 const CODES: &str = "overrideCodes";
@@ -75,7 +75,7 @@ pub fn redeem_from(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cloud::Session;
+    use crate::firebase_ops::Session;
     use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
 

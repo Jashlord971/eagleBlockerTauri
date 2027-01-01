@@ -10,7 +10,7 @@ use serde_json::{json, Map, Value};
 use tauri::Manager;
 
 use crate::account::{self, Files};
-use crate::cloud::{self, Database, Firebase, Vault, WindowsVault};
+use crate::firebase_ops::{self, Database, Firebase, Vault, WindowsVault};
 use crate::{overlay_guard, overview_cache, service, site_rules};
 
 const DATABASE_URL: &str = "https://eagleblocker-for-pc-default-rtdb.firebaseio.com";
@@ -503,7 +503,7 @@ fn id_token(app_handle: &tauri::AppHandle) -> Result<String, String> {
     let protected = Files::read(&files, &paths.session).ok_or("no saved session")?;
     let database = Firebase { api_key: account::FIREBASE_API_KEY };
     let session = database.refresh(&WindowsVault.reveal(&protected)?)?;
-    cloud::save_session(&files, &WindowsVault, &paths.session, &session.refresh_token)?;
+    firebase_ops::save_session(&files, &WindowsVault, &paths.session, &session.refresh_token)?;
     Ok(session.id_token)
 }
 
@@ -531,7 +531,7 @@ fn follow(app_handle: tauri::AppHandle, signal: Arc<Signal>, generation: u64, ro
     while alive() {
         let mut heard = false;
         let end = match id_token(&app_handle) {
-            Err(e) if e == cloud::SIGN_IN_ENDED => {
+            Err(e) if e == firebase_ops::SIGN_IN_ENDED => {
                 signal.with(|pending| pending.mark(Instant::now()));
                 End::Refused
             }
@@ -637,7 +637,7 @@ pub fn start(app_handle: tauri::AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cloud::Session;
+    use crate::firebase_ops::Session;
     use std::cell::RefCell;
 
     #[derive(Default)]

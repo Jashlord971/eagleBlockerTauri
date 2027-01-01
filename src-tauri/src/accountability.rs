@@ -14,7 +14,7 @@ use crate::approval;
 use crate::installed_apps::InstalledApp;
 use crate::overview_cache;
 use crate::partner_edits::{self, Edit, Failure};
-use crate::cloud::{self, Database, Firebase, Paths, Vault, WindowsVault};
+use crate::firebase_ops::{self, Database, Firebase, Paths, Vault, WindowsVault};
 
 const ADD_PARTNER: &str = "add_partner";
 const REMOVE_PARTNER: &str = "remove_partner";
@@ -586,7 +586,7 @@ fn open(database: &dyn Database, files: &dyn Files, vault: &dyn Vault, paths: &P
     };
     let protected = files.read(&paths.session).ok_or("Sign in with Google again to use accountability")?;
     let session = database.refresh(&vault.reveal(&protected)?)?;
-    cloud::save_session(files, vault, &paths.session, &session.refresh_token)?;
+    firebase_ops::save_session(files, vault, &paths.session, &session.refresh_token)?;
     Ok(Me { uid, email, token: session.id_token })
 }
 
@@ -866,7 +866,7 @@ pub async fn stop_mentoring(app_handle: tauri::AppHandle, uid: String) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cloud::Session;
+    use crate::firebase_ops::Session;
     use std::cell::RefCell;
 
     #[derive(Default)]

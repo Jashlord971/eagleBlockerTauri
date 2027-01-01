@@ -5,7 +5,7 @@ use base64::Engine;
 use serde_json::{json, Map, Value};
 
 use crate::accountability::{self, Me, State};
-use crate::cloud::{Database, Session};
+use crate::firebase_ops::{Database, Session};
 use crate::installed_apps::InstalledApp;
 use crate::partner_edits::{self, tests::FakeTarget, Edit};
 

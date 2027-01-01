@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClassNameW, GetWin
 
 use crate::account_data;
 use crate::approval;
-use crate::cloud::{self, Database,Device, Firebase, Paths, Session, Vault, WindowsVault};
+use crate::firebase_ops::{self, Database,Device, Firebase, Paths, Session, Vault, WindowsVault};
 
 const AUTHORIZE_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -144,10 +144,10 @@ fn finish_sign_in(
     adopt: &dyn Fn(&serde_json::Value) -> Result<(), String>,
 ) -> Result<(), String> {
     let token = &signed_in.session.id_token;
-    if cloud::record_sign_in(database, &signed_in.uid, token, &signed_in.email, device)? {
+    if firebase_ops::record_sign_in(database, &signed_in.uid, token, &signed_in.email, device)? {
         adopt(&database.get(&format!("users/{}", signed_in.uid), token)?)?;
     }
-    cloud::save_session(files, vault, &paths.session, &signed_in.session.refresh_token)?;
+    firebase_ops::save_session(files, vault, &paths.session, &signed_in.session.refresh_token)?;
     save(files, &paths.account, &signed_in.account)
 }
 
@@ -352,7 +352,7 @@ fn clear_and_forget(app_handle: &tauri::AppHandle) -> Result<(), String> {
     release_account(app_handle)?;
     account_data::sign_out(&account_data::RealDevice { app_handle: app_handle.clone() })?;
     let _guard = crate::accountability::lock()?;
-    cloud::forget(&crate::RealMachine, &paths(app_handle)?)
+    firebase_ops::forget(&crate::RealMachine, &paths(app_handle)?)
 }
 
 const APP_FOLDER: &str = "com.eagleblocker.app";
@@ -371,7 +371,7 @@ pub fn report_removal() -> Result<(), String> {
     };
     let device = Device { id: id.trim().to_string(), name: String::new() };
     let database = Firebase { api_key: FIREBASE_API_KEY };
-    cloud::report_removal(&database, &crate::RealMachine, &WindowsVault, &paths, &device)
+    firebase_ops::report_removal(&database, &crate::RealMachine, &WindowsVault, &paths, &device)
 }
 
 fn release_account(app_handle: &tauri::AppHandle) -> Result<(), String> {
@@ -379,7 +379,7 @@ fn release_account(app_handle: &tauri::AppHandle) -> Result<(), String> {
     let paths = paths(app_handle)?;
     let device = this_device(app_handle)?;
     let _guard = crate::accountability::lock()?;
-    cloud::release_device(&database, &crate::RealMachine, &WindowsVault, &paths, &device)
+    firebase_ops::release_device(&database, &crate::RealMachine, &WindowsVault, &paths, &device)
         .map_err(|e| format!("Could not log out, check your internet connection and try again ({e})"))
 }
 
@@ -472,7 +472,7 @@ pub fn paths(app_handle: &tauri::AppHandle) -> Result<Paths, String> {
 fn this_device(app_handle: &tauri::AppHandle) -> Result<Device, String> {
     let path = crate::get_app_file_path(app_handle, "device.id")?;
     let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".to_string());
-    cloud::device(&crate::RealMachine, &path, name, || {
+    firebase_ops::device(&crate::RealMachine, &path, name, || {
         if let Some(machine) = machine_guid() {
             let user = format!(r"{}\{}", std::env::var("USERDOMAIN").unwrap_or_default(), std::env::var("USERNAME").unwrap_or_default());
             return Ok(stable_id(&machine, &user));
@@ -504,7 +504,7 @@ pub fn check_now(app_handle: &tauri::AppHandle) -> Result<(), String> {
         let device = this_device(app_handle)?;
         let report = crate::accountability::report(app_handle);
         let _guard = crate::accountability::lock()?;
-        cloud::check_device(&database, &crate::RealMachine, &WindowsVault, &paths, &device, &report)
+        firebase_ops::check_device(&database, &crate::RealMachine, &WindowsVault, &paths, &device, &report)
     })?;
     if signed_out {
         show_sign_in(app_handle);
