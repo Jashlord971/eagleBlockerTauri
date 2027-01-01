@@ -59,6 +59,18 @@ async fn in_background<T: Send + 'static>(work: impl FnOnce() -> Result<T, Strin
     tauri::async_runtime::spawn_blocking(work).await.map_err(|e| e.to_string())?
 }
 
+fn switched_on(computer: Result<Value, String>) -> bool {
+    computer.is_ok_and(|found| found["locked"].as_bool() == Some(true) && found["admin"].as_bool() == Some(false))
+}
+
+#[tauri::command]
+pub async fn guardian_switch(app_handle: tauri::AppHandle) -> Result<Option<bool>, String> {
+    if !signed_in_with_google(&app_handle)? {
+        return Ok(None);
+    }
+    in_background(|| Ok(Some(switched_on(ask_service("status", ""))))).await
+}
+
 #[tauri::command]
 pub async fn guardian_overview(app_handle: tauri::AppHandle) -> Result<Value, String> {
     if !signed_in_with_google(&app_handle)? {
@@ -108,6 +120,15 @@ mod tests {
         for other in [Some(account("guest", None)), Some(account("google", None)), Some(account("email", Some("u1"))), None] {
             assert!(!eligible(other.as_ref()));
         }
+    }
+
+    #[test]
+    fn the_switch_is_on_only_for_a_locked_standard_account() {
+        assert!(switched_on(Ok(json!({ "locked": true, "admin": false }))));
+        for found in [json!({ "locked": true, "admin": true }), json!({ "locked": false, "admin": false }), json!({})] {
+            assert!(!switched_on(Ok(found)));
+        }
+        assert!(!switched_on(Err(SERVICE_OFF.to_string())));
     }
 
     #[test]

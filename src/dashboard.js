@@ -446,7 +446,6 @@ async function init() {
         byId('accountOption').hidden = false;
         byId('overrideOption').hidden = !signedIn;
     }
-    byId('guardianOption').hidden = !(account && account.method === 'google' && account.uid);
     const view = new URLSearchParams(window.location.search).get('view');
     if (viewTitles[view]) await run(() => showView(view));
 }

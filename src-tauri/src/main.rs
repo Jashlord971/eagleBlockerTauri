@@ -4133,6 +4133,7 @@ fn main() {
             use_override_code,
             accountability::cancel_request,
             account_deletion::delete_account,
+            guardian_app::guardian_switch,
             guardian_app::guardian_overview,
             guardian_app::guardian_server,
             guardian_app::guardian_computer,

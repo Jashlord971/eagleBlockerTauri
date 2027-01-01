@@ -115,7 +115,27 @@ async function initializeProtectiveService(){
     });
 }
 
+async function initializeUninstallProtection(){
+    const input = document.getElementById('uninstallProtection');
+    if(!input){
+        return;
+    }
+
+    const on = await invoke('guardian_switch').catch(() => null);
+    if(on === null){
+        return;
+    }
+
+    showElement('uninstallProtectionRow');
+    input.checked = on;
+    input.addEventListener('change', () => {
+        input.checked = on;
+        window.location.assign('dashboard.html?view=guardian');
+    });
+}
+
 function init(){
+    initializeUninstallProtection();
     initializeProtectiveService();
     initializeOverlaySwitch();
     initializeEnableProtectiveDns();
