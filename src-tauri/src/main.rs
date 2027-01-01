@@ -13,11 +13,11 @@ mod site_rules;
 mod block_page;
 mod bundled_lists;
 mod firebase_ops;
+mod live_cache;
 mod live_sync;
 mod account_data;
 mod partner_edits;
 mod account_release;
-mod overview_cache;
 mod dpapi;
 #[cfg(test)]
 mod client_keys;
@@ -591,7 +591,13 @@ fn read_json_map_on(machine: &dyn Machine, path: &PathBuf) -> Result<Map<String,
 }
 
 fn write_json_map(path: &PathBuf, map: &Map<String, Value>) -> Result<(), String> {
-    write_json_map_on(&RealMachine, path, map)
+    let carried = live_sync::carries(path);
+    let before = carried.then(|| read_json_map(path).ok()).flatten();
+    write_json_map_on(&RealMachine, path, map)?;
+    if carried && before.as_ref() != Some(map) {
+        live_sync::local_write();
+    }
+    Ok(())
 }
 
 fn write_json_map_on(machine: &dyn Machine, path: &PathBuf, map: &Map<String, Value>) -> Result<(), String> {
@@ -4349,6 +4355,7 @@ fn main() {
             accountability::read_notification,
             accountability::delete_notification,
             accountability::mentee_account,
+            live_sync::watch_mentee,
             accountability::stop_mentoring,
             accountability::change_for_mentee,
             accountability::cancel_mentee_change,

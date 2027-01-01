@@ -25,7 +25,8 @@ const CLIENT_ID: Option<&str> = option_env!("EAGLE_GOOGLE_CLIENT_ID");
 const CLIENT_SECRET: Option<&str> = option_env!("EAGLE_GOOGLE_CLIENT_SECRET");
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(180);
 const ACCOUNT_FILE: &str = "account.json";
-const DEVICE_CHECK_EVERY: Duration = Duration::from_secs(60);
+const DEVICE_CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
+static REPORTED: std::sync::Mutex<serde_json::Value> = std::sync::Mutex::new(serde_json::Value::Null);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Account {
@@ -61,7 +62,9 @@ pub fn load(files: &dyn Files, path: &PathBuf) -> Option<Account> {
 
 fn save(files: &dyn Files, path: &PathBuf, account: &Account) -> Result<(), String> {
     let content = serde_json::to_string_pretty(account).map_err(|e| e.to_string())?;
-    files.write(path, &content)
+    files.write(path, &content)?;
+    crate::live_sync::account_changed();
+    Ok(())
 }
 
 struct Client<'a> {
@@ -499,12 +502,17 @@ fn stable_id(machine: &str, user: &str) -> [u8; 16] {
 }
 
 pub fn check_now(app_handle: &tauri::AppHandle) -> Result<(), String> {
-    let database = Firebase { api_key: FIREBASE_API_KEY };
+    let database = crate::live_cache::Live { real: Firebase { api_key: FIREBASE_API_KEY }, heard: &crate::live_cache::HEARD };
     let signed_out = paths(app_handle).and_then(|paths| {
         let device = this_device(app_handle)?;
         let report = crate::accountability::report(app_handle);
         let _guard = crate::accountability::lock()?;
-        firebase_ops::check_device(&database, &crate::RealMachine, &WindowsVault, &paths, &device, &report)
+        let mut reported = REPORTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_millis() as u64)
+            .unwrap_or_default();
+        firebase_ops::check_device(&database, &crate::RealMachine, &WindowsVault, &paths, &device, &report, &mut reported, now)
     })?;
     if signed_out {
         show_sign_in(app_handle);

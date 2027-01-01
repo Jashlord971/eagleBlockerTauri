@@ -1,4 +1,6 @@
+use std::collections::hash_map::DefaultHasher;
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,7 +14,6 @@ use tauri::Manager;
 use crate::account::{self, Account, Files};
 use crate::approval;
 use crate::installed_apps::InstalledApp;
-use crate::overview_cache;
 use crate::partner_edits::{self, Edit, Failure};
 use crate::firebase_ops::{self, Database, Firebase, Paths, Vault, WindowsVault};
 
@@ -28,6 +29,7 @@ pub const REMOTE_SWITCHES: [&str; 2] = [crate::CONTENT_KEY, crate::SCREEN_KEY];
 const RATE_LIMIT_MS: u64 = 6 * 60 * 60 * 1000;
 const STALE_AFTER_MS: u64 = 2 * 24 * 60 * 60 * 1000;
 const STATE_FILE: &str = "accountability.json";
+pub const MENTEE_APPS_FILE: &str = "mentee_apps.json";
 const SHARED_SETTINGS: [&str; 10] = [
     "delayTimeOut",
     crate::overlay_guard::KEY,
@@ -70,6 +72,10 @@ pub struct State {
     pub removal_at: Option<u64>,
     pub changes: BTreeMap<String, Change>,
     pub apps_at: Option<u64>,
+    pub published: Option<Value>,
+    pub published_at: Option<u64>,
+    pub listed: Option<String>,
+    pub apps_version: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -344,9 +350,16 @@ pub fn shared_view(preferences: &Map<String, Value>, blocks: &Map<String, Value>
     })
 }
 
-pub fn mentee(database: &dyn Database, me: &Me, uid: &str) -> Result<Value, String> {
-    let mut found = database.get(&format!("shared/{uid}"), &me.token)?;
+pub fn mentee(database: &dyn Database, me: &Me, uid: &str, saved_apps: &mut Value) -> Result<Value, String> {
+    let mut found = database.get(&format!("shared/{uid}/view"), &me.token)?;
     if let Some(shared) = found.as_object_mut() {
+        if let Some(version) = shared.get("appsVersion").and_then(Value::as_str) {
+            if saved_apps["version"] != version {
+                let list = database.get(&format!("shared/{uid}/apps"), &me.token)?;
+                *saved_apps = json!({ "version": version, "list": list });
+            }
+            shared.insert("apps".to_string(), saved_apps["list"].clone());
+        }
         let pending: Vec<Value> = queued(database, me, uid)
             .unwrap_or_default()
             .into_iter()
@@ -359,21 +372,42 @@ pub fn mentee(database: &dyn Database, me: &Me, uid: &str) -> Result<Value, Stri
 }
 
 pub fn sync(database: &dyn Database, me: &Me, state: &mut State, shared: &Value) -> Result<Vec<Change>, String> {
-    let mut mine = Map::new();
-    mine.insert(email_key(&me.email)?, json!(me.uid));
-    database.update("emails", &me.token, &Value::Object(mine))?;
-    let canonical = canonical_key(&me.email)?;
-    if canonical != email_key(&me.email)? {
-        let mut normalised = Map::new();
-        normalised.insert(canonical, json!(me.uid));
-        if let Err(e) = database.update("emails", &me.token, &Value::Object(normalised)) {
-            eprintln!("the normalised email entry was not saved: {}", e);
+    let listing = format!("{} {}", me.uid, me.email);
+    if state.listed.as_deref() != Some(listing.as_str()) {
+        let mut mine = Map::new();
+        mine.insert(email_key(&me.email)?, json!(me.uid));
+        database.update("emails", &me.token, &Value::Object(mine))?;
+        let canonical = canonical_key(&me.email)?;
+        if canonical != email_key(&me.email)? {
+            let mut normalised = Map::new();
+            normalised.insert(canonical, json!(me.uid));
+            if let Err(e) = database.update("emails", &me.token, &Value::Object(normalised)) {
+                eprintln!("the normalised email entry was not saved: {}", e);
+            }
         }
+        state.listed = Some(listing);
     }
 
     let partner = partner_of(database, me, &me.uid)?;
+    if state.partner != partner {
+        state.published = None;
+        state.apps_at = None;
+        state.apps_version = None;
+    }
     if partner.is_some() {
-        database.update(&format!("shared/{}", me.uid), &me.token, shared)?;
+        let mut content = shared.clone();
+        if let Some(fields) = content.as_object_mut() {
+            fields.remove("lastSeenAt");
+        }
+        let now = now_ms();
+        let due = state.published.is_none() || firebase_ops::seen_due(state.published_at, now);
+        if due || state.published.as_ref() != Some(&content) {
+            database.update(&format!("shared/{}/view", me.uid), &me.token, if due { shared } else { &content })?;
+            state.published = Some(content);
+            if due {
+                state.published_at = Some(now);
+            }
+        }
         state.invite = None;
     } else if state.partner.is_some() {
         let mut published = Map::new();
@@ -517,11 +551,17 @@ pub fn finish_edits(
     shared: &Value,
     failures: &[Failure],
 ) -> Result<(), String> {
-    let mut published = shared.clone();
-    published["failed"] = json!(failures);
-    database.update(&format!("shared/{}", me.uid), &me.token, &published)?;
-    let done: Map<String, Value> = ids.iter().map(|id| (id.clone(), Value::Null)).collect();
-    database.update(&format!("edits/{}", me.uid), &me.token, &Value::Object(done))
+    let view = format!("shared/{}/view", me.uid);
+    let mut changes: Map<String, Value> = shared
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(key, value)| (format!("{view}/{key}"), value.clone()))
+        .collect();
+    changes.insert(format!("{view}/failed"), json!(failures));
+    changes.insert(format!("{view}/appliedAt"), json!({ ".sv": "timestamp" }));
+    changes.extend(ids.iter().map(|id| (format!("edits/{}/{id}", me.uid), Value::Null)));
+    database.update("", &me.token, &Value::Object(changes))
 }
 
 pub fn cancel_edit(database: &dyn Database, me: &Me, mentee: &str, id: &str) -> Result<(), String> {
@@ -533,17 +573,10 @@ pub fn cancel_edit(database: &dyn Database, me: &Me, mentee: &str, id: &str) -> 
     database.update(&format!("edits/{mentee}"), &me.token, &Value::Object(changes))
 }
 
-pub fn report_failures(database: &dyn Database, me: &Me, state: &State, failures: &[Failure], id: &str) -> Result<(), String> {
-    let Some(partner) = state.partner.as_ref().filter(|_| !failures.is_empty()) else {
-        return Ok(());
-    };
-    let lines: Vec<&str> = failures.iter().map(|failure| failure.message.as_str()).collect();
-    let summary: String = format!("Could not apply:\n{}", lines.join("\n")).chars().take(1900).collect();
-    let mut message = notification(me, PARTNER_CHANGES, false);
-    message.insert("summary".to_string(), json!(summary));
-    let mut changes = Map::new();
-    changes.insert(id.to_string(), Value::Object(message));
-    database.update(&format!("notifications/{}", partner.uid), &me.token, &Value::Object(changes))
+fn version_of(apps: &[InstalledApp]) -> String {
+    let mut hasher = DefaultHasher::new();
+    json!(apps).to_string().hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
 }
 
 pub fn publish_apps(
@@ -556,9 +589,16 @@ pub fn publish_apps(
     if state.partner.is_none() || within(state.apps_at, now, APPS_EVERY_MS) {
         return Ok(());
     }
-    let mut changes = Map::new();
-    changes.insert("apps".to_string(), json!(installed()));
-    database.update(&format!("shared/{}", me.uid), &me.token, &Value::Object(changes))?;
+    let mut apps = installed();
+    apps.sort_by(|one, other| (&one.process_name, &one.path).cmp(&(&other.process_name, &other.path)));
+    let version = version_of(&apps);
+    if state.apps_version.as_ref() != Some(&version) {
+        let mut changes = Map::new();
+        changes.insert("apps".to_string(), json!(apps));
+        changes.insert("view/appsVersion".to_string(), json!(version));
+        database.update(&format!("shared/{}", me.uid), &me.token, &Value::Object(changes))?;
+        state.apps_version = Some(version);
+    }
     state.apps_at = Some(now);
     Ok(())
 }
@@ -607,7 +647,7 @@ pub(crate) fn with_cloud<T>(
     action: impl FnOnce(&dyn Database, &Me, &mut State) -> Result<T, String>,
 ) -> Result<T, String> {
     let _guard = STATE_LOCK.lock().map_err(|e| e.to_string())?;
-    let database = Firebase { api_key: account::FIREBASE_API_KEY };
+    let database = crate::live_cache::Live { real: Firebase { api_key: account::FIREBASE_API_KEY }, heard: &crate::live_cache::HEARD };
     let files = crate::RealMachine;
     let me = open(&database, &files, &WindowsVault, &account::paths(app_handle)?)?;
     let path = crate::get_app_file_path(app_handle, STATE_FILE)?;
@@ -648,6 +688,18 @@ pub fn report(app_handle: &tauri::AppHandle) -> Value {
         .map(|(uid, path)| load_state(&crate::RealMachine, &path, &uid).changes)
         .unwrap_or_default();
     approval::report(&preferences, &asked)
+}
+
+pub(crate) fn outgoing(app_handle: &tauri::AppHandle) -> Value {
+    let preferences = saved_preferences(app_handle).unwrap_or_default();
+    let blocks = crate::get_app_file_path(app_handle, "blockData.json")
+        .and_then(|path| crate::read_json_map(&path))
+        .unwrap_or_default();
+    let mut shared = shared_view(&preferences, &blocks);
+    if let Some(fields) = shared.as_object_mut() {
+        fields.remove("lastSeenAt");
+    }
+    json!([shared, report(app_handle)])
 }
 
 fn asked_about(state: &State, setting_id: &str) -> bool {
@@ -734,10 +786,14 @@ fn apply_waiting_edits(app_handle: &tauri::AppHandle) -> Result<(), String> {
     let _ = app_handle.emit_all("block-data-updated", json!({}));
     let preferences = saved_preferences(app_handle)?;
     let blocks = crate::read_json_map(&crate::get_app_file_path(app_handle, "blockData.json")?)?;
-    let shared = shared_view(&preferences, &blocks);
+    let mut shared = shared_view(&preferences, &blocks);
+    if let Some(fields) = shared.as_object_mut() {
+        fields.remove("lastSeenAt");
+    }
     with_cloud(app_handle, |database, me, state| {
         finish_edits(database, me, &waiting.ids, &shared, &failures)?;
-        report_failures(database, me, state, &failures, &new_id()?)
+        state.published = Some(shared.clone());
+        Ok(())
     })
 }
 
@@ -778,31 +834,8 @@ pub fn sync_now(app_handle: &tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-pub fn remember(app_handle: &tauri::AppHandle, uid: &str, root: &str, tree: &Value) -> Result<(), String> {
-    let path = crate::get_app_file_path(app_handle, overview_cache::FILE)?;
-    overview_cache::store(&crate::RealMachine, &path, uid, root, tree, now_ms())
-}
-
-fn cached_overview(files: &dyn Files, cache: &PathBuf, state: &PathBuf, account: &Account, now: u64) -> Result<Option<Overview>, String> {
-    let (Some(uid), Some(email)) = (account.uid.clone(), account.email.clone()) else {
-        return Ok(None);
-    };
-    let Some(database) = overview_cache::fresh(files, cache, &uid, now) else {
-        return Ok(None);
-    };
-    let state = load_state(files, state, &uid);
-    overview(&database, &Me { uid, email, token: String::new() }, &state, now).map(Some)
-}
-
 #[tauri::command]
 pub async fn accountability_overview(app_handle: tauri::AppHandle) -> Result<Overview, String> {
-    if let Some(account) = account::load(&crate::RealMachine, &account::paths(&app_handle)?.account) {
-        let cache = crate::get_app_file_path(&app_handle, overview_cache::FILE)?;
-        let state = crate::get_app_file_path(&app_handle, STATE_FILE)?;
-        if let Some(found) = cached_overview(&crate::RealMachine, &cache, &state, &account, now_ms())? {
-            return Ok(found);
-        }
-    }
     let handle = app_handle.clone();
     tauri::async_runtime::spawn_blocking(move || sync_now(&handle)).await.map_err(|e| e.to_string())??;
     in_background(app_handle, |database, me, state| overview(database, me, state, now_ms())).await
@@ -850,7 +883,22 @@ pub async fn delete_notification(app_handle: tauri::AppHandle, id: String) -> Re
 
 #[tauri::command]
 pub async fn mentee_account(app_handle: tauri::AppHandle, uid: String) -> Result<Value, String> {
-    in_background(app_handle, move |database, me, _| mentee(database, me, &uid)).await
+    let path = crate::get_app_file_path(&app_handle, MENTEE_APPS_FILE)?;
+    in_background(app_handle, move |database, me, _| {
+        let files = crate::RealMachine;
+        let mut saved = files
+            .read(&path)
+            .and_then(|content| serde_json::from_str::<Value>(&content).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        let before = saved[&uid].clone();
+        let found = mentee(database, me, &uid, &mut saved[&uid])?;
+        if saved[&uid] != before {
+            files.write(&path, &saved.to_string())?;
+        }
+        Ok(found)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1239,8 +1287,8 @@ mod tests {
         assert_eq!(shared["lists"], json!({ "blockedWebsites": ["a.com"] }));
 
         sync(&database, &me("sam"), &mut mine, &shared).unwrap();
-        assert_eq!(database.at("shared/sam/lists/blockedWebsites"), json!(["a.com"]));
-        assert_eq!(mentee(&database, &me("pat"), "sam").unwrap()["settings"]["delayTimeOut"], json!(9));
+        assert_eq!(database.at("shared/sam/view/lists/blockedWebsites"), json!(["a.com"]));
+        assert_eq!(mentee(&database, &me("pat"), "sam", &mut Value::Null).unwrap()["settings"]["delayTimeOut"], json!(9));
 
         remove_mentee(&database, &me("pat"), "sam", "n1").unwrap();
         sync(&database, &me("sam"), &mut mine, &shared).unwrap();
@@ -1280,10 +1328,10 @@ mod tests {
     #[test]
     fn the_partner_sees_what_is_pending_until_the_mentee_has_applied_it() {
         let database = partnered();
-        database.update("shared/sam", "token", &json!({ "lastSeenAt": 5 })).unwrap();
+        database.update("shared/sam/view", "token", &json!({ "lastSeenAt": 5 })).unwrap();
         send_edits(&database, &me("pat"), "sam", &[block("a.com"), block("b.com")], "e1").unwrap();
 
-        let pending = mentee(&database, &me("pat"), "sam").unwrap()["pending"].clone();
+        let pending = mentee(&database, &me("pat"), "sam", &mut Value::Null).unwrap()["pending"].clone();
         assert_eq!(pending[0]["id"], json!("e1-000"));
         assert_eq!(pending[1]["edit"]["site"], json!("b.com"));
 
@@ -1291,7 +1339,7 @@ mod tests {
         let failed = Failure { edit: Some(block("b.com")), message: "b.com: no".to_string() };
         finish_edits(&database, &me("sam"), &waiting.ids, &json!({ "lastSeenAt": 9 }), &[failed]).unwrap();
 
-        let seen = mentee(&database, &me("pat"), "sam").unwrap();
+        let seen = mentee(&database, &me("pat"), "sam", &mut Value::Null).unwrap();
         assert_eq!(seen["pending"], json!([]));
         assert_eq!(seen["lastSeenAt"], json!(9));
         assert_eq!(seen["failed"][0]["edit"]["site"], json!("b.com"));
@@ -1319,11 +1367,65 @@ mod tests {
     #[test]
     fn the_mentee_still_shows_when_the_waiting_changes_cannot_be_read() {
         let database = QueueRefused(partnered());
-        database.update("shared/sam", "token", &json!({ "lastSeenAt": 5 })).unwrap();
+        database.update("shared/sam/view", "token", &json!({ "lastSeenAt": 5 })).unwrap();
+        database.update("shared/sam/view", "token", &json!({ "settings": {} })).unwrap();
 
-        let seen = mentee(&database, &me("pat"), "sam").unwrap();
+        let seen = mentee(&database, &me("pat"), "sam", &mut Value::Null).unwrap();
 
         assert_eq!((seen["lastSeenAt"].clone(), seen["pending"].clone()), (json!(5), json!([])));
+    }
+
+    #[test]
+    fn the_email_entry_is_written_once_and_never_again() {
+        let database = partnered();
+        let mut mine = paired();
+        let shared = json!({});
+        sync(&database, &me("sam"), &mut mine, &shared).unwrap();
+        assert_eq!(database.at("emails/sam@example,com"), json!("sam"));
+        database.update("", "t", &json!({ "emails/sam@example,com": null })).unwrap();
+
+        mine.published_at = None;
+        sync(&database, &me("sam"), &mut mine, &shared).unwrap();
+
+        assert_eq!(database.at("emails/sam@example,com"), Value::Null);
+    }
+
+    #[test]
+    fn a_sync_with_nothing_new_neither_reads_nor_writes() {
+        let heard = crate::live_cache::Store::new();
+        heard.keep("partnerships/sam", &json!({ "partnerUid": "pat", "partnerEmail": "pat@example.com" }));
+        heard.keep("notifications/sam", &Value::Null);
+        heard.keep("edits/sam", &Value::Null);
+        let database = crate::live_cache::Live { real: FakeDatabase::with(json!({})), heard: &heard };
+        let mut mine = paired();
+        let shared = json!({ "settings": { "a": 1 }, "lastSeenAt": 1 });
+        sync(&database, &me("sam"), &mut mine, &shared).unwrap();
+        let writes = *database.real.writes.borrow();
+
+        sync(&database, &me("sam"), &mut mine, &shared).unwrap();
+        assert!(take_edits(&database, &me("sam"), &mine).unwrap().edits.is_empty());
+
+        assert_eq!(*database.real.writes.borrow(), writes);
+        assert_eq!(mine.partner, paired().partner);
+    }
+
+    #[test]
+    fn the_shared_copy_is_sent_when_it_changes_or_once_a_day() {
+        let database = partnered();
+        let mut mine = paired();
+        let first = json!({ "settings": { "a": 1 }, "lastSeenAt": 1 });
+        sync(&database, &me("sam"), &mut mine, &first).unwrap();
+
+        sync(&database, &me("sam"), &mut mine, &json!({ "settings": { "a": 1 }, "lastSeenAt": 2 })).unwrap();
+        assert_eq!(database.at("shared/sam/view/lastSeenAt"), json!(1));
+
+        sync(&database, &me("sam"), &mut mine, &json!({ "settings": { "a": 2 }, "lastSeenAt": 3 })).unwrap();
+        assert_eq!(database.at("shared/sam/view/settings/a"), json!(2));
+        assert_eq!(database.at("shared/sam/view/lastSeenAt"), json!(1));
+
+        mine.published_at = Some(0);
+        sync(&database, &me("sam"), &mut mine, &json!({ "settings": { "a": 2 }, "lastSeenAt": 4 })).unwrap();
+        assert_eq!(database.at("shared/sam/view/lastSeenAt"), json!(4));
     }
 
     #[test]
@@ -1350,15 +1452,40 @@ mod tests {
     }
 
     #[test]
-    fn the_partner_is_told_what_could_not_be_applied() {
+    fn applying_changes_is_one_write_and_tells_the_partner_nothing() {
         let database = partnered();
-        report_failures(&database, &me("sam"), &paired(), &[], "f1").unwrap();
-        assert_eq!(database.at("notifications/pat/f1"), Value::Null);
-
+        send_edits(&database, &me("pat"), "sam", &[block("a.com")], "e1").unwrap();
+        let writes = *database.writes.borrow();
         let failed = Failure { edit: None, message: "Delay: denied".to_string() };
-        report_failures(&database, &me("sam"), &paired(), &[failed], "f2").unwrap();
 
-        assert_eq!(database.at("notifications/pat/f2/summary"), json!("Could not apply:\nDelay: denied"));
+        finish_edits(&database, &me("sam"), &["e1-000".to_string()], &json!({ "settings": {} }), &[failed]).unwrap();
+
+        assert_eq!(*database.writes.borrow(), writes + 1);
+        assert_eq!(database.at("edits/sam/e1-000"), Value::Null);
+        assert!(!database.at("shared/sam/view/appliedAt").is_null());
+        assert_eq!(database.at("notifications/pat"), Value::Null);
+    }
+
+    #[test]
+    fn installed_apps_are_sent_again_only_when_they_change_and_fetched_again_only_then() {
+        let database = partnered();
+        let mut mine = paired();
+        let one = || vec![InstalledApp { display_name: "Game".into(), process_name: "game.exe".into(), path: String::new(), icon: None }];
+        publish_apps(&database, &me("sam"), &mut mine, APPS_EVERY_MS * 2, &one).unwrap();
+        let writes = *database.writes.borrow();
+
+        publish_apps(&database, &me("sam"), &mut mine, APPS_EVERY_MS * 4, &one).unwrap();
+        assert_eq!(*database.writes.borrow(), writes);
+
+        let mut saved = Value::Null;
+        let seen = mentee(&database, &me("pat"), "sam", &mut saved).unwrap();
+        assert_eq!(seen["apps"][0]["processName"], json!("game.exe"));
+        database.update("shared/sam", "token", &json!({ "apps": null })).unwrap();
+        let again = mentee(&database, &me("pat"), "sam", &mut saved).unwrap();
+        assert_eq!(again["apps"][0]["processName"], json!("game.exe"));
+
+        publish_apps(&database, &me("sam"), &mut mine, APPS_EVERY_MS * 6, &Vec::new).unwrap();
+        assert_eq!(mentee(&database, &me("pat"), "sam", &mut saved).unwrap()["apps"], json!([]));
     }
 
     #[test]
@@ -1423,41 +1550,6 @@ mod tests {
         save_state(&files, &path, &mine).unwrap();
         assert_eq!(load_state(&files, &path, "sam"), mine);
         assert_eq!(load_state(&files, &path, "pat"), state("pat"));
-    }
-
-    #[derive(Default)]
-    struct CacheFiles(RefCell<BTreeMap<PathBuf, String>>);
-
-    impl Files for CacheFiles {
-        fn read(&self, path: &PathBuf) -> Option<String> {
-            self.0.borrow().get(path).cloned()
-        }
-
-        fn write(&self, path: &PathBuf, content: &str) -> Result<(), String> {
-            self.0.borrow_mut().insert(path.clone(), content.to_string());
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn the_screens_are_filled_from_the_cache_without_the_database() {
-        let files = CacheFiles::default();
-        let (cache, saved) = (PathBuf::from("cache"), PathBuf::from("state"));
-        let account: Account = serde_json::from_value(json!({ "method": "google", "uid": "sam", "email": "sam@example.com" })).unwrap();
-        assert!(cached_overview(&files, &cache, &saved, &account, 10).unwrap().is_none());
-
-        for (root, tree) in [
-            ("partnerships", json!({ "partnerUid": "pat", "partnerEmail": "pat@example.com" })),
-            ("mentees", json!({ "kim": "kim@example.com" })),
-            ("notifications", Value::Null),
-        ] {
-            overview_cache::store(&files, &cache, "sam", root, &tree, 10).unwrap();
-        }
-
-        let found = cached_overview(&files, &cache, &saved, &account, 10).unwrap().unwrap();
-        assert_eq!(found.partner.unwrap().email, "pat@example.com");
-        assert_eq!(found.mentees[0].uid, "kim");
-        assert!(found.notifications.is_empty());
     }
 
     #[test]

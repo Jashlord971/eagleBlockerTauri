@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { AWAY_AFTER_MS, checkPresence, reportRemoval } from './presence';
+import { AWAY_AFTER_MS, CHECK_SCHEDULE, checkPresence, reportRemoval } from './presence';
+
+test('quiet computers are looked for once a day', () => {
+  assert.equal(CHECK_SCHEDULE, 'every 24 hours');
+});
 
 const NOW = 10 * AWAY_AFTER_MS;
 const HOUR = 3_600_000;

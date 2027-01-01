@@ -1,7 +1,7 @@
 import { onCall, HttpsError } from 'firebase-functions/v2/https';
 import { onSchedule } from 'firebase-functions/v2/scheduler';
 import { onValueWritten } from 'firebase-functions/v2/database';
-import { checkPresence, reportRemoval } from './presence';
+import { CHECK_SCHEDULE, checkPresence, reportRemoval } from './presence';
 import { defineSecret } from 'firebase-functions/params';
 import * as admin from 'firebase-admin';
 import { markForDeletion, eraseDue } from './deletion';
@@ -54,7 +54,7 @@ export const accountRelease = onCall({ region: 'us-central1' }, request =>
   ),
 );
 
-export const watchPresence = onSchedule({ region: 'us-central1', schedule: 'every 60 minutes' }, async () => {
+export const watchPresence = onSchedule({ region: 'us-central1', schedule: CHECK_SCHEDULE }, async () => {
   const outcome = await checkPresence(database, Date.now());
   console.log(`not seen: ${outcome.away.length}, seen again: ${outcome.back.length}, failed: ${outcome.failed.length}`);
   for (const failure of outcome.failed) console.error(`presence check failed for ${failure.uid}: ${failure.message}`);

@@ -28,7 +28,7 @@ flowchart LR
   "invites": { "<menteeUid>": { "<partnerUid>": true } },
   "partnerships": { "<menteeUid>": { "partnerUid": "", "partnerEmail": "" } },
   "mentees": { "<partnerUid>": { "<menteeUid>": "<email>" } },
-  "shared": { "<menteeUid>": { "settings": {}, "lists": {}, "lastSeenAt": 0, "apps": [] } },
+  "shared": { "<menteeUid>": { "view": { "settings": {}, "lists": {}, "lastSeenAt": 0, "failed": [], "appliedAt": 0, "appsVersion": "" }, "apps": [] } },
   "edits": { "<menteeUid>": { "<id>": { "fromUid": "", "edits": "[]", "at": 0 } } },
   "notifications": {
     "<recipientUid>": {
@@ -51,19 +51,19 @@ flowchart LR
 - Each change is approved by a time delay or by the partner, chosen at the time. A waiting request can be cancelled, which removes it from the partner's list.
 - A change is applied only when the current partner approves exactly what this PC asked for.
 - A partner can turn protections on and off and change the delay, block screen time and message, DNS level, blocked and allowed websites, blocked apps and app limits. They cannot turn Protective Service on or off. Content Protection needs Settings and App Protection.
-- A partner's changes wait at `edits/{menteeUid}`. Only the current partner can add one. The partner can read and cancel their own, and the mentee can read and delete them. The mentee's PC applies them without a delay and deletes them afterwards, so an entry that still exists is pending. Anything it could not apply is listed in `shared/{menteeUid}/failed`.
-- The mentee's installed app names and icons are shared with the partner, refreshed at most hourly.
+- A partner's changes wait at `edits/{menteeUid}`. Only the current partner can add one. The partner can read and cancel their own, and the mentee can read and delete them. The mentee's PC applies them without a delay and deletes them afterwards, so an entry that still exists is pending. Anything it could not apply is listed in `shared/{menteeUid}/view/failed`. The result is one write and sends the partner no notification.
+- The mentee's installed app names and icons are shared with the partner. The mentee's PC checks them hourly and uploads only when they changed. The partner keeps a copy and downloads them only when `view/appsVersion` differs.
 - A partner reads `shared` and their own `notifications`, never `users`.
 - Support can put an 8-digit code at `overrideCodes/<uid>`, from the Firebase console. The account holder can use it once to set the delay to 0. They can read and delete it, never create or change it.
 - Support can put an 8-digit code at `serviceCodes/<uid>`. It only hides the Protective Service overlay, for 3 days or until the service is restored. It works once and follows the same read and delete rules.
 - `shared` is uploaded only while there is a partner.
-- A partner is told once when a signed-in PC has not been seen for 3 days, and again when it returns. A PC that is off or offline looks the same as a removed app. Logging out sends nothing. `presence/{uid}` remembers what was sent; only functions can read or write it.
+- A partner is told once when a signed-in PC has not been seen for 3 days, and again when it returns, checked once a day. A PC that is off or offline looks the same as a removed app. Logging out sends nothing. `presence/{uid}` remembers what was sent; only functions can read or write it.
 - Uninstalling writes `users/{uid}/device/removedAt`, and the partner is told at once.
-- A signed-in PC listens to `users`, `partnerships`, `mentees` and `notifications` for its own uid and syncs on sign-in, app start and every change.
+- A signed-in PC listens to its own `notifications`, and to a mentee's `shared/{uid}/view` while that mentee's screen is open. It syncs on sign-in, app start, each local change, each notification and hourly.
+- Its own `users`, `partnerships`, `mentees` and `edits` are read once and kept in memory. A notification drops all but `users`. Which PC holds the account is always read from the database.
 - Signing in to an account that already exists replaces the settings and lists on the PC with the saved ones, even where they are looser, except that a main protection already on for the PC stays as it is. A new account takes the PC's.
 - Logging out keeps the main protection settings (Protective DNS, Content Protection, Settings and App Protection, screen protection) and clears the lists, other settings, usage and partner details on the PC. The saved account is kept.
 - While logged out nothing is enforced and DNS lookups go to an unfiltered resolver. Signing in again, with Google or without details, resumes enforcement.
-- The partner, mentee and notification screens read a copy kept up to date by those listeners, for up to 24 hours. Without one they read the database.
 - While signed in, changes made on the PC are uploaded, and `users` can only make the PC stricter.
 - Protective DNS, Safe Search and the watchdog need the administrator prompt, so a live change in the database never switches them on. Signing in does.
 - Unlock flags, running timers, previous DNS settings, autostart and raw usage counts stay on the PC.

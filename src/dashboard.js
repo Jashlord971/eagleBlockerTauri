@@ -106,7 +106,14 @@ function notificationRow(note) {
 
 const menteeEditors = new Map();
 let openMentee = null;
-let menteeClock = null;
+let watchedMentee = null;
+
+function watchOpenMentee() {
+    const uid = openMentee && !byId('view-mentees').hidden && !document.hidden ? openMentee : null;
+    if (uid === watchedMentee) return;
+    watchedMentee = uid;
+    void run(() => invoke('watch_mentee', { uid }));
+}
 
 function editorFor(person) {
     if (!menteeEditors.has(person.uid)) {
@@ -119,8 +126,7 @@ function editorFor(person) {
 
 function closeMentee() {
     openMentee = null;
-    clearInterval(menteeClock);
-    menteeClock = null;
+    watchOpenMentee();
     byId('menteeSection').hidden = true;
 }
 
@@ -132,10 +138,7 @@ async function viewMentee(person) {
     byId('menteeDetails').textContent = 'Loading…';
     const editor = editorFor(person);
     await editor.reopen();
-    menteeClock = setInterval(() => {
-        if (byId('view-mentees').hidden || openMentee !== person.uid) return;
-        void run(editor.refresh);
-    }, 15000);
+    watchOpenMentee();
 }
 
 function dayNames(days) {
@@ -208,6 +211,7 @@ async function showView(name) {
         byId(`view-${key}`).hidden = key !== name || needsSignIn;
     });
     say(needsSignIn ? 'To use this, log out and sign in with Google.' : '');
+    watchOpenMentee();
     if (name === 'override') return showOverrideAttempts();
     if (needsSignIn || !name || name === 'support' || name === 'account') return;
     say('Loading...');
@@ -419,6 +423,11 @@ async function init() {
         if (signedIn && signedInViews.some(name => !byId(`view-${name}`).hidden)) void run(load);
         else if (!byId('view-pending').hidden) void run(loadPending);
     });
+    window.__TAURI__.event.listen('mentee-updated', event => {
+        if (event.payload.uid !== openMentee || !menteeEditors.has(openMentee)) return;
+        void run(menteeEditors.get(openMentee).refresh);
+    });
+    document.addEventListener('visibilitychange', watchOpenMentee);
     window.__TAURI__.event.listen('timer-updated', () => {
         if (!byId('view-pending').hidden) void run(loadPending);
     });
