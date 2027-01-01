@@ -39,6 +39,18 @@ function stopRelease() {
     releaseTimer = null;
 }
 
+const NOTHING_TO_FREE = 'Press Continue with Google first';
+
+function showReleaseProblem(panel, problem) {
+    const text = String(problem);
+    if (text === NOTHING_TO_FREE) return;
+    panel.textContent = '';
+    const note = document.createElement('p');
+    note.className = 'error';
+    note.textContent = `Could not check whether this account can be freed: ${text}`;
+    panel.appendChild(note);
+}
+
 function showRelease(invoke, panel, message, status) {
     stopRelease();
     const since = Date.now();
@@ -89,5 +101,5 @@ function showRelease(invoke, panel, message, status) {
 }
 
 if (typeof module !== 'undefined') {
-    module.exports = { releaseScreen, releaseTime };
+    module.exports = { releaseScreen, releaseTime, showReleaseProblem };
 }

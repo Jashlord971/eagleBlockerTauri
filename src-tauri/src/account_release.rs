@@ -29,22 +29,33 @@ fn claim(
     holder: &Value,
     refused: Refused,
     call: impl Fn(&str, Value) -> Result<Value, String>,
-) -> Option<Refused> {
+) -> (Option<Refused>, Option<String>) {
     if holder.as_str().is_none_or(|holder| holder == refused.device_id) {
-        return None;
+        return (None, None);
     }
-    let reply = call(&refused.id_token, request("claim", None, &refused.device_id));
-    let freed = reply.ok().and_then(|reply| reply.get("freed").and_then(Value::as_bool)) == Some(true);
-    (!freed).then_some(refused)
+    match call(&refused.id_token, request("claim", None, &refused.device_id)) {
+        Ok(reply) if reply.get("freed").and_then(Value::as_bool) == Some(true) => (None, None),
+        Ok(_) => (Some(refused), None),
+        Err(problem) => (Some(refused), Some(problem)),
+    }
+}
+
+pub fn explained(refusal: String, problem: Option<&str>) -> String {
+    match problem {
+        Some(problem) => format!("{refusal}. Freeing it could not be checked: {problem}"),
+        None => refusal,
+    }
 }
 
 fn call(id_token: &str, data: Value) -> Result<Value, String> {
     crate::guardian::call_function(URL, id_token, data)
 }
 
-pub fn before_sign_in(holder: &Value, id_token: &str, device_id: &str) {
+pub fn before_sign_in(holder: &Value, id_token: &str, device_id: &str) -> Option<String> {
     let refused = Refused { id_token: id_token.to_string(), device_id: device_id.to_string() };
-    keep(claim(holder, refused, call));
+    let (still_refused, problem) = claim(holder, refused, call);
+    keep(still_refused);
+    problem
 }
 
 pub fn forget() {
@@ -119,8 +130,8 @@ mod tests {
     #[test]
     fn nothing_is_asked_when_no_other_pc_holds_the_account() {
         let never = |_: &str, _: Value| -> Result<Value, String> { panic!("should not be called") };
-        assert_eq!(claim(&Value::Null, me(), never), None);
-        assert_eq!(claim(&json!("new"), me(), never), None);
+        assert_eq!(claim(&Value::Null, me(), never), (None, None));
+        assert_eq!(claim(&json!("new"), me(), never), (None, None));
     }
 
     #[test]
@@ -131,10 +142,16 @@ mod tests {
             assert_eq!(data["deviceId"], "new");
             Ok(json!({ "freed": true }))
         };
-        assert_eq!(claim(&json!("old"), me(), freed), None);
+        assert_eq!(claim(&json!("old"), me(), freed), (None, None));
         let waiting = |_: &str, _: Value| Ok(json!({ "freed": false }));
-        assert_eq!(claim(&json!("old"), me(), waiting), Some(me()));
+        assert_eq!(claim(&json!("old"), me(), waiting), (Some(me()), None));
         let offline = |_: &str, _: Value| Err("offline".to_string());
-        assert_eq!(claim(&json!("old"), me(), offline), Some(me()));
+        assert_eq!(claim(&json!("old"), me(), offline), (Some(me()), Some("offline".to_string())));
+    }
+
+    #[test]
+    fn a_refused_sign_in_says_why_freeing_could_not_be_checked() {
+        assert_eq!(explained("In use".to_string(), None), "In use");
+        assert_eq!(explained("In use".to_string(), Some("offline")), "In use. Freeing it could not be checked: offline");
     }
 }

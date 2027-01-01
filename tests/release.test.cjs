@@ -11,6 +11,23 @@ const { releaseScreen } = sandbox.module.exports;
 const buttons = (status, waited) => Array.from(releaseScreen(status, waited).buttons);
 const delay = { method: 'delay', totalMs: 120000, remainingMs: 120000, ready: false };
 
+const problemShown = problem => {
+    const panel = { textContent: '', notes: [], appendChild(note) { this.notes.push(note); } };
+    sandbox.document = { createElement: () => ({}) };
+    sandbox.module.exports.showReleaseProblem(panel, problem);
+    return panel.notes.map(note => [note.className, note.textContent]);
+};
+
+test('a failed status check shows the real error in red', () => {
+    assert.deepEqual(problemShown('The server could not be reached'), [
+        ['error', 'Could not check whether this account can be freed: The server could not be reached'],
+    ]);
+});
+
+test('a sign-in that was never refused shows no extra error', () => {
+    assert.deepEqual(problemShown('Press Continue with Google first'), []);
+});
+
 test('nothing is offered when the account is not held elsewhere', () => {
     assert.deepEqual(buttons({ held: false }), []);
 });

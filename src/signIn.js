@@ -28,7 +28,7 @@ window.addEventListener('DOMContentLoaded', async () => {
                 googleButton.disabled = false;
                 invoke('account_release', { step: 'status' })
                     .then(status => showRelease(invoke, releasePanel, message, status))
-                    .catch(() => {});
+                    .catch(problem => showReleaseProblem(releasePanel, problem));
             });
     });
 

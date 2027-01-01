@@ -2,6 +2,9 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use serde_json::{Map, Value};
+use windows::core::PCWSTR;
+use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSSendMessageW, WTS_CURRENT_SERVER_HANDLE};
+use windows::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK, MESSAGEBOX_RESULT};
 
 use crate::{service, SERVICE_KEY, WATCHDOG_KEY};
 
@@ -36,9 +39,45 @@ fn read_saved(folder: &Path) -> Result<Option<String>, String> {
     }
 }
 
+const NOTICE_TITLE: &str = "Eagle Blocker was not uninstalled";
+const HOW_TO: &str = "Eagle Blocker is protected.\n\nTo remove it, open Eagle Blocker, go to Dashboard, choose Uninstall, and run the uninstaller again when the countdown ends.";
+
+fn explain(outcome: &Result<(), String>, tell: impl Fn(&str, &str)) {
+    match outcome {
+        Ok(()) => {}
+        Err(problem) if problem == NOT_ALLOWED => tell(NOTICE_TITLE, HOW_TO),
+        Err(problem) => tell(NOTICE_TITLE, &format!("Eagle Blocker could not be removed because {problem}.")),
+    }
+}
+
+fn show_on_desktop(title: &str, text: &str) {
+    let mut title: Vec<u16> = title.encode_utf16().collect();
+    let mut text: Vec<u16> = text.encode_utf16().collect();
+    let mut answer = MESSAGEBOX_RESULT::default();
+    let shown = unsafe {
+        WTSSendMessageW(
+            WTS_CURRENT_SERVER_HANDLE,
+            WTSGetActiveConsoleSessionId(),
+            PCWSTR(title.as_mut_ptr()),
+            (title.len() * 2) as u32,
+            PCWSTR(text.as_mut_ptr()),
+            (text.len() * 2) as u32,
+            MB_OK | MB_ICONWARNING,
+            0,
+            &mut answer,
+            false,
+        )
+    };
+    if let Err(e) = shown {
+        eprintln!("uninstall notice: {e}");
+    }
+}
+
 pub fn check() -> Result<(), String> {
-    let saved = read_saved(Path::new(service::TRUSTED_DIR))?;
-    may_uninstall(saved.as_deref(), crate::accountability::now_ms())
+    let outcome = read_saved(Path::new(service::TRUSTED_DIR))
+        .and_then(|saved| may_uninstall(saved.as_deref(), crate::accountability::now_ms()));
+    explain(&outcome, show_on_desktop);
+    outcome
 }
 
 #[cfg(test)]
@@ -106,6 +145,19 @@ mod tests {
         assert!(action.contains("taskkill /F /FI &quot;SESSION ne 0&quot; /IM eagleblocker.exe"));
         assert!(action.contains(r#"Execute="deferred" Impersonate="no" Return="ignore""#));
         assert!(installer.contains(r#"<Custom Action="CloseEagleApp" After="StopEagleService">NOT (REMOVE="ALL")</Custom>"#));
+    }
+
+    #[test]
+    fn a_refused_uninstall_says_how_to_ask_and_an_allowed_one_says_nothing() {
+        let told = std::cell::RefCell::new(Vec::new());
+        let tell = |title: &str, text: &str| told.borrow_mut().push((title.to_string(), text.to_string()));
+        explain(&Ok(()), tell);
+        assert!(told.borrow().is_empty());
+        explain(&Err(NOT_ALLOWED.to_string()), tell);
+        explain(&Err(UNREADABLE.to_string()), tell);
+        let told = told.borrow();
+        assert_eq!(told[0], (NOTICE_TITLE.to_string(), HOW_TO.to_string()));
+        assert!(told[1].1.contains(UNREADABLE));
     }
 
     #[test]

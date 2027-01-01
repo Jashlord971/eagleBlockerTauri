@@ -445,10 +445,11 @@ pub async fn sign_in_with_google(app_handle: tauri::AppHandle) -> Result<(), Str
         crate::pc_account::check(&paths.account)?;
         let token = &signed_in.session.id_token;
         let holder = database.get(&format!("users/{}/device/id", signed_in.uid), token)?;
-        crate::account_release::before_sign_in(&holder, token, &device.id);
+        let freeing = crate::account_release::before_sign_in(&holder, token, &device.id);
         finish_sign_in(&database, &crate::RealMachine, &WindowsVault, &paths, &device, &signed_in, &|saved| {
             account_data::adopt(&local, saved)
-        })?;
+        })
+        .map_err(|refusal| crate::account_release::explained(refusal, freeing.as_deref()))?;
         Ok::<(), String>(())
     })
     .await
