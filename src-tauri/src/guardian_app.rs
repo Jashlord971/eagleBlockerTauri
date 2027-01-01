@@ -6,7 +6,7 @@ use crate::service::{self, ServiceError};
 
 const GOOGLE: &str = "google";
 const NOT_ELIGIBLE: &str = "Sign in with Google to use uninstall protection";
-const SERVICE_OFF: &str = "Turn on Settings and App Protection first, then try again";
+const SERVICE_OFF: &str = "The background service is not running. Turn on Protective Service, then try again";
 const SERVER_STEPS: [&str; 3] = ["status", "ask", "cancel"];
 const SERVICE_STEPS: [&str; 3] = ["setup", "renew", "restore"];
 
@@ -80,7 +80,7 @@ pub async fn guardian_overview(app_handle: tauri::AppHandle) -> Result<Value, St
         let server = Function { id_token: token(&app_handle)? }.call(server_request("status", None)?)?;
         let computer = match ask_service("status", "") {
             Ok(found) => found,
-            Err(problem) => json!({ "problem": problem }),
+            Err(problem) => json!({ "serviceOff": problem == SERVICE_OFF, "problem": problem }),
         };
         Ok(json!({ "eligible": true, "server": server, "computer": computer }))
     })

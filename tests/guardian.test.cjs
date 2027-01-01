@@ -37,6 +37,16 @@ test('the password can still be asked for when the service is gone', () => {
     assert.deepEqual(Array.from(screen.actions), ['ask-delay']);
 });
 
+test('a stopped service can be turned on from the screen', () => {
+    const off = { problem: 'off', serviceOff: true };
+    assert.deepEqual(actions({ server: server({ locked: false }), computer: off }), ['start-service']);
+    assert.deepEqual(actions({ server: server(), computer: off }), ['start-service', 'ask-delay']);
+});
+
+test('another problem does not offer to turn the service on', () => {
+    assert.deepEqual(actions({ server: server({ locked: false }), computer: { problem: 'x', serviceOff: false } }), []);
+});
+
 test('a standard account that was never locked is offered nothing', () => {
     assert.deepEqual(actions({ server: server({ locked: false }), computer: computer({ locked: false }) }), []);
 });

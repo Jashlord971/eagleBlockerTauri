@@ -31,13 +31,15 @@ function guardianTick(ms, show, done) {
 function guardianScreen({ server, computer }) {
     if (computer.problem) {
         const notes = [computer.problem];
-        if (!server.locked) return { notes, actions: [] };
-        return { notes, actions: guardianRelease(server) };
+        const start = computer.serviceOff ? ['start-service'] : [];
+        if (!server.locked) return { notes, actions: start };
+        return { notes, actions: [...start, ...guardianRelease(server)] };
     }
     if (computer.admin) {
         const notes = [
             'Your Windows account is an administrator, so Eagle Blocker can be removed at any time.',
             'Turning this on creates a second administrator called EagleGuardian and makes your account a standard one. Its password is kept encrypted on the server and given back only after your delay or your partner\u2019s approval.',
+            'Protective Service stays on, because it makes the change and gives your account back later.',
             'Windows signs you out 60 seconds after you turn this on, and anything not saved is lost. Save your work first.',
         ];
         if (computer.other_admins.length) {
@@ -68,6 +70,7 @@ function guardianWaiting(request) {
 }
 
 const guardianButtons = {
+    'start-service': ['Turn on Protective Service', () => invoke('start_protective_service')],
     setup: ['Turn on uninstall protection', turnOnGuardian],
     'ask-delay': ['Get the password after my time delay', () => invoke('guardian_server', { step: 'ask', method: 'delay' })],
     'ask-partner': ['Ask my accountability partner', () => invoke('guardian_server', { step: 'ask', method: 'partner' })],
