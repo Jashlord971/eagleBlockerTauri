@@ -58,6 +58,57 @@ test('a standard account that was never locked is offered nothing', () => {
     assert.deepEqual(actions({ server: server({ locked: false }), computer: computer({ locked: false }) }), []);
 });
 
+function popup(overview) {
+    const node = tag => ({
+        tag,
+        children: [],
+        listeners: {},
+        style: {},
+        hidden: false,
+        checked: false,
+        text: '',
+        get textContent() { return this.text; },
+        set textContent(value) { this.text = value; this.children = []; },
+        appendChild(child) { this.children.push(child); },
+        prepend(child) { this.children.unshift(child); },
+        addEventListener(type, listener) { this.listeners[type] = listener; },
+    });
+    const ids = {};
+    const page = {
+        module: { exports: {} },
+        invoke: async command => (command === 'guardian_switch' ? true : overview),
+        document: { getElementById: id => ids[id] || (ids[id] = node('div')), createElement: node },
+        setInterval: () => 1,
+        clearInterval() {},
+        Date,
+    };
+    ids.guardianModal = node('div');
+    ids.guardianModal.hidden = true;
+    vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../src/guardian.js'), 'utf8'), page);
+    return { ids, ...page.module.exports };
+}
+
+test('the pop-up lists its notes as bullet points', async () => {
+    const shown = popup({ eligible: true, server: server({ locked: false }), computer: computer({ admin: true }) });
+    await shown.openGuardian();
+    assert.equal(shown.ids.guardianModal.hidden, false);
+    const list = shown.ids.guardianBody.children[0];
+    assert.equal(list.tag, 'ul');
+    assert.equal(list.children.length, 5);
+    assert.ok(list.children.every(item => item.tag === 'li' && item.text.length < 100));
+});
+
+test('closing the pop-up hides it, removes what it showed and refreshes the switch', async () => {
+    const shown = popup({ eligible: true, server: server(), computer: computer() });
+    await shown.openGuardian();
+    shown.ids.guardianPasswords.appendChild({});
+    await shown.closeGuardian();
+    assert.equal(shown.ids.guardianModal.hidden, true);
+    assert.equal(shown.ids.guardianBody.children.length, 0);
+    assert.equal(shown.ids.guardianPasswords.children.length, 0);
+    assert.equal(shown.ids.uninstallProtection.checked, true);
+});
+
 test('waiting is described in words', () => {
     assert.equal(guardianWaiting(null), '');
     assert.match(guardianWaiting({ method: 'partner', ready: false }), /partner/);

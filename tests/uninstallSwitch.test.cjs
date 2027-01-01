@@ -16,6 +16,7 @@ async function screen(answer) {
         classList: { remove: () => { elements[id].hidden = false; } },
     });
     const visited = [];
+    const opened = [];
     const sandbox = {
         window: {
             __TAURI__: { tauri: { invoke: async () => answer() }, event: {} },
@@ -23,12 +24,14 @@ async function screen(answer) {
             addEventListener() {},
         },
         document: { getElementById: element },
+        openGuardian: () => opened.push('open'),
+        closeGuardian: () => opened.push('close'),
     };
     vm.runInNewContext(read('mainConfig.js'), Object.assign(sandbox, {
         SERVICE_KEY: '', OVERLAY_KEY: '', PROTECTIVE_DNS_KEY: '', CONTENT_KEY: '', WATCHDOG_KEY: '', SCREEN_KEY: '',
     }));
     await sandbox.initializeUninstallProtection();
-    return { input: element('uninstallProtection'), row: element('uninstallProtectionRow'), visited };
+    return { input: element('uninstallProtection'), row: element('uninstallProtectionRow'), close: element('guardianClose'), visited, opened };
 }
 
 test('the switch is hidden unless signed in with Google', async () => {
@@ -43,18 +46,21 @@ test('the switch shows whether protection is on', async () => {
     assert.equal((await screen(() => false)).input.checked, false);
 });
 
-test('flipping the switch keeps its state and opens the protection screen', async () => {
+test('flipping the switch keeps its state and opens a pop-up on the same page', async () => {
     for (const state of [true, false]) {
         const shown = await screen(() => state);
         shown.input.checked = !state;
         shown.input.listeners.change();
+        shown.close.listeners.click();
         assert.equal(shown.input.checked, state);
-        assert.deepEqual(shown.visited, ['dashboard.html?view=guardian']);
+        assert.deepEqual(shown.visited, []);
+        assert.deepEqual(shown.opened, ['open', 'close']);
     }
 });
 
-test('the Dashboard no longer lists uninstall protection', () => {
-    assert.ok(!read('dashboard.html').includes('guardianOption'));
-    assert.ok(!read('dashboard.js').includes('guardianOption'));
-    assert.match(read('dashboard.html'), /id="view-guardian"/);
+test('uninstall protection lives on the main screen only', () => {
+    assert.ok(!read('dashboard.html').includes('guardian'));
+    assert.ok(!read('dashboard.js').includes('Guardian'));
+    assert.match(read('index.html'), /id="guardianModal" hidden/);
+    assert.match(read('index.html'), /src="guardian.js"/);
 });

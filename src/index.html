@@ -170,6 +170,70 @@
             z-index: 9999;
             display: none;
         }
+
+        #guardianModal {
+            position: fixed;
+            inset: 0;
+            background: rgba(0, 0, 0, 0.7);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            z-index: 2000;
+        }
+
+        #guardianModal[hidden] {
+            display: none;
+        }
+
+        #guardianBox {
+            background: white;
+            color: #222;
+            border-radius: 10px;
+            padding: 20px 24px;
+            width: 480px;
+            max-width: 90vw;
+            max-height: 90vh;
+            overflow-y: auto;
+        }
+
+        #guardianBox h2 {
+            margin: 0 0 12px;
+            font-size: 19px;
+            color: #0047AB;
+        }
+
+        #guardianBox ul {
+            padding-left: 20px;
+            line-height: 1.5;
+        }
+
+        #guardianPasswords {
+            font-family: monospace;
+            user-select: text;
+        }
+
+        #guardianPasswords:empty {
+            display: none;
+        }
+
+        #guardianBox button {
+            margin: 10px 8px 0 0;
+            padding: 6px 14px;
+            border: none;
+            border-radius: 4px;
+            background: #0047AB;
+            color: white;
+            cursor: pointer;
+        }
+
+        #guardianBox button.danger {
+            background: #c0392b;
+        }
+
+        #guardianBox button:disabled {
+            opacity: 0.6;
+            cursor: default;
+        }
     </style>
 </head>
 <body>
@@ -247,7 +311,18 @@
 
 </div>
 
+<div id="guardianModal" hidden>
+    <div id="guardianBox" role="dialog" aria-modal="true" aria-labelledby="guardianHeading">
+        <h2 id="guardianHeading">Uninstall protection</h2>
+        <div id="guardianBody"></div>
+        <ul id="guardianPasswords"></ul>
+        <p id="guardianMessage"></p>
+        <button type="button" id="guardianClose">Close</button>
+    </div>
+</div>
+
 <script src="settingKeys.js"></script>
+<script src="guardian.js"></script>
 <script src="mainConfig.js"></script>
 </body>
 </html>

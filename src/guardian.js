@@ -1,4 +1,4 @@
-const guardianErase = 'I understand that my Windows account will no longer be an administrator, and that Windows will sign me out.';
+const guardianErase = 'I understand I will lose administrator rights and be signed out.';
 let guardianTimer = null;
 
 function guardianTime(ms) {
@@ -29,9 +29,10 @@ function guardianTick(ms, show, done) {
 }
 
 const guardianWarnings = [
-    'Turning this on creates a second administrator called EagleGuardian and makes your account a standard one. Its password is kept encrypted on the server and given back only after your delay or your partner\u2019s approval.',
-    'Protective Service stays on, because it makes the change and gives your account back later.',
-    'Windows signs you out 60 seconds after you turn this on, and anything not saved is lost. Save your work first.',
+    'Creates a second administrator, EagleGuardian, and makes your account a standard one.',
+    'Its password is given back only after your delay or your partner\u2019s approval.',
+    'Protective Service stays on.',
+    'Windows signs you out 60 seconds later. Save your work first.',
 ];
 const guardianPrompt = 'Protective Service is off, so Windows will first ask your permission to turn it on.';
 
@@ -47,11 +48,11 @@ function guardianScreen({ server, computer }) {
     }
     if (computer.admin) {
         const notes = [
-            'Your Windows account is an administrator, so Eagle Blocker can be removed at any time.',
+            'Right now Eagle Blocker can be removed at any time.',
             ...guardianWarnings,
         ];
         if (computer.other_admins.length) {
-            notes.push(`These other accounts are administrators and can still remove the app: ${computer.other_admins.join(', ')}.`);
+            notes.push(`These administrators can still remove the app: ${computer.other_admins.join(', ')}.`);
         }
         return { notes, actions: ['setup'] };
     }
@@ -59,7 +60,7 @@ function guardianScreen({ server, computer }) {
         return { notes: ['Your Windows account is already not an administrator, so there is nothing to lock here.'], actions: [] };
     }
     return {
-        notes: ['Uninstall protection is on. Removing Eagle Blocker needs the EagleGuardian password.'],
+        notes: ['Uninstall protection is on.', 'Removing Eagle Blocker needs the EagleGuardian password.'],
         actions: guardianRelease(server),
     };
 }
@@ -90,9 +91,9 @@ const guardianButtons = {
 async function turnOnGuardian() {
     const signOutInMs = await invoke('guardian_computer', { step: 'setup' });
     if (!signOutInMs) return true;
-    const body = byId('guardianBody');
+    const body = guardianById('guardianBody');
     body.textContent = '';
-    const notice = element('p', '');
+    const notice = guardianElement('p', '');
     body.appendChild(notice);
     guardianTick(signOutInMs, left => {
         notice.textContent = `Uninstall protection is on. Windows signs you out in ${guardianClock(left)}. Save your work now.`;
@@ -102,46 +103,107 @@ async function turnOnGuardian() {
 
 async function showGuardianPasswords() {
     const { passwords } = await invoke('guardian_reveal');
-    const list = byId('guardianPasswords');
+    if (!guardianIsOpen()) return false;
+    const list = guardianById('guardianPasswords');
     list.textContent = '';
     if (passwords.length > 1) {
-        list.appendChild(element('li', 'An earlier change did not finish, so try these in order:'));
+        list.appendChild(guardianElement('li', 'An earlier change did not finish, so try these in order:'));
     }
-    passwords.forEach(password => list.appendChild(element('li', password, 'password')));
+    passwords.forEach(password => list.appendChild(guardianElement('li', password, 'password')));
     return false;
+}
+
+function guardianById(id) {
+    return document.getElementById(id);
+}
+
+function guardianElement(tag, text, className) {
+    const node = document.createElement(tag);
+    node.textContent = text;
+    if (className) node.className = className;
+    return node;
+}
+
+function guardianSay(text) {
+    guardianById('guardianMessage').textContent = text;
+}
+
+async function guardianRun(action) {
+    try {
+        guardianSay('');
+        await action();
+    } catch (error) {
+        guardianSay(String(error));
+    }
+}
+
+function guardianIsOpen() {
+    return !guardianById('guardianModal').hidden;
+}
+
+function guardianClear() {
+    clearInterval(guardianTimer);
+    guardianById('guardianBody').textContent = '';
+    guardianById('guardianPasswords').textContent = '';
+}
+
+function openGuardian() {
+    guardianClear();
+    guardianById('guardianModal').hidden = false;
+    return guardianRun(async () => {
+        guardianSay('Loading...');
+        await loadGuardian();
+        guardianSay('');
+    });
+}
+
+async function closeGuardian() {
+    guardianById('guardianModal').hidden = true;
+    guardianClear();
+    guardianSay('');
+    const on = await invoke('guardian_switch').catch(() => null);
+    if (on !== null) guardianById('uninstallProtection').checked = on;
 }
 
 function guardianActionButton(name) {
     const [label, action] = guardianButtons[name];
-    const node = button(label, async () => {
-        if (name === 'setup' && !byId('guardianAgree').checked) {
-            say('Tick the box first.');
-            return;
-        }
-        say('Working...');
-        const reload = await action();
-        say('');
-        if (reload !== false) await loadGuardian();
-    }, name === 'setup' || name === 'restore' ? 'danger' : undefined);
+    const node = guardianElement('button', label, name === 'setup' || name === 'restore' ? 'danger' : undefined);
+    node.addEventListener('click', async () => {
+        node.disabled = true;
+        await guardianRun(async () => {
+            if (name === 'setup' && !guardianById('guardianAgree').checked) {
+                guardianSay('Tick the box first.');
+                return;
+            }
+            guardianSay('Working...');
+            const reload = await action();
+            guardianSay('');
+            if (reload !== false) await loadGuardian();
+        });
+        node.disabled = false;
+    });
     return node;
 }
 
 async function loadGuardian() {
     clearInterval(guardianTimer);
     const overview = await invoke('guardian_overview');
-    const body = byId('guardianBody');
+    if (!guardianIsOpen()) return;
+    const body = guardianById('guardianBody');
     body.textContent = '';
-    byId('guardianPasswords').textContent = '';
+    guardianById('guardianPasswords').textContent = '';
     if (!overview.eligible) {
-        body.appendChild(element('p', 'Sign in with Google to use this.'));
+        body.appendChild(guardianElement('p', 'Sign in with Google to use this.'));
         return;
     }
     const screen = guardianScreen(overview);
-    screen.notes.forEach(note => body.appendChild(element('p', note)));
+    const list = guardianElement('ul', '');
+    screen.notes.forEach(note => list.appendChild(guardianElement('li', note)));
+    body.appendChild(list);
     const request = overview.server.request;
     const waiting = guardianWaiting(request);
     if (waiting) {
-        const line = element('p', waiting);
+        const line = guardianElement('p', waiting);
         body.appendChild(line);
         if (request.method !== 'partner') {
             guardianTick(Math.max(request.remainingMs, 3000), left => {
@@ -150,7 +212,7 @@ async function loadGuardian() {
         }
     }
     if (screen.actions.includes('setup')) {
-        const label = element('label', ` ${guardianErase}`);
+        const label = guardianElement('label', ` ${guardianErase}`);
         const box = document.createElement('input');
         box.type = 'checkbox';
         box.id = 'guardianAgree';
@@ -163,5 +225,5 @@ async function loadGuardian() {
 }
 
 if (typeof module !== 'undefined') {
-    module.exports = { guardianScreen, guardianWaiting, guardianTime, guardianClock, guardianTick };
+    module.exports = { guardianScreen, guardianWaiting, guardianTime, guardianClock, guardianTick, openGuardian, closeGuardian };
 }

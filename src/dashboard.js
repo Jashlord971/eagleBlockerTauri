@@ -185,7 +185,6 @@ const viewTitles = {
     partner: 'My accountability partner',
     mentees: 'People I hold accountable',
     notifications: 'Notifications',
-    guardian: 'Uninstall protection',
     support: 'Request support',
     override: 'Override code',
 };
@@ -211,7 +210,7 @@ async function showView(name) {
     if (name === 'override') return showOverrideAttempts();
     if (needsSignIn || !name || name === 'support' || name === 'account') return;
     say('Loading...');
-    const loaders = { pending: loadPending, guardian: loadGuardian };
+    const loaders = { pending: loadPending };
     await (loaders[name] || load)();
     say('');
 }
