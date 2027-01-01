@@ -107,6 +107,7 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 const OVERLAY_LABEL: &str = "overlay_window";
 const CONFIRM_DIALOG_LABEL: &str = "confirmDialog";
 const DNS_DIALOG_LABEL: &str = "dnsDialog";
+const CLOSE_NOTICE_LABEL: &str = "closeNoticeDialog";
 static DIALOG_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 static OVERLAY_PROCESSES: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| Mutex::new(HashSet::new()));
 static SHOWN_OVERLAY: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
@@ -2485,8 +2486,31 @@ fn process_base_name(name: &str) -> String {
     lowered.strip_suffix(".exe").unwrap_or(&lowered).to_string()
 }
 
-fn close_refused(window_label: &str) -> bool {
-    window_label == "main"
+fn close_refused(window_label: &str, preferences: &Map<String, Value>) -> bool {
+    window_label == "main" && tamper_protection_on(preferences)
+}
+
+fn show_close_notice(app_handle: tauri::AppHandle) {
+    let open = app_handle.windows().into_iter().find(|(label, _)| label.starts_with(CLOSE_NOTICE_LABEL));
+    if let Some((_, notice)) = open {
+        let _ = notice.set_focus();
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let label = format!("{}-{}", CLOSE_NOTICE_LABEL, DIALOG_SEQUENCE.fetch_add(1, Ordering::SeqCst));
+        let built = tauri::WindowBuilder::new(&app_handle, label, tauri::WindowUrl::App("closeNotice.html".into()))
+            .title("App protection")
+            .inner_size(450.0, 250.0)
+            .resizable(false)
+            .maximizable(false)
+            .minimizable(false)
+            .always_on_top(true)
+            .focused(true)
+            .build();
+        if let Err(e) = built {
+            eprintln!("the close notice could not be shown: {e}");
+        }
+    });
 }
 
 fn closable_process(window_label: &str, process: &str, allowed: &HashSet<String>, own_exe: &str) -> Result<String, String> {
@@ -2535,7 +2559,7 @@ fn close_invoking_window(window: tauri::Window) -> Result<(), String> {
 }
 
 fn is_dialog_label(label: &str) -> bool {
-    label.starts_with(CONFIRM_DIALOG_LABEL) || label.starts_with(DNS_DIALOG_LABEL)
+    [CONFIRM_DIALOG_LABEL, DNS_DIALOG_LABEL, CLOSE_NOTICE_LABEL].iter().any(|prefix| label.starts_with(prefix))
 }
 
 fn dialog_page(
@@ -4252,8 +4276,11 @@ fn main() {
         .on_window_event(|event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event.event() {
                 let label  = event.window().label();
-                if close_refused(label) {
+                let app = event.window().app_handle();
+                let preferences = get_preferences_path(&app).and_then(|path| read_preferences_file(&path)).unwrap_or_default();
+                if close_refused(label, &preferences) {
                     api.prevent_close();
+                    show_close_notice(app);
                 }
                 if label.starts_with(OVERLAY_LABEL) {
                     if protective_service::DOWN.load(Ordering::SeqCst) {
@@ -5120,10 +5147,19 @@ mod tests {
     }
 
     #[test]
-    fn only_the_app_window_refuses_to_close() {
-        assert!(close_refused("main"));
-        assert!(!close_refused("confirmDialog-1"));
-        assert!(!close_refused("overlay_window"));
+    fn the_app_window_refuses_to_close_only_under_app_protection() {
+        let on = prefs_with(Some(true), None);
+        assert!(close_refused("main", &on));
+        assert!(!close_refused("confirmDialog-1", &on));
+        assert!(!close_refused("closeNoticeDialog-1", &on));
+        assert!(!close_refused("overlay_window", &on));
+        assert!(!close_refused("main", &prefs_with(Some(false), Some(true))));
+        assert!(!close_refused("main", &Map::new()));
+
+        let mut signed_out_of_it = on.clone();
+        signed_out_of_it.insert(SIGNED_OUT_KEY.to_string(), Value::Bool(true));
+        assert!(!close_refused("main", &signed_out_of_it));
+        assert!(is_dialog_label("closeNoticeDialog-1"));
     }
 
     fn prefs_with(watchdog: Option<bool>, protection: Option<bool>) -> Map<String, Value> {

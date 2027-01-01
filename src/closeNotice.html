@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <style>
+    body {
+      margin: 0;
+      background-color: #0047AB;
+      color: white;
+      font-family: sans-serif;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      height: 100vh;
+    }
+
+    .modal-content {
+      padding: 20px;
+      width: 400px;
+      max-width: 90%;
+    }
+
+    h2 {
+      margin: 0;
+      font-size: 20px;
+    }
+
+    .modal-buttons {
+      display: flex;
+      justify-content: flex-end;
+      margin-top: 20px;
+    }
+
+    .modal-buttons button {
+      padding: 8px 16px;
+      font-size: 14px;
+      font-weight: bold;
+      cursor: pointer;
+      border: none;
+      border-radius: 4px;
+      background-color: white;
+      color: #0047AB;
+    }
+  </style>
+</head>
+<body>
+
+<div class="modal-content">
+  <h2>Eagle Blocker stays open</h2>
+  <p>Settings and App Protection is on, so this window cannot be closed. Keeping it open is part of protecting the app.</p>
+  <p>You can minimise it instead.</p>
+  <div class="modal-buttons">
+    <button id="okBtn">OK</button>
+  </div>
+</div>
+
+<script src="closeNotice.js"></script>
+
+</body>
+</html>
