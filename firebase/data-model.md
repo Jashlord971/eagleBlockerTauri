@@ -28,11 +28,13 @@ flowchart LR
   "invites": { "<menteeUid>": { "<partnerUid>": true } },
   "partnerships": { "<menteeUid>": { "partnerUid": "", "partnerEmail": "" } },
   "mentees": { "<partnerUid>": { "<menteeUid>": "<email>" } },
-  "shared": { "<menteeUid>": { "settings": {}, "lists": {}, "lastSeenAt": 0 } },
+  "shared": { "<menteeUid>": { "settings": {}, "lists": {}, "lastSeenAt": 0, "apps": [] } },
+  "edits": { "<menteeUid>": { "<id>": { "fromUid": "", "edits": "[]", "at": 0 } } },
   "notifications": {
     "<recipientUid>": {
       "<id>": {
-        "fromUid": "", "fromEmail": "", "action": "add_partner | remove_partner | change | partner_left | turn_on | not_seen | seen_again | app_removed",
+        "fromUid": "", "fromEmail": "", "action": "add_partner | remove_partner | change | partner_left | turn_on | partner_changes | not_seen | seen_again | app_removed",
+        "summary": "",
         "isRequest": true, "at": 0, "response": false, "requestId": "",
         "settingId": "", "target": 0, "read": false, "handled": false
       }
@@ -48,7 +50,9 @@ flowchart LR
 - Logging out waits for the time delay or the partner, whichever the user chose.
 - Each change is approved by a time delay or by the partner, chosen at the time. A waiting request can be cancelled, which removes it from the partner's list.
 - A change is applied only when the current partner approves exactly what this PC asked for.
-- A partner can turn Content Protection and screen protection on, never off. Content Protection needs Settings and App Protection to be on already.
+- A partner can turn protections on and off and change the delay, block screen time and message, DNS level, blocked and allowed websites, blocked apps and app limits. They cannot turn Protective Service on or off. Content Protection needs Settings and App Protection.
+- A partner's changes wait at `edits/{menteeUid}`. Only the current partner can add one. The partner can read and cancel their own, and the mentee can read and delete them. The mentee's PC applies them without a delay and deletes them afterwards, so an entry that still exists is pending. Anything it could not apply is listed in `shared/{menteeUid}/failed`.
+- The mentee's installed app names and icons are shared with the partner, refreshed at most hourly.
 - A partner reads `shared` and their own `notifications`, never `users`.
 - Support can put an 8-digit code at `overrideCodes/<uid>`, from the Firebase console. The account holder can use it once to set the delay to 0. They can read and delete it, never create or change it.
 - Support can put an 8-digit code at `serviceCodes/<uid>`. It only hides the Protective Service overlay, for 3 days or until the service is restored. It works once and follows the same read and delete rules.

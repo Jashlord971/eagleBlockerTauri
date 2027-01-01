@@ -15,6 +15,7 @@ mod bundled_lists;
 mod cloud;
 mod live_sync;
 mod account_data;
+mod partner_edits;
 mod account_release;
 mod overview_cache;
 mod dpapi;
@@ -49,6 +50,8 @@ mod protective_service;
 mod service_parachute;
 #[cfg(test)]
 mod signed_out_tests;
+#[cfg(test)]
+mod partner_emulator_tests;
 mod trusted_clock;
 mod uninstall_listing;
 mod vpn_extensions;
@@ -2857,6 +2860,119 @@ fn apply_remote_switch(app_handle: &tauri::AppHandle, setting_id: &str) -> Resul
     Ok(())
 }
 
+struct PartnerTarget<'a> {
+    app_handle: &'a tauri::AppHandle,
+}
+
+impl PartnerTarget<'_> {
+    fn store(&self, key: &str, value: Value) -> Result<(), String> {
+        store_preference(key.to_string(), value, self.app_handle.clone())
+    }
+
+    fn settle(&self, setting_id: &str) -> Result<(), String> {
+        cancel_countdown_timer(setting_id.to_string(), self.app_handle.clone())?;
+        accountability::forget(self.app_handle, setting_id).map(|_| ())
+    }
+
+    fn unlocked(&self, flags: &[&str], change: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        for flag in flags {
+            self.store(flag, Value::Bool(true))?;
+        }
+        change().inspect_err(|_| {
+            for flag in flags {
+                let _ = self.store(flag, Value::Bool(false));
+            }
+        })
+    }
+
+    fn set_value(&self, setting_id: &str, ms: u64, current: u64) -> Result<(), String> {
+        if ms < current {
+            let change = accountability::Change { setting_id: setting_id.to_string(), target: Some(ms) };
+            return apply_approved_change(self.app_handle, &change);
+        }
+        self.settle(setting_id)?;
+        self.store(setting_id, Value::from(ms))
+    }
+}
+
+impl partner_edits::Target for PartnerTarget<'_> {
+    fn preferences(&self) -> Result<Map<String, Value>, String> {
+        read_preferences_file(&get_preferences_path(self.app_handle)?)
+    }
+
+    fn blocks(&self) -> Result<Map<String, Value>, String> {
+        read_json_map(&get_app_file_path(self.app_handle, "blockData.json")?)
+    }
+
+    fn write_blocks(&self, blocks: &Map<String, Value>) -> Result<(), String> {
+        write_json_map(&get_app_file_path(self.app_handle, "blockData.json")?, blocks)
+    }
+
+    fn turn_on(&self, key: &str) -> Result<(), String> {
+        let app_handle = self.app_handle.clone();
+        self.settle(key)?;
+        match key {
+            WATCHDOG_KEY => tauri::async_runtime::block_on(start_watchdog(app_handle)).map(|_| ()),
+            CONTENT_KEY => {
+                let prefs = self.preferences()?;
+                if !content_may_turn_on(&prefs, cfg!(debug_assertions)) {
+                    return Err("turn on Settings and App Protection first".to_string());
+                }
+                if !dns_is_on(&prefs) {
+                    let strict = prefs.get(DNS_STRICT).and_then(Value::as_bool).unwrap_or(true);
+                    tauri::async_runtime::block_on(turn_on_dns(strict, app_handle.clone()))?;
+                }
+                self.store(key, Value::Bool(true))?;
+                turn_on_settings_and_app_protection(app_handle).map(|_| ())
+            }
+            _ => self.store(key, Value::Bool(true)),
+        }
+    }
+
+    fn turn_off(&self, key: &str) -> Result<(), String> {
+        let app_handle = self.app_handle.clone();
+        self.settle(key)?;
+        match key {
+            CONTENT_KEY => self.unlocked(&[DNS_UNLOCKED, SETTINGS_UNLOCKED], || {
+                tauri::async_runtime::block_on(stop_settings_and_app_protection(app_handle)).map(|_| ())
+            }),
+            WATCHDOG_KEY => self.unlocked(&[WATCHDOG_UNLOCKED], || {
+                tauri::async_runtime::block_on(stop_watchdog(app_handle)).map(|_| ())
+            }),
+            SCREEN_KEY => self.unlocked(&[SCREEN_UNLOCKED], || turn_off_screen_protection(app_handle)),
+            _ => self.store(key, Value::Bool(false)),
+        }
+    }
+
+    fn set_delay(&self, ms: u64) -> Result<(), String> {
+        let current = get_delay_time_out(self.app_handle.clone())?;
+        self.set_value(DELAY_SETTINGS, ms, current)
+    }
+
+    fn set_overlay_timeout(&self, ms: u64) -> Result<(), String> {
+        self.set_value(overlay_guard::KEY, ms, overlay_timeout_now(self.app_handle))
+    }
+
+    fn set_overlay_message(&self, message: &str) -> Result<(), String> {
+        self.store(overlay_message::KEY, Value::from(message))
+    }
+
+    fn set_strict_dns(&self, strict: bool) -> Result<(), String> {
+        if !dns_is_on(&self.preferences()?) {
+            return Err("turn on Content Protection first".to_string());
+        }
+        let change = || tauri::async_runtime::block_on(turn_on_dns(strict, self.app_handle.clone()));
+        if strict {
+            return change();
+        }
+        self.unlocked(&[DNS_LENIENT_UNLOCKED], change)
+    }
+}
+
+fn apply_partner_edits(app_handle: &tauri::AppHandle, edits: &[partner_edits::Edit]) -> Vec<partner_edits::Failure> {
+    partner_edits::apply(edits, &PartnerTarget { app_handle })
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     fn GetTickCount64() -> u64;
@@ -4227,6 +4343,8 @@ fn main() {
             accountability::delete_notification,
             accountability::mentee_account,
             accountability::stop_mentoring,
+            accountability::change_for_mentee,
+            accountability::cancel_mentee_change,
             accountability::turn_on_for_mentee
         ])
         .run(tauri::generate_context!())

@@ -11,7 +11,9 @@ use tauri::Manager;
 
 use crate::account::{self, Account, Files};
 use crate::approval;
+use crate::installed_apps::InstalledApp;
 use crate::overview_cache;
+use crate::partner_edits::{self, Edit, Failure};
 use crate::cloud::{self, Database, Firebase, Paths, Vault, WindowsVault};
 
 const ADD_PARTNER: &str = "add_partner";
@@ -19,12 +21,19 @@ const REMOVE_PARTNER: &str = "remove_partner";
 const CHANGE: &str = "change";
 const PARTNER_LEFT: &str = "partner_left";
 const TURN_ON: &str = "turn_on";
+const PARTNER_CHANGES: &str = "partner_changes";
+const MAX_EDIT_BYTES: usize = 20_000;
+const APPS_EVERY_MS: u64 = 60 * 60 * 1000;
 pub const REMOTE_SWITCHES: [&str; 2] = [crate::CONTENT_KEY, crate::SCREEN_KEY];
 const RATE_LIMIT_MS: u64 = 6 * 60 * 60 * 1000;
 const STALE_AFTER_MS: u64 = 2 * 24 * 60 * 60 * 1000;
 const STATE_FILE: &str = "accountability.json";
-const SHARED_SETTINGS: [&str; 6] = [
+const SHARED_SETTINGS: [&str; 10] = [
     "delayTimeOut",
+    crate::overlay_guard::KEY,
+    crate::overlay_message::KEY,
+    crate::NEW_INSTALLS_KEY,
+    crate::SERVICE_KEY,
     crate::CONTENT_KEY,
     crate::PROTECTIVE_DNS_KEY,
     crate::DNS_STRICT,
@@ -60,6 +69,7 @@ pub struct State {
     pub invite: Option<Invite>,
     pub removal_at: Option<u64>,
     pub changes: BTreeMap<String, Change>,
+    pub apps_at: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -335,7 +345,17 @@ pub fn shared_view(preferences: &Map<String, Value>, blocks: &Map<String, Value>
 }
 
 pub fn mentee(database: &dyn Database, me: &Me, uid: &str) -> Result<Value, String> {
-    database.get(&format!("shared/{uid}"), &me.token)
+    let mut found = database.get(&format!("shared/{uid}"), &me.token)?;
+    if let Some(shared) = found.as_object_mut() {
+        let pending: Vec<Value> = queued(database, me, uid)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(_, value)| text(value, "fromUid") == me.uid)
+            .flat_map(|(id, value)| edits_in(&value).into_iter().map(move |edit| json!({ "id": id, "edit": edit })))
+            .collect();
+        shared.insert("pending".to_string(), json!(pending));
+    }
+    Ok(found)
 }
 
 pub fn sync(database: &dyn Database, me: &Me, state: &mut State, shared: &Value) -> Result<Vec<Change>, String> {
@@ -352,15 +372,17 @@ pub fn sync(database: &dyn Database, me: &Me, state: &mut State, shared: &Value)
     }
 
     let partner = partner_of(database, me, &me.uid)?;
-    let mut published = Map::new();
     if partner.is_some() {
-        published.insert(me.uid.clone(), shared.clone());
-        database.update("shared", &me.token, &Value::Object(published))?;
+        database.update(&format!("shared/{}", me.uid), &me.token, shared)?;
         state.invite = None;
     } else if state.partner.is_some() {
+        let mut published = Map::new();
         published.insert(me.uid.clone(), Value::Null);
         database.update("shared", &me.token, &Value::Object(published))?;
         state.changes.clear();
+    }
+    if state.partner != partner {
+        state.apps_at = None;
     }
     state.partner = partner;
 
@@ -419,6 +441,131 @@ pub fn remote_switches(database: &dyn Database, me: &Me, state: &State) -> Resul
         }
     }
     Ok(wanted)
+}
+
+pub fn send_edits(database: &dyn Database, me: &Me, mentee: &str, edits: &[Edit], id: &str) -> Result<(), String> {
+    if partner_of(database, me, mentee)?.is_none_or(|partner| partner.uid != me.uid) {
+        return Err("You are no longer their accountability partner".to_string());
+    }
+    if edits.is_empty() || edits.len() > partner_edits::MAX_EDITS {
+        return Err("Save between 1 and 100 changes at a time".to_string());
+    }
+    let edits = edits.iter().map(partner_edits::check).collect::<Result<Vec<_>, _>>()?;
+    let mut changes = Map::new();
+    let replaced: Vec<String> = edits.iter().map(partner_edits::edit_key).collect();
+    for (old, value) in queued(database, me, mentee)? {
+        if text(&value, "fromUid") == me.uid && edits_in(&value).iter().any(|edit| replaced.contains(&partner_edits::edit_key(edit))) {
+            changes.insert(format!("edits/{mentee}/{old}"), Value::Null);
+        }
+    }
+    for (number, edit) in edits.iter().enumerate() {
+        let sent = serde_json::to_string(&[edit]).map_err(|e| e.to_string())?;
+        if sent.len() > MAX_EDIT_BYTES {
+            return Err("One of those changes is too long to send".to_string());
+        }
+        changes.insert(
+            format!("edits/{mentee}/{id}-{number:03}"),
+            json!({ "fromUid": me.uid, "edits": sent, "at": { ".sv": "timestamp" } }),
+        );
+    }
+    let mut message = notification(me, PARTNER_CHANGES, false);
+    message.insert("summary".to_string(), json!(partner_edits::summary(&edits)));
+    changes.insert(format!("notifications/{mentee}/{id}"), Value::Object(message));
+    database.update("", &me.token, &Value::Object(changes))
+}
+
+fn queued(database: &dyn Database, me: &Me, mentee: &str) -> Result<Vec<(String, Value)>, String> {
+    let found = database.get(&format!("edits/{mentee}"), &me.token)?;
+    let mut list: Vec<(String, Value)> = found.as_object().cloned().unwrap_or_default().into_iter().collect();
+    list.sort_by_key(|(id, value)| (value.get("at").and_then(Value::as_u64).unwrap_or(0), id.clone()));
+    Ok(list)
+}
+
+fn edits_in(value: &Value) -> Vec<Edit> {
+    serde_json::from_str(text(value, "edits")).unwrap_or_default()
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Waiting {
+    pub ids: Vec<String>,
+    pub edits: Vec<Edit>,
+}
+
+pub fn take_edits(database: &dyn Database, me: &Me, state: &State) -> Result<Waiting, String> {
+    let partner = state.partner.as_ref().map(|partner| partner.uid.as_str());
+    let mut waiting = Waiting::default();
+    let mut dropped = Map::new();
+    for (id, value) in queued(database, me, &me.uid)? {
+        let edits = edits_in(&value);
+        if partner != Some(text(&value, "fromUid")) || edits.is_empty() {
+            dropped.insert(id, Value::Null);
+        } else if waiting.edits.len() + edits.len() <= partner_edits::MAX_EDITS {
+            waiting.ids.push(id);
+            waiting.edits.extend(edits);
+        }
+    }
+    if !dropped.is_empty() {
+        database.update(&format!("edits/{}", me.uid), &me.token, &Value::Object(dropped))?;
+    }
+    Ok(waiting)
+}
+
+pub fn finish_edits(
+    database: &dyn Database,
+    me: &Me,
+    ids: &[String],
+    shared: &Value,
+    failures: &[Failure],
+) -> Result<(), String> {
+    let mut published = shared.clone();
+    published["failed"] = json!(failures);
+    database.update(&format!("shared/{}", me.uid), &me.token, &published)?;
+    let done: Map<String, Value> = ids.iter().map(|id| (id.clone(), Value::Null)).collect();
+    database.update(&format!("edits/{}", me.uid), &me.token, &Value::Object(done))
+}
+
+pub fn cancel_edit(database: &dyn Database, me: &Me, mentee: &str, id: &str) -> Result<(), String> {
+    if id.is_empty() || id.contains('/') {
+        return Err("That change could not be found".to_string());
+    }
+    let mut changes = Map::new();
+    changes.insert(id.to_string(), Value::Null);
+    database.update(&format!("edits/{mentee}"), &me.token, &Value::Object(changes))
+}
+
+pub fn report_failures(database: &dyn Database, me: &Me, state: &State, failures: &[Failure], id: &str) -> Result<(), String> {
+    let Some(partner) = state.partner.as_ref().filter(|_| !failures.is_empty()) else {
+        return Ok(());
+    };
+    let lines: Vec<&str> = failures.iter().map(|failure| failure.message.as_str()).collect();
+    let summary: String = format!("Could not apply:\n{}", lines.join("\n")).chars().take(1900).collect();
+    let mut message = notification(me, PARTNER_CHANGES, false);
+    message.insert("summary".to_string(), json!(summary));
+    let mut changes = Map::new();
+    changes.insert(id.to_string(), Value::Object(message));
+    database.update(&format!("notifications/{}", partner.uid), &me.token, &Value::Object(changes))
+}
+
+pub fn publish_apps(
+    database: &dyn Database,
+    me: &Me,
+    state: &mut State,
+    now: u64,
+    installed: &dyn Fn() -> Vec<InstalledApp>,
+) -> Result<(), String> {
+    if state.partner.is_none() || within(state.apps_at, now, APPS_EVERY_MS) {
+        return Ok(());
+    }
+    let mut changes = Map::new();
+    changes.insert("apps".to_string(), json!(installed()));
+    database.update(&format!("shared/{}", me.uid), &me.token, &Value::Object(changes))?;
+    state.apps_at = Some(now);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn change_for_mentee(app_handle: tauri::AppHandle, uid: String, edits: Vec<Edit>) -> Result<(), String> {
+    in_background(app_handle, move |database, me, _| send_edits(database, me, &uid, &edits, &new_id()?)).await
 }
 
 fn load_state(files: &dyn Files, path: &PathBuf, uid: &str) -> State {
@@ -572,6 +719,33 @@ pub async fn cancel_request(app_handle: tauri::AppHandle, setting_id: String) ->
     Ok(())
 }
 
+static APPLY_LOCK: Mutex<()> = Mutex::new(());
+
+fn apply_waiting_edits(app_handle: &tauri::AppHandle) -> Result<(), String> {
+    let Ok(_applying) = APPLY_LOCK.try_lock() else {
+        return Ok(());
+    };
+    let waiting = with_cloud(app_handle, |database, me, state| take_edits(database, me, state))?;
+    if waiting.edits.is_empty() {
+        return Ok(());
+    }
+    let failures = crate::apply_partner_edits(app_handle, &waiting.edits);
+    let _ = app_handle.emit_all("preferences-updated", json!({}));
+    let _ = app_handle.emit_all("block-data-updated", json!({}));
+    let preferences = saved_preferences(app_handle)?;
+    let blocks = crate::read_json_map(&crate::get_app_file_path(app_handle, "blockData.json")?)?;
+    let shared = shared_view(&preferences, &blocks);
+    with_cloud(app_handle, |database, me, state| {
+        finish_edits(database, me, &waiting.ids, &shared, &failures)?;
+        report_failures(database, me, state, &failures, &new_id()?)
+    })
+}
+
+#[tauri::command]
+pub async fn cancel_mentee_change(app_handle: tauri::AppHandle, uid: String, id: String) -> Result<(), String> {
+    in_background(app_handle, move |database, me, _| cancel_edit(database, me, &uid, &id)).await
+}
+
 pub fn sync_now(app_handle: &tauri::AppHandle) -> Result<(), String> {
     let preferences = saved_preferences(app_handle)?;
     let blocks = crate::read_json_map(&crate::get_app_file_path(app_handle, "blockData.json")?)?;
@@ -580,8 +754,14 @@ pub fn sync_now(app_handle: &tauri::AppHandle) -> Result<(), String> {
         let waiting = state.changes.len();
         let approved = sync(database, me, state, &shared)?;
         let switches = remote_switches(database, me, state)?;
+        if let Err(e) = publish_apps(database, me, state, now_ms(), &crate::installed_apps::list) {
+            eprintln!("the installed apps were not shared: {}", e);
+        }
         Ok((approved, switches, state.changes.len() < waiting))
     })?;
+    if let Err(e) = apply_waiting_edits(app_handle) {
+        eprintln!("the partner's changes could not be handled: {}", e);
+    }
     if answered {
         let _ = app_handle.emit_all("timer-updated", json!({}));
     }
@@ -1066,6 +1246,136 @@ mod tests {
         sync(&database, &me("sam"), &mut mine, &shared).unwrap();
         assert_eq!(database.at("shared/sam"), Value::Null);
         assert_eq!(mine.partner, None);
+    }
+
+    fn paired() -> State {
+        State { partner: Some(Person { uid: "pat".to_string(), email: "pat@example.com".to_string() }), ..state("sam") }
+    }
+
+    fn block(site: &str) -> Edit {
+        Edit::Website { site: site.to_string(), allowed: false, add: true }
+    }
+
+    #[test]
+    fn only_the_partner_can_send_valid_changes_and_the_mentee_takes_them_once() {
+        let database = partnered();
+        assert!(send_edits(&database, &me("eve"), "sam", &[block("a.com")], "e1").is_err());
+        assert!(send_edits(&database, &me("pat"), "sam", &[], "e1").is_err());
+        assert!(send_edits(&database, &me("pat"), "sam", &[block("no site")], "e1").is_err());
+
+        send_edits(&database, &me("pat"), "sam", &[block("a.com")], "e1").unwrap();
+
+        let told = database.at("notifications/sam/e1");
+        assert_eq!(told["action"], json!("partner_changes"));
+        assert_eq!(told["summary"], json!("a.com added to blocked websites"));
+        let waiting = take_edits(&database, &me("sam"), &paired()).unwrap();
+        assert_eq!((waiting.ids.as_slice(), waiting.edits.as_slice()), (["e1-000".to_string()].as_slice(), [block("a.com")].as_slice()));
+        assert_eq!(take_edits(&database, &me("sam"), &paired()).unwrap(), waiting);
+
+        finish_edits(&database, &me("sam"), &waiting.ids, &json!({ "settings": {} }), &[]).unwrap();
+
+        assert_eq!(take_edits(&database, &me("sam"), &paired()).unwrap(), Waiting::default());
+    }
+
+    #[test]
+    fn the_partner_sees_what_is_pending_until_the_mentee_has_applied_it() {
+        let database = partnered();
+        database.update("shared/sam", "token", &json!({ "lastSeenAt": 5 })).unwrap();
+        send_edits(&database, &me("pat"), "sam", &[block("a.com"), block("b.com")], "e1").unwrap();
+
+        let pending = mentee(&database, &me("pat"), "sam").unwrap()["pending"].clone();
+        assert_eq!(pending[0]["id"], json!("e1-000"));
+        assert_eq!(pending[1]["edit"]["site"], json!("b.com"));
+
+        let waiting = take_edits(&database, &me("sam"), &paired()).unwrap();
+        let failed = Failure { edit: Some(block("b.com")), message: "b.com: no".to_string() };
+        finish_edits(&database, &me("sam"), &waiting.ids, &json!({ "lastSeenAt": 9 }), &[failed]).unwrap();
+
+        let seen = mentee(&database, &me("pat"), "sam").unwrap();
+        assert_eq!(seen["pending"], json!([]));
+        assert_eq!(seen["lastSeenAt"], json!(9));
+        assert_eq!(seen["failed"][0]["edit"]["site"], json!("b.com"));
+    }
+
+    struct QueueRefused(FakeDatabase);
+
+    impl Database for QueueRefused {
+        fn get(&self, path: &str, token: &str) -> Result<Value, String> {
+            if path.starts_with("edits/") {
+                return Err("the database could not be read".to_string());
+            }
+            self.0.get(path, token)
+        }
+
+        fn update(&self, path: &str, token: &str, changes: &Value) -> Result<(), String> {
+            self.0.update(path, token, changes)
+        }
+
+        fn refresh(&self, token: &str) -> Result<Session, String> {
+            self.0.refresh(token)
+        }
+    }
+
+    #[test]
+    fn the_mentee_still_shows_when_the_waiting_changes_cannot_be_read() {
+        let database = QueueRefused(partnered());
+        database.update("shared/sam", "token", &json!({ "lastSeenAt": 5 })).unwrap();
+
+        let seen = mentee(&database, &me("pat"), "sam").unwrap();
+
+        assert_eq!((seen["lastSeenAt"].clone(), seen["pending"].clone()), (json!(5), json!([])));
+    }
+
+    #[test]
+    fn a_newer_change_replaces_the_waiting_one_and_a_change_can_be_cancelled() {
+        let database = partnered();
+        send_edits(&database, &me("pat"), "sam", &[Edit::Delay { ms: 60_000 }, block("a.com")], "e1").unwrap();
+        send_edits(&database, &me("pat"), "sam", &[Edit::Delay { ms: 120_000 }], "e2").unwrap();
+
+        let waiting = take_edits(&database, &me("sam"), &paired()).unwrap();
+        assert_eq!(waiting.edits, [block("a.com"), Edit::Delay { ms: 120_000 }]);
+
+        assert!(cancel_edit(&database, &me("pat"), "sam", "a/b").is_err());
+        cancel_edit(&database, &me("pat"), "sam", "e1-001").unwrap();
+        assert_eq!(take_edits(&database, &me("sam"), &paired()).unwrap().edits, [Edit::Delay { ms: 120_000 }]);
+    }
+
+    #[test]
+    fn changes_from_anyone_but_the_current_partner_are_dropped() {
+        let database = partnered();
+        send_edits(&database, &me("pat"), "sam", &[block("a.com")], "e1").unwrap();
+
+        assert!(take_edits(&database, &me("sam"), &state("sam")).unwrap().edits.is_empty());
+        assert_eq!(database.at("edits/sam/e1-000"), Value::Null);
+    }
+
+    #[test]
+    fn the_partner_is_told_what_could_not_be_applied() {
+        let database = partnered();
+        report_failures(&database, &me("sam"), &paired(), &[], "f1").unwrap();
+        assert_eq!(database.at("notifications/pat/f1"), Value::Null);
+
+        let failed = Failure { edit: None, message: "Delay: denied".to_string() };
+        report_failures(&database, &me("sam"), &paired(), &[failed], "f2").unwrap();
+
+        assert_eq!(database.at("notifications/pat/f2/summary"), json!("Could not apply:\nDelay: denied"));
+    }
+
+    #[test]
+    fn installed_apps_are_shared_with_a_partner_once_an_hour_and_survive_a_sync() {
+        let database = partnered();
+        let apps = || vec![InstalledApp { display_name: "Game".into(), process_name: "game.exe".into(), path: String::new(), icon: None }];
+        let mut alone = state("sam");
+        publish_apps(&database, &me("sam"), &mut alone, APPS_EVERY_MS * 2, &apps).unwrap();
+        assert_eq!(database.at("shared/sam"), Value::Null);
+
+        let mut mine = paired();
+        publish_apps(&database, &me("sam"), &mut mine, APPS_EVERY_MS * 2, &apps).unwrap();
+        sync(&database, &me("sam"), &mut mine, &json!({ "settings": {} })).unwrap();
+        assert_eq!(database.at("shared/sam/apps")[0]["processName"], json!("game.exe"));
+
+        let none = || -> Vec<InstalledApp> { panic!("listed again too soon") };
+        publish_apps(&database, &me("sam"), &mut mine, APPS_EVERY_MS * 2 + 1, &none).unwrap();
     }
 
     #[test]

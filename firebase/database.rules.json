@@ -63,6 +63,19 @@
         ".write": "auth != null && auth.uid === $menteeUid"
       }
     },
+    "edits": {
+      "$menteeUid": {
+        ".read": "auth != null && (auth.uid === $menteeUid || root.child('partnerships').child($menteeUid).child('partnerUid').val() === auth.uid)",
+        "$id": {
+          ".write": "auth != null && ((!data.exists() && root.child('partnerships').child($menteeUid).child('partnerUid').val() === auth.uid) || (!newData.exists() && (auth.uid === $menteeUid || (data.child('fromUid').val() === auth.uid && root.child('partnerships').child($menteeUid).child('partnerUid').val() === auth.uid))))",
+          ".validate": "newData.hasChildren(['fromUid', 'edits', 'at'])",
+          "fromUid": { ".validate": "newData.val() === auth.uid" },
+          "edits": { ".validate": "newData.isString() && newData.val().length <= 20000" },
+          "at": { ".validate": "newData.isNumber()" },
+          "$other": { ".validate": false }
+        }
+      }
+    },
     "notifications": {
       "$recipientUid": {
         ".read": "auth != null && auth.uid === $recipientUid",
@@ -71,7 +84,8 @@
           ".validate": "newData.hasChildren(['fromUid', 'fromEmail', 'action', 'isRequest', 'at'])",
           "fromUid": { ".validate": "newData.val() === auth.uid" },
           "fromEmail": { ".validate": "newData.val() === auth.token.email" },
-          "action": { ".validate": "newData.val() === 'add_partner' || newData.val() === 'remove_partner' || newData.val() === 'change' || newData.val() === 'partner_left' || newData.val() === 'turn_on'" },
+          "action": { ".validate": "newData.val() === 'add_partner' || newData.val() === 'remove_partner' || newData.val() === 'change' || newData.val() === 'partner_left' || newData.val() === 'turn_on' || newData.val() === 'partner_changes'" },
+          "summary": { ".validate": "newData.isString() && newData.val().length <= 2000" },
           "isRequest": { ".validate": "newData.isBoolean()" },
           "at": { ".validate": "newData.isNumber()" },
           "response": { ".validate": "newData.isBoolean()" },

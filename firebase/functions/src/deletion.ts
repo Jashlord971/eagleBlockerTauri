@@ -74,6 +74,7 @@ export async function erase(db: Database, auth: Accounts, uid: string, now: numb
   }
 
   changes[`shared/${uid}`] = null;
+  changes[`edits/${uid}`] = null;
   changes[`notifications/${uid}`] = null;
   changes[`users/${uid}`] = null;
   changes[`overrideCodes/${uid}`] = null;

@@ -20,6 +20,20 @@
     #back { background: transparent; padding-left: 0; }
     #message { min-height: 20px; }
     [hidden], #options button[hidden] { display: none; }
+    #menteeDetails details { border-bottom: 1px solid #ddd; padding: 8px 0; }
+    #menteeDetails summary { cursor: pointer; font-weight: bold; color: #0047AB; }
+    .menteeRow { display: flex; align-items: center; gap: 8px; padding: 6px 0; }
+    .menteeRow > span:first-of-type { flex: 1; }
+    .menteeRow input[type="text"], .menteeRow select { flex: 1; }
+    .menteeRow input[type="number"] { width: 110px; }
+    .menteeRow textarea { flex: 2; min-height: 50px; }
+    .menteeDays { display: flex; flex-wrap: wrap; gap: 8px; }
+    .menteeDays input { width: auto; }
+    .menteeStatus { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+    .menteePending { color: #b9770e; font-weight: bold; }
+    .menteeFailed { color: #c0392b; }
+    .menteeRemoved { text-decoration: line-through; color: #777; }
+    .menteeSave { position: sticky; bottom: 0; background: white; padding: 6px 0; }
     #deleteDialog { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.7); display: flex; align-items: center; justify-content: center; }
     #deleteDialog[hidden] { display: none; }
     #deleteBox { background: #002f6c; border-radius: 10px; padding: 24px; max-width: 460px; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.5); }
@@ -115,6 +129,8 @@
   </div>
 
   <script src="settingKeys.js"></script>
+  <script src="appIcon.js"></script>
+  <script src="menteeEditor.js"></script>
   <script src="dashboard.js"></script>
 </body>
 </html>

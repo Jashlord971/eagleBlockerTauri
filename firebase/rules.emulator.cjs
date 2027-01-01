@@ -57,3 +57,19 @@ test('server-only records are closed to their own user', async () => {
     assert.equal(await send('DELETE', path, 'u1'), 401, path);
   }
 });
+
+test('only a partner can queue and cancel changes, and the mentee can clear them', async () => {
+  const edit = fromUid => ({ fromUid, edits: '[]', at: 1 });
+  assert.equal(await send('PUT', 'partnerships/m1', 'owner', { partnerUid: 'p1', partnerEmail: 'p@example.com' }), 200);
+  assert.equal(await send('PUT', 'edits/m1/e1', 'stranger', edit('stranger')), 401);
+  assert.equal(await send('PUT', 'edits/m1/e1', 'p1', edit('someone')), 401);
+  assert.equal(await send('PUT', 'edits/m1/e1', 'p1', edit('p1')), 200);
+  assert.equal(await send('GET', 'edits/m1', 'stranger'), 401);
+  assert.equal(await send('DELETE', 'edits/m1/e1', 'stranger'), 401);
+  assert.equal(await send('GET', 'edits/m1', 'p1'), 200);
+  assert.equal(await send('PUT', 'edits/m1/e1', 'p1', edit('p1')), 401);
+  assert.equal(await send('DELETE', 'edits/m1/e1', 'p1'), 200);
+  assert.equal(await send('PUT', 'edits/m1/e1', 'p1', edit('p1')), 200);
+  assert.equal(await send('GET', 'edits/m1', 'm1'), 200);
+  assert.equal(await send('PATCH', 'edits/m1', 'm1', { e1: null }), 200);
+});

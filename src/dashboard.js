@@ -69,6 +69,7 @@ function describe(note) {
             ? `${who} asks you to let them ${describeChange(note)}.`
             : `${who} ${outcome} your request to ${describeChange(note)}.`;
     }
+    if (note.action === 'partner_changes') return `${who}: ${note.summary || 'made changes'}`;
     if (note.action === 'turn_on') return `${who} turned on ${settingNames[note.settingId] || note.settingId}.`;
     if (note.action === 'partner_left') return `${who} is no longer your accountability partner.`;
     if (note.action === 'not_seen') {
@@ -103,50 +104,38 @@ function notificationRow(note) {
     return row;
 }
 
-function listBlock(title, items) {
-    const block = document.createElement('div');
-    block.appendChild(element('h3', title));
-    const list = document.createElement('ul');
-    const shown = items && items.length ? items : ['None'];
-    shown.forEach(item => list.appendChild(element('li', item)));
-    block.appendChild(list);
-    return block;
+const menteeEditors = new Map();
+let openMentee = null;
+let menteeClock = null;
+
+function editorFor(person) {
+    if (!menteeEditors.has(person.uid)) {
+        menteeEditors.set(person.uid, createMenteeEditor({
+            root: byId('menteeDetails'), person, invoke, say, current: () => openMentee === person.uid,
+        }));
+    }
+    return menteeEditors.get(person.uid);
 }
 
-function showMentee(person, account) {
-    document.getElementById('menteeSection').hidden = false;
-    document.getElementById('menteeTitle').textContent = person.email;
-    const details = document.getElementById('menteeDetails');
-    details.textContent = '';
-    if (!account) {
-        details.appendChild(element('p', 'Their computer has not shared anything yet.'));
-        return;
-    }
-    const settings = account.settings || {};
-    const lists = account.lists || {};
-    const onOff = value => (value ? 'On' : 'Off');
-    details.appendChild(element('p', `Last seen: ${new Date(account.lastSeenAt).toLocaleString()}`));
-    details.appendChild(listBlock('Protection', [
-        `Content Protection: ${onOff(settings[CONTENT_KEY])}`,
-        `Protective DNS: ${onOff(settings[PROTECTIVE_DNS_KEY])}`,
-        ...('enforceSafeSearch' in settings ? [`Safe Search: ${onOff(settings.enforceSafeSearch)}`] : []),
-        `Settings and App Protection: ${onOff(settings[WATCHDOG_KEY])}`,
-        `Screen protection: ${onOff(settings[SCREEN_KEY])}`,
-        `Delay: ${duration(settings.delayTimeOut ?? 180000)}`,
-    ]));
-    [CONTENT_KEY, SCREEN_KEY]
-        .filter(key => !settings[key] && (key !== CONTENT_KEY || settings[WATCHDOG_KEY]))
-        .forEach(key => {
-        details.appendChild(button(`Turn on ${settingNames[key]}`, async () => {
-            await invoke('turn_on_for_mentee', { uid: person.uid, settingId: key });
-            say('Sent. It turns on when their computer next checks, usually within a minute.');
-        }));
-    });
-    details.appendChild(listBlock('Blocked websites', lists.blockedWebsites));
-    details.appendChild(listBlock('Blocked apps', lists.blockedApps));
-    details.appendChild(listBlock('Whitelisted websites', lists.whitelistedWebsites));
-    details.appendChild(listBlock('App limits', (lists.appUsageLimits || [])
-        .map(limit => `${limit.displayName || limit.processName}: ${limit.minutes / 60} h a day, ${dayNames(limit.days)}`)));
+function closeMentee() {
+    openMentee = null;
+    clearInterval(menteeClock);
+    menteeClock = null;
+    byId('menteeSection').hidden = true;
+}
+
+async function viewMentee(person) {
+    closeMentee();
+    openMentee = person.uid;
+    byId('menteeSection').hidden = false;
+    byId('menteeTitle').textContent = person.email;
+    byId('menteeDetails').textContent = 'Loading…';
+    const editor = editorFor(person);
+    await editor.reopen();
+    menteeClock = setInterval(() => {
+        if (byId('view-mentees').hidden || openMentee !== person.uid) return;
+        void run(editor.refresh);
+    }, 15000);
 }
 
 function dayNames(days) {
@@ -159,14 +148,26 @@ function menteeRow(person) {
     const row = element('li', '');
     row.appendChild(element('span', person.email));
     row.appendChild(document.createElement('br'));
-    row.appendChild(button('View account', async () => {
-        showMentee(person, await invoke('mentee_account', { uid: person.uid }));
-    }));
-    row.appendChild(button('Stop being their partner', async () => {
+    row.appendChild(button('Manage', () => viewMentee(person)));
+    const stop = button('Stop being their partner', async () => {
+        confirm.hidden = false;
+        stop.hidden = true;
+    }, 'danger');
+    const confirm = element('div', '');
+    confirm.hidden = true;
+    confirm.appendChild(element('p', `Stop being ${person.email}'s accountability partner?`));
+    confirm.appendChild(button('Yes, stop', async () => {
         await invoke('stop_mentoring', { uid: person.uid });
-        document.getElementById('menteeSection').hidden = true;
+        menteeEditors.delete(person.uid);
+        if (openMentee === person.uid) closeMentee();
         await load();
     }, 'danger'));
+    confirm.appendChild(button('Cancel', async () => {
+        confirm.hidden = true;
+        stop.hidden = false;
+    }));
+    row.appendChild(stop);
+    row.appendChild(confirm);
     return row;
 }
 
