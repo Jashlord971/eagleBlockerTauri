@@ -1,22 +1,22 @@
 use std::collections::BTreeMap;
 use std::io::BufRead;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use once_cell::sync::Lazy;
 use serde_json::{json, Map, Value};
 use tauri::Manager;
 
 use crate::account::{self, Files};
-use crate::cloud::{self, Database, Firebase, Vault, WindowsVault};
-use crate::{overlay_guard, overview_cache, service, site_rules};
+use crate::firebase_ops::{self, Database, Firebase, Vault, WindowsVault};
+use crate::{live_cache, overlay_guard, service, site_rules};
 
 const DATABASE_URL: &str = "https://eagleblocker-for-pc-default-rtdb.firebaseio.com";
 const BASE_FILE: &str = "live_sync.json";
-const ROOTS: [&str; 4] = ["users", "partnerships", "mentees", "notifications"];
-const IGNORED: [&str; 5] = ["device/lastSeenAt", "pendingChanges", "settings/approvalMode", "settings/updatedAt", "lists/updatedAt"];
+const DOORBELL: &str = "notifications";
 const TICK: Duration = Duration::from_secs(2);
 const QUIET: Duration = Duration::from_secs(2);
 const LONGEST_WAIT: Duration = Duration::from_secs(10);
@@ -248,6 +248,9 @@ fn reconcile(database: &dyn Database, local: &dyn Local, uid: &str, token: &str)
         upload.insert("lists".to_string(), sent);
     }
     if !upload.is_empty() {
+        if firebase_ops::seen_due(user["device"]["lastSeenAt"].as_u64(), crate::accountability::now_ms()) {
+            upload.insert("device/lastSeenAt".to_string(), json!({ ".sv": "timestamp" }));
+        }
         database.update(&path, token, &Value::Object(upload))?;
     }
     local.save_base(&json!({ "uid": uid, "settings": settings, "lists": lists }))
@@ -271,7 +274,7 @@ fn local_changed(local: &dyn Local, uid: &str) -> Result<bool, String> {
     Ok(setting_changed || list_changed)
 }
 
-fn set_at(tree: &mut Value, path: &[&str], value: Value) {
+pub(crate) fn set_at(tree: &mut Value, path: &[&str], value: Value) {
     let Some((first, rest)) = path.split_first() else {
         *tree = value;
         return;
@@ -298,7 +301,7 @@ fn set_at(tree: &mut Value, path: &[&str], value: Value) {
     }
 }
 
-fn segments(path: &str) -> Vec<&str> {
+pub(crate) fn segments(path: &str) -> Vec<&str> {
     path.split('/').filter(|part| !part.is_empty()).collect()
 }
 
@@ -316,15 +319,6 @@ fn apply_event(tree: &mut Value, event: &str, data: &str) {
     }
 }
 
-fn watched(root: &str, tree: &Value) -> Value {
-    let mut kept = tree.clone();
-    if root == "users" {
-        for path in IGNORED {
-            set_at(&mut kept, &segments(path), Value::Null);
-        }
-    }
-    kept
-}
 
 #[derive(Debug, PartialEq)]
 enum End {
@@ -334,7 +328,7 @@ enum End {
     Stale,
 }
 
-fn listen(root: &str, reader: &mut dyn BufRead, tree: &mut Option<Value>, alive: &dyn Fn() -> bool, received: &mut dyn FnMut(&Value, bool)) -> End {
+fn listen(reader: &mut dyn BufRead, tree: &mut Option<Value>, alive: &dyn Fn() -> bool, received: &mut dyn FnMut(&Value, bool)) -> End {
     let mut event = String::new();
     let mut line = String::new();
     loop {
@@ -357,7 +351,7 @@ fn listen(root: &str, reader: &mut dyn BufRead, tree: &mut Option<Value>, alive:
             if event == "put" || event == "patch" {
                 let mut next = tree.clone().unwrap_or(Value::Null);
                 apply_event(&mut next, &event, data.trim());
-                let is_new = tree.as_ref().is_none_or(|old| watched(root, old) != watched(root, &next));
+                let is_new = tree.as_ref() != Some(&next);
                 received(&next, is_new);
                 *tree = Some(next);
             }
@@ -406,6 +400,8 @@ struct Pending {
     first: Option<Instant>,
     latest: Option<Instant>,
     not_before: Option<Instant>,
+    local: bool,
+    account: bool,
 }
 
 impl Pending {
@@ -421,7 +417,15 @@ impl Pending {
     }
 
     fn take(&mut self) {
-        *self = Pending::default();
+        self.first = None;
+        self.latest = None;
+        self.not_before = None;
+    }
+
+    fn due_in(&self, now: Instant) -> Option<Duration> {
+        let (first, latest) = (self.first?, self.latest?);
+        let at = (latest + QUIET).min(first + LONGEST_WAIT);
+        Some(self.not_before.map_or(at, |not_before| at.max(not_before)).saturating_duration_since(now))
     }
 
     fn retry(&mut self, now: Instant) {
@@ -434,12 +438,45 @@ impl Pending {
 struct Signal {
     generation: AtomicU64,
     pending: Mutex<Pending>,
+    woken: Condvar,
 }
 
 impl Signal {
     fn with<T: Default>(&self, action: impl FnOnce(&mut Pending) -> T) -> T {
-        self.pending.lock().map(|mut pending| action(&mut pending)).unwrap_or_default()
+        let done = self.pending.lock().map(|mut pending| action(&mut pending)).unwrap_or_default();
+        self.woken.notify_all();
+        done
     }
+
+    fn wait(&self) {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let now = Instant::now();
+            if pending.local || pending.account || pending.due(now) {
+                return;
+            }
+            pending = match pending.due_in(now) {
+                Some(left) => self.woken.wait_timeout(pending, left).unwrap_or_else(PoisonError::into_inner).0,
+                None => self.woken.wait(pending).unwrap_or_else(PoisonError::into_inner),
+            };
+        }
+    }
+}
+
+static SIGNAL: Lazy<Arc<Signal>> = Lazy::new(Arc::default);
+
+const CARRIED: [&str; 2] = ["savedPreferences.json", "blockData.json"];
+
+pub fn carries(path: &Path) -> bool {
+    path.file_name().and_then(|name| name.to_str()).is_some_and(|name| CARRIED.contains(&name))
+}
+
+pub fn local_write() {
+    SIGNAL.with(|pending| pending.local = true);
+}
+
+pub fn account_changed() {
+    SIGNAL.with(|pending| pending.account = true);
 }
 
 struct RealLocal {
@@ -503,7 +540,7 @@ fn id_token(app_handle: &tauri::AppHandle) -> Result<String, String> {
     let protected = Files::read(&files, &paths.session).ok_or("no saved session")?;
     let database = Firebase { api_key: account::FIREBASE_API_KEY };
     let session = database.refresh(&WindowsVault.reveal(&protected)?)?;
-    cloud::save_session(&files, &WindowsVault, &paths.session, &session.refresh_token)?;
+    firebase_ops::save_session(&files, &WindowsVault, &paths.session, &session.refresh_token)?;
     Ok(session.id_token)
 }
 
@@ -524,34 +561,35 @@ fn open_stream(path: &str, token: &str) -> Result<Box<dyn BufRead>, End> {
     Ok(Box::new(std::io::BufReader::new(response.into_reader())))
 }
 
-fn follow(app_handle: tauri::AppHandle, signal: Arc<Signal>, generation: u64, root: &'static str, uid: String) {
-    let alive = || signal.generation.load(Ordering::SeqCst) == generation;
+fn stream(
+    app_handle: &tauri::AppHandle,
+    path: &str,
+    alive: &dyn Fn() -> bool,
+    sign_in_ended: &dyn Fn(),
+    received: &mut dyn FnMut(bool),
+    dropped: &dyn Fn(),
+) {
     let mut tree = None;
     let mut wait = Duration::ZERO;
     while alive() {
         let mut heard = false;
-        let end = match id_token(&app_handle) {
-            Err(e) if e == cloud::SIGN_IN_ENDED => {
-                signal.with(|pending| pending.mark(Instant::now()));
+        let end = match id_token(app_handle) {
+            Err(e) if e == firebase_ops::SIGN_IN_ENDED => {
+                sign_in_ended();
                 End::Refused
             }
             Err(_) => End::Dropped,
-            Ok(token) => match open_stream(&format!("{root}/{uid}"), &token) {
+            Ok(token) => match open_stream(path, &token) {
                 Err(end) => end,
-                Ok(mut reader) => listen(root, reader.as_mut(), &mut tree, &alive, &mut |latest, is_new| {
-                    if let Err(e) = crate::accountability::remember(&app_handle, &uid, root, latest) {
-                        eprintln!("live sync: {e}");
-                    }
-                    if is_new {
-                        heard = true;
-                        signal.with(|pending| pending.mark(Instant::now()));
-                        if overview_cache::ROOTS.contains(&root) {
-                            let _ = app_handle.emit_all("accountability-updated", json!({}));
-                        }
-                    }
+                Ok(mut reader) => listen(reader.as_mut(), &mut tree, alive, &mut |latest, is_new| {
+                    live_cache::HEARD.keep(path, latest);
+                    heard |= is_new;
+                    received(is_new);
                 }),
             },
         };
+        live_cache::HEARD.forget(path);
+        dropped();
         if end == End::Stale {
             break;
         }
@@ -563,6 +601,54 @@ fn follow(app_handle: tauri::AppHandle, signal: Arc<Signal>, generation: u64, ro
     }
 }
 
+fn follow(app_handle: tauri::AppHandle, signal: Arc<Signal>, generation: u64, uid: String) {
+    let path = format!("{DOORBELL}/{uid}");
+    stream(
+        &app_handle,
+        &path,
+        &|| signal.generation.load(Ordering::SeqCst) == generation,
+        &|| signal.with(|pending| pending.mark(Instant::now())),
+        &mut |is_new| {
+            if is_new {
+                live_cache::HEARD.changed_by_others(&uid);
+                signal.with(|pending| pending.mark(Instant::now()));
+                let _ = app_handle.emit_all("accountability-updated", json!({}));
+            }
+        },
+        &|| live_cache::HEARD.changed_by_others(&uid),
+    );
+}
+
+static MENTEE_WATCH: AtomicU64 = AtomicU64::new(0);
+
+fn stop_watching_mentee() -> u64 {
+    MENTEE_WATCH.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+#[tauri::command]
+pub fn watch_mentee(app_handle: tauri::AppHandle, uid: Option<String>) -> Result<(), String> {
+    let generation = stop_watching_mentee();
+    let Some(uid) = uid else { return Ok(()) };
+    if uid.is_empty() || uid.contains(['/', '.', '?']) {
+        return Err("That account could not be found".to_string());
+    }
+    thread::spawn(move || {
+        stream(
+            &app_handle,
+            &format!("shared/{uid}/view"),
+            &|| MENTEE_WATCH.load(Ordering::SeqCst) == generation,
+            &|| {},
+            &mut |is_new| {
+                if is_new {
+                    let _ = app_handle.emit_all("mentee-updated", json!({ "uid": uid }));
+                }
+            },
+            &|| {},
+        );
+    });
+    Ok(())
+}
+
 fn refresh(app_handle: &tauri::AppHandle, local: &dyn Local) -> Result<(), String> {
     let checked = account::check_now(app_handle);
     let Some(uid) = signed_in_uid(app_handle) else { return checked };
@@ -571,26 +657,31 @@ fn refresh(app_handle: &tauri::AppHandle, local: &dyn Local) -> Result<(), Strin
         return checked;
     }
     let token = id_token(app_handle)?;
-    reconcile(&Firebase { api_key: account::FIREBASE_API_KEY }, local, &uid, &token)?;
+    let database = live_cache::Live { real: Firebase { api_key: account::FIREBASE_API_KEY }, heard: &live_cache::HEARD };
+    reconcile(&database, local, &uid, &token)?;
     checked
 }
 
 static SYNCING: Mutex<()> = Mutex::new(());
 
 pub fn lock() -> std::sync::MutexGuard<'static, ()> {
-    SYNCING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    SYNCING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub fn start(app_handle: tauri::AppHandle) {
     thread::spawn(move || {
-        let signal = Arc::new(Signal::default());
+        let signal = SIGNAL.clone();
         let local = RealLocal { app_handle: app_handle.clone() };
         let mut watching = Watching::default();
+        let mut sent = Value::Null;
         loop {
+            signal.with(|pending| pending.account = false);
             match watching.turn(signed_in_uid(&app_handle)) {
                 Turn::Nothing => {}
                 Turn::Stop => {
                     signal.generation.fetch_add(1, Ordering::SeqCst);
+                    stop_watching_mentee();
+                    live_cache::HEARD.own(None);
                     signal.with(Pending::take);
                     if let Err(e) = local.save_base(&Value::Null) {
                         eprintln!("live sync: {e}");
@@ -598,6 +689,8 @@ pub fn start(app_handle: tauri::AppHandle) {
                 }
                 Turn::Start { uid, fresh } => {
                     let generation = signal.generation.fetch_add(1, Ordering::SeqCst) + 1;
+                    stop_watching_mentee();
+                    live_cache::HEARD.own(Some(&uid));
                     if fresh {
                         if let Err(e) = local.save_base(&Value::Null) {
                             eprintln!("live sync: {e}");
@@ -607,19 +700,18 @@ pub fn start(app_handle: tauri::AppHandle) {
                         pending.take();
                         pending.mark(Instant::now());
                     });
-                    for root in ROOTS {
-                        let (app_handle, signal, uid) = (app_handle.clone(), signal.clone(), uid.clone());
-                        thread::spawn(move || follow(app_handle, signal, generation, root, uid));
-                    }
+                    let (app_handle, signal) = (app_handle.clone(), signal.clone());
+                    thread::spawn(move || follow(app_handle, signal, generation, uid));
                 }
             }
+            let wrote = signal.with(|pending| std::mem::take(&mut pending.local));
             if let Some(uid) = watching.uid.as_deref() {
-                if local_changed(&local, uid).unwrap_or(false) {
-                    signal.with(|pending| {
-                        if pending.first.is_none() {
-                            pending.mark(Instant::now());
-                        }
-                    });
+                if wrote {
+                    let outgoing = crate::accountability::outgoing(&app_handle);
+                    if outgoing != sent || local_changed(&local, uid).unwrap_or(false) {
+                        sent = outgoing;
+                        signal.with(|pending| pending.mark(Instant::now()));
+                    }
                 }
                 if signal.with(|pending| pending.due(Instant::now())) {
                     signal.with(Pending::take);
@@ -628,8 +720,10 @@ pub fn start(app_handle: tauri::AppHandle) {
                         signal.with(|pending| pending.retry(Instant::now()));
                     }
                 }
+            } else {
+                signal.with(Pending::take);
             }
-            thread::sleep(TICK);
+            signal.wait();
         }
     });
 }
@@ -637,7 +731,7 @@ pub fn start(app_handle: tauri::AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cloud::Session;
+    use crate::firebase_ops::Session;
     use std::cell::RefCell;
 
     #[derive(Default)]
@@ -773,6 +867,54 @@ mod tests {
     }
 
     #[test]
+    fn an_upload_carries_last_seen_only_if_it_was_not_sent_today() {
+        let today = crate::accountability::now_ms();
+        let (local, database) = setup(
+            json!({}),
+            json!({ "blockedWebsites": ["a.com"] }),
+            json!({ "device": { "lastSeenAt": today } }),
+        );
+        run(&local, &database);
+        assert!(database.updates.borrow()[0].get("device/lastSeenAt").is_none());
+
+        database.user.borrow_mut()["device"]["lastSeenAt"] = json!(1);
+        local.blocks.borrow_mut().insert("blockedWebsites".to_string(), json!(["a.com", "b.com"]));
+        run(&local, &database);
+        assert!(database.updates.borrow().last().unwrap().get("device/lastSeenAt").is_some());
+    }
+
+    #[test]
+    fn only_the_settings_and_list_files_announce_a_change() {
+        assert!(carries(Path::new("data/savedPreferences.json")));
+        assert!(carries(Path::new("data/blockData.json")));
+        assert!(!carries(Path::new("data/live_sync.json")));
+    }
+
+    #[test]
+    fn the_sync_sleeps_until_something_wakes_it() {
+        let signal = Arc::new(Signal::default());
+        let woken = signal.clone();
+        let sleeper = thread::spawn(move || woken.wait());
+        thread::sleep(Duration::from_millis(100));
+        assert!(!sleeper.is_finished());
+
+        signal.with(|pending| pending.local = true);
+
+        sleeper.join().unwrap();
+    }
+
+    #[test]
+    fn it_waits_out_the_quiet_time_and_then_any_retry() {
+        let start = Instant::now();
+        let mut pending = Pending::default();
+        assert_eq!(pending.due_in(start), None);
+        pending.mark(start);
+        assert_eq!(pending.due_in(start), Some(QUIET));
+        pending.retry(start);
+        assert_eq!(pending.due_in(start), Some(RETRY_REFRESH));
+    }
+
+    #[test]
     fn a_change_made_on_this_pc_is_uploaded_and_stays() {
         let (local, database) = setup(
             json!({ "delayTimeOut": 600000, crate::SCREEN_KEY: true }),
@@ -811,31 +953,29 @@ mod tests {
         assert!(!local_changed(&local, "me").unwrap());
     }
 
-    fn heard(root: &str, stream: &str, tree: &mut Option<Value>) -> (End, u32) {
+    fn heard(stream: &str, tree: &mut Option<Value>) -> (End, u32) {
         let mut count = 0;
-        let end = listen(root, &mut stream.as_bytes(), tree, &|| true, &mut |_, is_new| count += u32::from(is_new));
+        let end = listen(&mut stream.as_bytes(), tree, &|| true, &mut |_, is_new| count += u32::from(is_new));
         (end, count)
     }
 
     #[test]
-    fn its_own_heartbeat_is_not_a_change_but_a_new_device_is() {
+    fn only_a_real_change_counts_as_news() {
         let mut tree = None;
-        let first = "event: put\ndata: {\"path\":\"/\",\"data\":{\"device\":{\"id\":\"a\",\"lastSeenAt\":1}}}\n\n";
-        assert_eq!(heard("users", first, &mut tree), (End::Dropped, 1));
-        let own = "event: patch\ndata: {\"path\":\"/\",\"data\":{\"device/lastSeenAt\":2,\"pendingChanges\":[{\"a\":1}]}}\n\nevent: keep-alive\ndata: null\n\n";
-        assert_eq!(heard("users", own, &mut tree).1, 0);
-        assert_eq!(heard("users", first, &mut tree).1, 0);
-        let other = "event: put\ndata: {\"path\":\"/device/id\",\"data\":\"b\"}\n\n";
-        assert_eq!(heard("users", other, &mut tree).1, 1);
+        let first = "event: put\ndata: {\"path\":\"/\",\"data\":{\"a\":{\"at\":1}}}\n\nevent: keep-alive\ndata: null\n\n";
+        assert_eq!(heard(first, &mut tree), (End::Dropped, 1));
+        assert_eq!(heard(first, &mut tree).1, 0);
+        let other = "event: patch\ndata: {\"path\":\"/\",\"data\":{\"b\":{\"at\":2}}}\n\n";
+        assert_eq!(heard(other, &mut tree).1, 1);
     }
 
     #[test]
     fn a_stream_ends_when_told_or_when_no_longer_wanted() {
         let mut tree = None;
-        assert_eq!(heard("mentees", "event: auth_revoked\ndata: null\n", &mut tree).0, End::Expired);
-        assert_eq!(heard("mentees", "event: cancel\ndata: null\n", &mut tree).0, End::Refused);
+        assert_eq!(heard("event: auth_revoked\ndata: null\n", &mut tree).0, End::Expired);
+        assert_eq!(heard("event: cancel\ndata: null\n", &mut tree).0, End::Refused);
         let stream = "event: put\ndata: {\"path\":\"/\",\"data\":1}\n";
-        let end = listen("mentees", &mut stream.as_bytes(), &mut tree, &|| false, &mut |_, _| panic!("stopped streams report nothing"));
+        let end = listen(&mut stream.as_bytes(), &mut tree, &|| false, &mut |_, _| panic!("stopped streams report nothing"));
         assert_eq!(end, End::Stale);
     }
 

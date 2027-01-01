@@ -2,6 +2,7 @@ import { Database, partnerOf } from './shared';
 
 export const AWAY_AFTER_MS = 3 * 24 * 60 * 60 * 1000;
 export const BACK_MARGIN_MS = 10 * 60 * 1000;
+export const CHECK_SCHEDULE = 'every 24 hours';
 
 interface Mark {
   since: number;

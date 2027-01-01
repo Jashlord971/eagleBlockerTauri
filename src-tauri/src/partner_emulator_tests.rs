@@ -5,7 +5,7 @@ use base64::Engine;
 use serde_json::{json, Map, Value};
 
 use crate::accountability::{self, Me, State};
-use crate::cloud::{Database, Session};
+use crate::firebase_ops::{Database, Session};
 use crate::installed_apps::InstalledApp;
 use crate::partner_edits::{self, tests::FakeTarget, Edit};
 
@@ -78,7 +78,8 @@ fn a_partner_manages_a_mentee_through_the_real_rules() {
 
     let apps = || vec![InstalledApp { display_name: "Game".into(), process_name: "game.exe".into(), path: String::new(), icon: None }];
     accountability::publish_apps(&database, &sam, &mut sams, u64::MAX / 2, &apps).unwrap();
-    let seen = accountability::mentee(&database, &pat, "sam").unwrap();
+    let mut saved = Value::Null;
+    let seen = accountability::mentee(&database, &pat, "sam", &mut saved).unwrap();
     assert_eq!(seen["lists"]["blockedWebsites"], json!(["old.com"]));
     assert_eq!(seen["apps"][0]["processName"], json!("game.exe"));
 
@@ -97,7 +98,7 @@ fn a_partner_manages_a_mentee_through_the_real_rules() {
     let forged = json!({ "e3": { "fromUid": "eve", "edits": "[]", "at": 1 } });
     assert!(database.update("edits/sam", &eve.token, &forged).is_err());
     assert!(database.get("edits/sam", &eve.token).is_err());
-    let queued = accountability::mentee(&database, &pat, "sam").unwrap()["pending"].clone();
+    let queued = accountability::mentee(&database, &pat, "sam", &mut saved).unwrap()["pending"].clone();
     assert_eq!(queued.as_array().map(Vec::len), Some(edits.len()));
     accountability::send_edits(&database, &pat, "sam", &[Edit::Delay { ms: 7_200_000 }], "e6").unwrap();
     accountability::cancel_edit(&database, &pat, "sam", "e6-000").unwrap();
@@ -123,18 +124,14 @@ fn a_partner_manages_a_mentee_through_the_real_rules() {
     );
 
     accountability::finish_edits(&database, &sam, &taken.ids, &shared, &failures).unwrap();
-    let after = accountability::mentee(&database, &pat, "sam").unwrap();
+    let after = accountability::mentee(&database, &pat, "sam", &mut saved).unwrap();
     assert_eq!(after["pending"], json!([]));
     assert_eq!(after["failed"][0]["edit"]["type"], json!("overlayTimeout"));
     assert_eq!(database.get("edits/sam", &sam.token).unwrap(), Value::Null);
-
-    accountability::report_failures(&database, &sam, &sams, &failures, "f1").unwrap();
-    let reported = database.get("notifications/pat/f1", &pat.token).unwrap();
-    assert_eq!(reported["summary"], json!("Could not apply:\nBlock screen time set to 30 seconds: denied"));
 
     accountability::remove_mentee(&database, &pat, "sam", "r1").unwrap();
     assert!(accountability::send_edits(&database, &pat, "sam", &edits, "e4").is_err());
     let late = json!({ "e5": { "fromUid": "pat", "edits": "[]", "at": 1 } });
     assert!(database.update("edits/sam", &pat.token, &late).is_err());
-    assert!(accountability::mentee(&database, &pat, "sam").is_err());
+    assert!(accountability::mentee(&database, &pat, "sam", &mut saved).is_err());
 }

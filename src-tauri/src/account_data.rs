@@ -35,7 +35,8 @@ const KEPT_AT_SIGN_OUT: [&str; 8] = [
 ];
 
 const COUNTDOWN_FLAGS: [&str; 2] = [crate::DELAY_UNLOCKED, overlay_guard::UNLOCKED_KEY];
-const ACCOUNT_DATA: [&str; 4] = ["appUsage.json", "accountability.json", "live_sync.json", crate::overview_cache::FILE];
+const ACCOUNT_DATA: [&str; 5] =
+    ["appUsage.json", "accountability.json", "live_sync.json", "overview_cache.json", crate::accountability::MENTEE_APPS_FILE];
 const ALLOWED: [(&str, &str); 2] = [
     ("blockedApps", "allowedForUnblockApps"),
     ("blockedWebsites", "allowedForUnblockWebsites"),
@@ -330,7 +331,7 @@ mod tests {
         assert!(device.blocks.borrow().is_empty());
         assert_eq!(
             *device.calls.borrow(),
-            ["release dns true", "remove appUsage.json", "remove accountability.json", "remove live_sync.json", "remove overview_cache.json"]
+            ["release dns true", "remove appUsage.json", "remove accountability.json", "remove live_sync.json", "remove overview_cache.json", "remove mentee_apps.json"]
         );
     }
 

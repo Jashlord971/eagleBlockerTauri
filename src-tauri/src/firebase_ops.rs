@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use once_cell::sync::Lazy;
 use serde_json::{json, Map, Value};
 
 use crate::account::{self, Account, Files};
@@ -143,13 +144,21 @@ pub fn save_session(files: &dyn Files, vault: &dyn Vault, path: &PathBuf, refres
 
 pub fn forget(files: &dyn Files, paths: &Paths) -> Result<(), String> {
     files.write(&paths.account, "")?;
-    files.write(&paths.session, "")
+    files.write(&paths.session, "")?;
+    crate::live_sync::account_changed();
+    Ok(())
 }
 
 fn sign_in_ended(status: u16, body: &str) -> bool {
     let reply: Value = serde_json::from_str(body).unwrap_or_default();
     let message = reply["error"]["message"].as_str().unwrap_or_default();
     status == 400 && ENDED_CODES.iter().any(|code| message.starts_with(code))
+}
+
+const SEEN_EVERY_MS: u64 = 24 * 60 * 60 * 1000;
+
+pub fn seen_due(seen: Option<u64>, now: u64) -> bool {
+    seen.is_none_or(|seen| now.abs_diff(seen) >= SEEN_EVERY_MS)
 }
 
 pub fn check_device(
@@ -159,6 +168,8 @@ pub fn check_device(
     paths: &Paths,
     device: &Device,
     report: &Value,
+    reported: &mut Value,
+    now: u64,
 ) -> Result<bool, String> {
     let Some(Account { uid: Some(uid), .. }) = account::load(files, &paths.account) else {
         return Ok(false);
@@ -172,14 +183,23 @@ pub fn check_device(
         refreshed => refreshed?,
     };
     save_session(files, vault, &paths.session, &session.refresh_token)?;
-    let holder = database.get(&format!("users/{uid}/device/id"), &session.id_token)?;
-    if holder.as_str().is_some_and(|holder| holder != device.id) {
+    let held = database.get(&format!("users/{uid}/device"), &session.id_token)?;
+    if held["id"].as_str().is_some_and(|holder| holder != device.id) {
         forget(files, paths)?;
         return Ok(true);
     }
-    let mut changes = report.as_object().cloned().unwrap_or_default();
-    changes.insert("device/lastSeenAt".to_string(), server_time());
+    let mut changes = match report.as_object() {
+        Some(fields) if report != reported => fields.clone(),
+        _ => Default::default(),
+    };
+    if seen_due(held["lastSeenAt"].as_u64(), now) {
+        changes.insert("device/lastSeenAt".to_string(), server_time());
+    }
+    if changes.is_empty() {
+        return Ok(false);
+    }
     database.update(&format!("users/{uid}"), &session.id_token, &Value::Object(changes))?;
+    *reported = report.clone();
     Ok(false)
 }
 
@@ -192,30 +212,51 @@ pub fn device(files: &dyn Files, path: &PathBuf, name: String, random: impl FnOn
     Ok(Device { id, name })
 }
 
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+static AGENT: Lazy<ureq::Agent> = Lazy::new(|| ureq::AgentBuilder::new().build());
+
+fn read_at(agent: &ureq::Agent, url: &str, id_token: &str) -> Result<String, String> {
+    agent
+        .get(url)
+        .query("auth", id_token)
+        .timeout(REQUEST_TIMEOUT)
+        .call()
+        .map_err(|_| "the database could not be read".to_string())?
+        .into_string()
+        .map_err(|e| e.to_string())
+}
+
+fn write_at(agent: &ureq::Agent, url: &str, id_token: &str, body: &str) -> Result<(), String> {
+    let send = || {
+        agent
+            .patch(url)
+            .query("auth", id_token)
+            .query("print", "silent")
+            .set("Content-Type", "application/json")
+            .timeout(REQUEST_TIMEOUT)
+            .send_string(body)
+    };
+    match send() {
+        Err(ureq::Error::Transport(_)) => send(),
+        answered => answered,
+    }
+    .map(|_| ())
+    .map_err(|_| "the database could not be written".to_string())
+}
+
 pub struct Firebase {
     pub api_key: &'static str,
 }
 
 impl Database for Firebase {
     fn get(&self, path: &str, id_token: &str) -> Result<Value, String> {
-        let text = ureq::get(&format!("{DATABASE_URL}/{path}.json"))
-            .query("auth", id_token)
-            .timeout(Duration::from_secs(20))
-            .call()
-            .map_err(|_| "the database could not be read".to_string())?
-            .into_string()
-            .map_err(|e| e.to_string())?;
+        let text = read_at(&AGENT, &format!("{DATABASE_URL}/{path}.json"), id_token)?;
         serde_json::from_str(&text).map_err(|e| e.to_string())
     }
 
     fn update(&self, path: &str, id_token: &str, changes: &Value) -> Result<(), String> {
-        ureq::patch(&format!("{DATABASE_URL}/{path}.json"))
-            .query("auth", id_token)
-            .set("Content-Type", "application/json")
-            .timeout(Duration::from_secs(20))
-            .send_string(&changes.to_string())
-            .map(|_| ())
-            .map_err(|_| "the database could not be written".to_string())
+        write_at(&AGENT, &format!("{DATABASE_URL}/{path}.json"), id_token, &changes.to_string())
     }
 
     fn refresh(&self, refresh_token: &str) -> Result<Session, String> {
@@ -260,6 +301,62 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    fn answer(connection: &mut BufReader<std::net::TcpStream>) -> String {
+        let (mut head, mut line, mut length) = (String::new(), String::new(), 0);
+        while connection.read_line(&mut line).unwrap() > 2 {
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            head.push_str(&line);
+            line.clear();
+        }
+        connection.read_exact(&mut vec![0; length]).unwrap();
+        connection.get_mut().write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
+        head
+    }
+
+    fn server(requests_on_each_connection: Vec<usize>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/users.json", listener.local_addr().unwrap());
+        let served = std::thread::spawn(move || {
+            let mut heads = Vec::new();
+            for requests in requests_on_each_connection {
+                let mut connection = BufReader::new(listener.accept().unwrap().0);
+                heads.extend((0..requests).map(|_| answer(&mut connection)));
+            }
+            heads
+        });
+        (url, served)
+    }
+
+    #[test]
+    fn writes_share_one_connection_and_ask_for_nothing_back() {
+        let (url, served) = server(vec![2]);
+        let agent = ureq::AgentBuilder::new().build();
+
+        write_at(&agent, &url, "token", "{}").unwrap();
+        write_at(&agent, &url, "token", r#"{"a":1}"#).unwrap();
+
+        let heads = served.join().unwrap();
+        assert!(heads.iter().all(|head| head.starts_with("PATCH ") && head.contains("print=silent")));
+    }
+
+    #[test]
+    fn a_write_on_a_connection_the_server_closed_is_sent_again() {
+        let (url, served) = server(vec![1, 1]);
+        let agent = ureq::AgentBuilder::new().build();
+
+        write_at(&agent, &url, "token", "{}").unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        write_at(&agent, &url, "token", "{}").unwrap();
+
+        assert_eq!(served.join().unwrap().len(), 2);
+    }
 
     #[derive(Default)]
     struct FakeFiles(RefCell<HashMap<PathBuf, String>>);
@@ -411,9 +508,9 @@ mod tests {
     #[test]
     fn a_pc_that_no_longer_holds_the_account_signs_out() {
         let (files, paths) = signed_in_files();
-        let database = FakeDatabase { stored: json!("other"), ..FakeDatabase::default() };
+        let database = FakeDatabase { stored: json!({ "id": "other" }), ..FakeDatabase::default() };
 
-        assert_eq!(check_device(&database, &files, &FakeVault, &paths, &this_pc(), &Value::Null), Ok(true));
+        assert_eq!(check(&database, &files, &paths, &Value::Null), Ok(true));
 
         assert_eq!(account::load(&files, &paths.account), None);
         assert_eq!(files.read(&paths.session).as_deref(), Some(""));
@@ -423,11 +520,11 @@ mod tests {
     #[test]
     fn the_current_pc_stays_signed_in_and_reports_that_it_was_seen() {
         let (files, paths) = signed_in_files();
-        let database = FakeDatabase { stored: json!("this"), ..FakeDatabase::default() };
+        let database = FakeDatabase { stored: json!({ "id": "this" }), ..FakeDatabase::default() };
 
         let report = json!({ "settings/approvalMode": "delay" });
 
-        assert_eq!(check_device(&database, &files, &FakeVault, &paths, &this_pc(), &report), Ok(false));
+        assert_eq!(check(&database, &files, &paths, &report), Ok(false));
 
         assert!(account::load(&files, &paths.account).is_some());
         assert_eq!(files.read(&paths.session).as_deref(), Some("locked:token-next"));
@@ -441,7 +538,7 @@ mod tests {
         let (files, paths) = signed_in_files();
         let database = FakeDatabase { offline: true, ..FakeDatabase::default() };
 
-        assert!(check_device(&database, &files, &FakeVault, &paths, &this_pc(), &Value::Null).is_err());
+        assert!(check(&database, &files, &paths, &Value::Null).is_err());
 
         assert!(account::load(&files, &paths.account).is_some());
     }
@@ -451,10 +548,44 @@ mod tests {
         let (files, paths) = signed_in_files();
         let database = FakeDatabase { rejected: true, ..FakeDatabase::default() };
 
-        assert_eq!(check_device(&database, &files, &FakeVault, &paths, &this_pc(), &Value::Null), Ok(true));
+        assert_eq!(check(&database, &files, &paths, &Value::Null), Ok(true));
 
         assert_eq!(account::load(&files, &paths.account), None);
         assert_eq!(files.read(&paths.session).as_deref(), Some(""));
+    }
+
+    const NOW: u64 = 10 * SEEN_EVERY_MS;
+
+    fn check(database: &FakeDatabase, files: &FakeFiles, paths: &Paths, report: &Value) -> Result<bool, String> {
+        check_device(database, files, &FakeVault, paths, &this_pc(), report, &mut Value::Null, NOW)
+    }
+
+    #[test]
+    fn last_seen_is_written_once_a_day_or_alongside_a_changed_report() {
+        let (files, paths) = signed_in_files();
+        let stored = json!({ "id": "this", "lastSeenAt": NOW - SEEN_EVERY_MS + 1 });
+        let database = FakeDatabase { stored, ..FakeDatabase::default() };
+        let report = json!({ "settings/approvalMode": "delay" });
+        let mut reported = report.clone();
+        let mut run = |report: &Value, now: u64| {
+            check_device(&database, &files, &FakeVault, &paths, &this_pc(), report, &mut reported, now).unwrap()
+        };
+
+        run(&report, NOW);
+        assert!(database.updates.borrow().is_empty());
+
+        run(&json!({ "settings/approvalMode": "partner" }), NOW);
+        assert_eq!(database.updates.borrow()[0].1, json!({ "settings/approvalMode": "partner" }));
+
+        run(&json!({ "settings/approvalMode": "partner" }), NOW + 1);
+        assert_eq!(database.updates.borrow()[1].1, json!({ "device/lastSeenAt": { ".sv": "timestamp" } }));
+    }
+
+    #[test]
+    fn a_wrong_clock_writes_last_seen_instead_of_skipping_it() {
+        assert!(seen_due(None, NOW));
+        assert!(seen_due(Some(NOW + SEEN_EVERY_MS), NOW));
+        assert!(!seen_due(Some(NOW + 1), NOW));
     }
 
     #[test]

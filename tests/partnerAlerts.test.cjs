@@ -8,7 +8,7 @@ const element = () => ({ addEventListener() {} });
 const sandbox = vm.createContext({
     URLSearchParams,
     window: { location: { search: '' }, __TAURI__: { tauri: { invoke: async () => null }, event: { listen() {} } } },
-    document: { getElementById: element, querySelectorAll: () => [] },
+    document: { getElementById: element, querySelectorAll: () => [], addEventListener() {} },
 });
 for (const file of ['settingKeys.js', 'dashboard.js']) {
     vm.runInContext(fs.readFileSync(path.join(__dirname, '../src', file), 'utf8'), sandbox);
