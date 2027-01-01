@@ -37,13 +37,20 @@ test('the password can still be asked for when the service is gone', () => {
     assert.deepEqual(Array.from(screen.actions), ['ask-delay']);
 });
 
-test('a stopped service can be turned on from the screen', () => {
-    const off = { problem: 'off', serviceOff: true };
-    assert.deepEqual(actions({ server: server({ locked: false }), computer: off }), ['start-service']);
-    assert.deepEqual(actions({ server: server(), computer: off }), ['start-service', 'ask-delay']);
+test('a stopped service does not stand in the way of turning protection on', () => {
+    const screen = guardianScreen({ server: server({ locked: false }), computer: { problem: 'off', serviceOff: true } });
+    assert.deepEqual(Array.from(screen.actions), ['setup']);
+    assert.match(screen.notes.join(' '), /ask your permission/);
+    assert.match(screen.notes.join(' '), /signs you out/);
 });
 
-test('another problem does not offer to turn the service on', () => {
+test('a locked account with a stopped service keeps its usual actions', () => {
+    const off = { problem: 'off', serviceOff: true };
+    assert.deepEqual(actions({ server: server(), computer: off }), ['ask-delay']);
+    assert.deepEqual(actions({ server: server({ request: { method: 'delay', ready: true } }), computer: off }), ['reveal', 'restore', 'renew', 'cancel']);
+});
+
+test('another problem does not offer to turn protection on', () => {
     assert.deepEqual(actions({ server: server({ locked: false }), computer: { problem: 'x', serviceOff: false } }), []);
 });
 

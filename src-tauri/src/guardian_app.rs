@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use serde_json::{json, Value};
 
 use crate::account::{self, Account};
@@ -9,6 +11,21 @@ const NOT_ELIGIBLE: &str = "Sign in with Google to use uninstall protection";
 const SERVICE_OFF: &str = "The background service is not running. Turn on Protective Service, then try again";
 const SERVER_STEPS: [&str; 3] = ["status", "ask", "cancel"];
 const SERVICE_STEPS: [&str; 3] = ["setup", "renew", "restore"];
+const ANSWER_TRIES: u32 = 20;
+const ANSWER_PAUSE: Duration = Duration::from_millis(500);
+
+fn needs_start(state: &service::Condition) -> bool {
+    *state != service::Condition::Running
+}
+
+fn wait_until_answering(mut answers: impl FnMut() -> bool, tries: u32, pause: Duration) {
+    for _ in 0..tries {
+        if answers() {
+            return;
+        }
+        std::thread::sleep(pause);
+    }
+}
 
 fn eligible(account: Option<&Account>) -> bool {
     account.is_some_and(|account| account.method == GOOGLE && account.uid.is_some())
@@ -98,7 +115,20 @@ pub async fn guardian_computer(app_handle: tauri::AppHandle, step: String) -> Re
     if !SERVICE_STEPS.contains(&step.as_str()) {
         return Err("That is not a step of uninstall protection".to_string());
     }
-    in_background(move || ask_service(&step, &token(&app_handle)?).map(|reply| reply["signOutInMs"].as_u64())).await
+    if !signed_in_with_google(&app_handle)? {
+        return Err(NOT_ELIGIBLE.to_string());
+    }
+    let start = needs_start(&service::state());
+    if start {
+        crate::protective_service::start_protective_service(app_handle.clone()).await?;
+    }
+    in_background(move || {
+        if start {
+            wait_until_answering(|| ask_service("status", "").is_ok(), ANSWER_TRIES, ANSWER_PAUSE);
+        }
+        ask_service(&step, &token(&app_handle)?).map(|reply| reply["signOutInMs"].as_u64())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -129,6 +159,23 @@ mod tests {
             assert!(!switched_on(Ok(found)));
         }
         assert!(!switched_on(Err(SERVICE_OFF.to_string())));
+    }
+
+    #[test]
+    fn the_service_is_started_only_when_it_is_not_running() {
+        assert!(!needs_start(&service::Condition::Running));
+        assert!(needs_start(&service::Condition::Stopped));
+        assert!(needs_start(&service::Condition::Missing));
+    }
+
+    #[test]
+    fn waiting_stops_at_the_first_answer_or_the_last_try() {
+        let mut asked = 0;
+        wait_until_answering(|| { asked += 1; asked == 3 }, 5, Duration::ZERO);
+        assert_eq!(asked, 3);
+        asked = 0;
+        wait_until_answering(|| { asked += 1; false }, 5, Duration::ZERO);
+        assert_eq!(asked, 5);
     }
 
     #[test]
