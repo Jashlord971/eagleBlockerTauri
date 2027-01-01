@@ -397,11 +397,11 @@ async function initializeWatchdog(){
             });
         }
         else{
-            void withProtectiveService(watchdogSwitch, () => invoke('start_watchdog')
+            void invoke('start_watchdog')
                 .then(() => window.location.reload())
                 .catch(() => {
                     watchdogSwitch.checked = false;
-                }));
+                });
         }
     });
 }

@@ -4132,17 +4132,50 @@ fn bring_service_up(exe: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn may_run(installed: bool, dev_build: bool) -> bool {
+    installed || dev_build
+}
+
+fn eagle_install_folders(entries: impl IntoIterator<Item = (String, String)>) -> Vec<String> {
+    entries
+        .into_iter()
+        .filter(|(name, folder)| name.eq_ignore_ascii_case("eagleblocker") && !folder.trim().is_empty())
+        .map(|(_, folder)| folder.trim().to_string())
+        .collect()
+}
+
+fn recorded_install_folders() -> Vec<String> {
+    let Ok(uninstall) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall") else {
+        return Vec::new();
+    };
+    eagle_install_folders(uninstall.enum_keys().flatten().filter_map(|name| {
+        let entry = uninstall.open_subkey(name).ok()?;
+        Some((entry.get_value("DisplayName").ok()?, entry.get_value("InstallLocation").ok()?))
+    }))
+}
+
+fn say_it_must_be_installed() {
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
+    unsafe {
+        MessageBoxW(
+            windows::Win32::Foundation::HWND::default(),
+            windows::core::w!("Eagle Blocker only runs once it is installed. Install it with its installer, then open it from the Start menu."),
+            windows::core::w!("Eagle Blocker"),
+            MB_OK | MB_ICONWARNING,
+        );
+    }
+}
+
 #[tauri::command]
 async fn start_watchdog(app_handle: tauri::AppHandle) -> Result<bool, String> {
     let exe = env::current_exe().map_err(|e| e.to_string())?;
-    if !service::protected_install_path(&exe) {
-        return Err("Settings and App Protection can only be turned on from an installed copy of the app".into());
+    if service::protected_install_path(&exe) {
+        purge_old_powershell_task(TASK_NAME);
+        admin::run(admin::Task::StartupOn, &app_handle).await?;
+        tauri::async_runtime::spawn_blocking(reload_from_service).await.map_err(|e| e.to_string())?;
     }
-    require_protective_service(&app_handle)?;
-    purge_old_powershell_task(TASK_NAME);
-    admin::run(admin::Task::StartupOn, &app_handle).await?;
-    tauri::async_runtime::spawn_blocking(reload_from_service).await.map_err(|e| e.to_string())?;
     store_preference(WATCHDOG_KEY.to_string(), Value::Bool(true), app_handle.clone())?;
+    bring_old_protection_under_the_protective_service(&app_handle);
     let _ = turn_on_settings_and_app_protection(app_handle);
     Ok(true)
 }
@@ -4210,6 +4243,14 @@ fn clear_debug_port_variable(environment: &dyn ProcessEnvironment) {
 fn main() {
     if let Some(code) = env::args().nth(1).and_then(|argument| run_service_command(&argument)) {
         std::process::exit(code);
+    }
+
+    let installed = env::current_exe().is_ok_and(|exe| {
+        service::protected_install_path(&exe) || service::protected_install_path_in(&exe, &recorded_install_folders())
+    });
+    if !may_run(installed, cfg!(debug_assertions)) {
+        say_it_must_be_installed();
+        return;
     }
 
     clear_debug_port_variable(&RealEnvironment);
@@ -5144,6 +5185,26 @@ mod tests {
         let with_own: HashSet<String> = ["eagleblocker"].map(String::from).into();
         assert!(closable_process("overlay_window", "eagleblocker.exe", &with_own, own).is_err());
         assert!(closable_process("overlay_window", "EagleBlocker", &with_own, own).is_err());
+    }
+
+    #[test]
+    fn the_app_runs_only_when_installed_or_in_a_dev_build() {
+        assert!(may_run(true, false));
+        assert!(may_run(true, true));
+        assert!(may_run(false, true));
+        assert!(!may_run(false, false));
+    }
+
+    #[test]
+    fn a_copy_the_installer_put_in_another_folder_counts_as_installed() {
+        let entries = [("eagleblocker", r"D:\Apps\Eagle\ "), ("Other", r"D:\Other"), ("eagleblocker", "  ")]
+            .map(|(name, folder)| (name.to_string(), folder.to_string()));
+        let folders = eagle_install_folders(entries);
+        assert_eq!(folders, [r"D:\Apps\Eagle\"]);
+        let installed = std::path::Path::new(r"D:\Apps\Eagle\eagleblocker.exe");
+        assert!(service::protected_install_path_in(installed, &folders));
+        let copied = std::path::Path::new(r"D:\Downloads\eagleblocker.exe");
+        assert!(!service::protected_install_path_in(copied, &folders));
     }
 
     #[test]
