@@ -26,6 +26,7 @@ async function screen(answer) {
         document: { getElementById: element },
         openGuardian: () => opened.push('open'),
         closeGuardian: () => opened.push('close'),
+        prefetchGuardian: () => {},
     };
     vm.runInNewContext(read('mainConfig.js'), Object.assign(sandbox, {
         SERVICE_KEY: '', OVERLAY_KEY: '', PROTECTIVE_DNS_KEY: '', CONTENT_KEY: '', WATCHDOG_KEY: '', SCREEN_KEY: '',

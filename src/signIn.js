@@ -8,6 +8,7 @@ window.addEventListener('DOMContentLoaded', async () => {
         openMainPage();
         return;
     }
+    if (typeof localStorage !== 'undefined') localStorage.removeItem('guardianOverview');
 
     const googleButton = document.getElementById('googleButton');
     const guestButton = document.getElementById('guestButton');

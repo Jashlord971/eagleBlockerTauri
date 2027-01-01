@@ -1,5 +1,22 @@
 const guardianErase = 'I understand I will lose administrator rights and be signed out.';
+const GUARDIAN_SAVED = 'guardianOverview';
 let guardianTimer = null;
+let guardianReady = guardianSaved();
+let guardianShown = '';
+
+function guardianSaved() {
+    try {
+        const saved = JSON.parse(localStorage.getItem(GUARDIAN_SAVED));
+        return saved && saved.overview && saved.overview.server && saved.overview.computer ? saved : null;
+    } catch (error) {
+        return null;
+    }
+}
+
+function guardianForget() {
+    guardianReady = null;
+    if (typeof localStorage !== 'undefined') localStorage.removeItem(GUARDIAN_SAVED);
+}
 
 function guardianTime(ms) {
     const minutes = Math.ceil(ms / 60000);
@@ -91,6 +108,8 @@ const guardianButtons = {
 async function turnOnGuardian() {
     const signOutInMs = await invoke('guardian_computer', { step: 'setup' });
     if (!signOutInMs) return true;
+    guardianForget();
+    guardianShown = '';
     const body = guardianById('guardianBody');
     body.textContent = '';
     guardianById('guardianActions').textContent = '';
@@ -125,8 +144,10 @@ function guardianElement(tag, text, className) {
     return node;
 }
 
-function guardianSay(text) {
-    guardianById('guardianMessage').textContent = text;
+function guardianSay(text, warning) {
+    const message = guardianById('guardianMessage');
+    message.textContent = text;
+    message.className = warning ? 'warning' : '';
 }
 
 async function guardianRun(action) {
@@ -144,6 +165,7 @@ function guardianIsOpen() {
 
 function guardianClear() {
     clearInterval(guardianTimer);
+    guardianShown = '';
     guardianById('guardianBody').textContent = '';
     guardianById('guardianActions').textContent = '';
     guardianById('guardianPasswords').textContent = '';
@@ -152,11 +174,8 @@ function guardianClear() {
 function openGuardian() {
     guardianClear();
     guardianById('guardianModal').hidden = false;
-    return guardianRun(async () => {
-        guardianSay('Loading...');
-        await loadGuardian();
-        guardianSay('');
-    });
+    if (guardianReady) guardianShow(guardianKept());
+    return guardianRun(loadGuardian);
 }
 
 async function closeGuardian() {
@@ -165,6 +184,7 @@ async function closeGuardian() {
     guardianSay('');
     const on = await invoke('guardian_switch').catch(() => null);
     if (on !== null) guardianById('uninstallProtection').checked = on;
+    await prefetchGuardian();
 }
 
 function guardianActionButton(name) {
@@ -174,13 +194,16 @@ function guardianActionButton(name) {
         node.disabled = true;
         await guardianRun(async () => {
             if (name === 'setup' && !guardianById('guardianAgree').checked) {
-                guardianSay('Tick the box first.');
+                guardianSay('Tick the box first.', true);
                 return;
             }
             guardianSay('Working...');
             const reload = await action();
             guardianSay('');
-            if (reload !== false) await loadGuardian();
+            if (reload !== false) {
+                guardianShown = '';
+                await loadGuardian();
+            }
         });
         node.disabled = false;
     });
@@ -193,28 +216,55 @@ function guardianNotes(notes) {
     return list;
 }
 
-async function loadGuardian() {
-    clearInterval(guardianTimer);
+async function guardianFetch(early) {
     const computer = await invoke('guardian_local');
-    if (!guardianIsOpen()) return;
     if (computer && !computer.problem) {
-        const early = { server: { request: null }, computer };
-        if (computer.admin) {
-            guardianRender({ eligible: true, ...early });
-            return;
-        }
+        const known = { server: { request: null }, computer };
+        if (computer.admin) return { eligible: true, ...known };
+        if (early) early(known);
+    }
+    return invoke('guardian_overview');
+}
+
+function guardianKeep(overview) {
+    guardianReady = { overview, at: Date.now() };
+    if (typeof localStorage !== 'undefined') localStorage.setItem(GUARDIAN_SAVED, JSON.stringify(guardianReady));
+}
+
+function guardianKept() {
+    const { overview, at } = guardianReady;
+    const request = overview.server && overview.server.request;
+    if (!request || request.remainingMs === undefined) return overview;
+    const remainingMs = Math.max(0, request.remainingMs - (Date.now() - at));
+    return { ...overview, server: { ...overview.server, request: { ...request, remainingMs } } };
+}
+
+async function prefetchGuardian() {
+    await guardianFetch().then(guardianKeep).catch(() => {});
+}
+
+function guardianShow(overview) {
+    const key = JSON.stringify(overview);
+    if (key === guardianShown) return;
+    guardianShown = key;
+    guardianRender(overview);
+}
+
+async function loadGuardian() {
+    const overview = await guardianFetch(known => {
+        if (guardianReady || !guardianIsOpen()) return;
         const body = guardianById('guardianBody');
         body.textContent = '';
-        body.appendChild(guardianNotes(guardianScreen(early).notes));
-    }
-    const overview = await invoke('guardian_overview');
-    if (!guardianIsOpen()) return;
-    guardianRender(overview);
+        body.appendChild(guardianNotes(guardianScreen(known).notes));
+    });
+    guardianKeep(overview);
+    if (guardianIsOpen()) guardianShow(overview);
 }
 
 function guardianRender(overview) {
     const body = guardianById('guardianBody');
     const actions = guardianById('guardianActions');
+    clearInterval(guardianTimer);
     body.textContent = '';
     actions.textContent = '';
     guardianById('guardianPasswords').textContent = '';
@@ -232,7 +282,10 @@ function guardianRender(overview) {
         if (request.method !== 'partner') {
             guardianTick(Math.max(request.remainingMs, 3000), left => {
                 line.textContent = guardianWaiting({ ...request, remainingMs: left });
-            }, () => loadGuardian().catch(() => {}));
+            }, () => {
+                guardianShown = '';
+                loadGuardian().catch(() => {});
+            });
         }
     }
     if (screen.actions.includes('setup')) {
@@ -248,5 +301,5 @@ function guardianRender(overview) {
 }
 
 if (typeof module !== 'undefined') {
-    module.exports = { guardianScreen, guardianWaiting, guardianTime, guardianClock, guardianTick, openGuardian, closeGuardian };
+    module.exports = { guardianScreen, guardianWaiting, guardianTime, guardianClock, guardianTick, openGuardian, closeGuardian, prefetchGuardian };
 }

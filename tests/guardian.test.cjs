@@ -58,7 +58,16 @@ test('a standard account that was never locked is offered nothing', () => {
     assert.deepEqual(actions({ server: server({ locked: false }), computer: computer({ locked: false }) }), []);
 });
 
-function popup(overview) {
+function storage() {
+    const kept = new Map();
+    return {
+        getItem: key => (kept.has(key) ? kept.get(key) : null),
+        setItem: (key, value) => kept.set(key, String(value)),
+        removeItem: key => kept.delete(key),
+    };
+}
+
+function popup(overview, localStorage = storage()) {
     const node = tag => ({
         tag,
         children: [],
@@ -83,6 +92,7 @@ function popup(overview) {
         setInterval: () => 1,
         clearInterval() {},
         Date,
+        localStorage,
     };
     ids.guardianModal = node('div');
     ids.guardianModal.hidden = true;
@@ -123,6 +133,80 @@ test('closing the pop-up hides it, removes what it showed and refreshes the swit
     assert.equal(shown.ids.guardianBody.children.length, 0);
     assert.equal(shown.ids.guardianPasswords.children.length, 0);
     assert.equal(shown.ids.uninstallProtection.checked, true);
+});
+
+test('opening never says it is loading', async () => {
+    const shown = popup({ eligible: true, server: server(), computer: computer() });
+    const opening = shown.openGuardian();
+    assert.equal(shown.ids.guardianMessage.textContent, '');
+    await opening;
+    assert.equal(shown.ids.guardianMessage.textContent, '');
+});
+
+test('the reminder to tick the box is shown in red', async () => {
+    const shown = popup({ eligible: true, server: server({ locked: false }), computer: computer({ admin: true }) });
+    await shown.openGuardian();
+    await shown.ids.guardianActions.children[0].listeners.click();
+    assert.equal(shown.ids.guardianMessage.textContent, 'Tick the box first.');
+    assert.equal(shown.ids.guardianMessage.className, 'warning');
+    assert.ok(!shown.asked.includes('guardian_computer'));
+    assert.match(fs.readFileSync(path.join(__dirname, '../src/index.html'), 'utf8'), /#guardianMessage\.warning \{\s*color: #ff6b6b;/);
+});
+
+test('what was loaded beforehand is on screen the moment the pop-up opens', async () => {
+    for (const overview of [
+        { eligible: true, server: server({ locked: false }), computer: computer({ admin: true }) },
+        { eligible: true, server: server(), computer: computer() },
+        { eligible: true, server: server(), computer: { problem: 'off', serviceOff: true } },
+    ]) {
+        const shown = popup(overview);
+        await shown.prefetchGuardian();
+        const opening = shown.openGuardian();
+        assert.equal(shown.ids.guardianBody.children[0].tag, 'ul');
+        assert.equal(shown.ids.guardianActions.children.length, 1);
+        await opening;
+    }
+});
+
+test('a ticked box is not cleared when the fresh answer is the same', async () => {
+    const shown = popup({ eligible: true, server: server({ locked: false }), computer: computer({ admin: true }) });
+    await shown.prefetchGuardian();
+    const opening = shown.openGuardian();
+    const label = shown.ids.guardianBody.children[1];
+    await opening;
+    assert.equal(shown.ids.guardianBody.children[1], label);
+});
+
+test('what was saved is shown on the next start before anything is asked', async () => {
+    const saved = storage();
+    const overview = { eligible: true, server: server(), computer: computer() };
+    await popup(overview, saved).prefetchGuardian();
+    const next = popup(overview, saved);
+    const opening = next.openGuardian();
+    assert.equal(next.ids.guardianActions.children.length, 1);
+    await opening;
+});
+
+test('a damaged saved copy is ignored', async () => {
+    const saved = storage();
+    saved.setItem('guardianOverview', '{not json');
+    const shown = popup({ eligible: true, server: server(), computer: computer() }, saved);
+    await shown.openGuardian();
+    assert.equal(shown.ids.guardianActions.children.length, 1);
+});
+
+test('the sign-in screen clears the saved copy', async () => {
+    const saved = storage();
+    saved.setItem('guardianOverview', 'x');
+    let start;
+    const node = { addEventListener() {} };
+    vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../src/signIn.js'), 'utf8'), {
+        localStorage: saved,
+        window: { __TAURI__: { tauri: { invoke: async () => null } }, location: { replace() {} }, addEventListener: (type, run) => { if (type === 'DOMContentLoaded') start = run; } },
+        document: { getElementById: () => node },
+    });
+    await start().catch(() => {});
+    assert.equal(saved.getItem('guardianOverview'), null);
 });
 
 test('waiting is described in words', () => {

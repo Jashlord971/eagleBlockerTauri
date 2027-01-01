@@ -133,6 +133,7 @@ async function initializeUninstallProtection(){
         openGuardian();
     });
     document.getElementById('guardianClose').addEventListener('click', () => closeGuardian());
+    prefetchGuardian();
 }
 
 function init(){
