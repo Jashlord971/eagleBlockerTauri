@@ -4,9 +4,16 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-const sandbox = { module: { exports: {} }, invoke: () => {} };
+const clock = { now: 0, tick: null };
+const sandbox = {
+    module: { exports: {} },
+    invoke: () => {},
+    Date: { now: () => clock.now },
+    setInterval: tick => { clock.tick = tick; return 1; },
+    clearInterval: () => { clock.tick = null; },
+};
 vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../src/guardian.js'), 'utf8'), sandbox);
-const { guardianScreen, guardianWaiting, guardianTime } = sandbox.module.exports;
+const { guardianScreen, guardianWaiting, guardianTime, guardianClock, guardianTick } = sandbox.module.exports;
 
 const actions = overview => Array.from(guardianScreen(overview).actions);
 const server = (extra = {}) => ({ locked: true, hasPartner: false, request: null, ...extra });
@@ -37,6 +44,26 @@ test('a standard account that was never locked is offered nothing', () => {
 test('waiting is described in words', () => {
     assert.equal(guardianWaiting(null), '');
     assert.match(guardianWaiting({ method: 'partner', ready: false }), /partner/);
-    assert.match(guardianWaiting({ method: 'delay', ready: false, remainingMs: 90000 }), /2 min/);
+    assert.match(guardianWaiting({ method: 'delay', ready: false, remainingMs: 90000 }), /1:30/);
     assert.equal(guardianTime(3 * 86400000), '3 days');
+    assert.equal(guardianClock(2 * 3600000), '2 hours');
+});
+
+test('a countdown runs down and finishes once', () => {
+    const shown = [];
+    let finished = 0;
+    clock.now = 1000;
+    guardianTick(2000, left => shown.push(guardianClock(left)), () => finished++);
+    clock.now = 2000;
+    clock.tick();
+    clock.now = 3500;
+    clock.tick();
+    assert.deepEqual(shown, ['0:02', '0:01', '0:00']);
+    assert.equal(finished, 1);
+    assert.equal(clock.tick, null);
+});
+
+test('protection warns about the sign out before it is turned on', () => {
+    const screen = guardianScreen({ server: server({ locked: false }), computer: computer({ admin: true }) });
+    assert.match(screen.notes.join(' '), /signs you out 60 seconds/);
 });

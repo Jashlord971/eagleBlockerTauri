@@ -1,10 +1,31 @@
-const guardianErase = 'I understand that my Windows account will no longer be an administrator.';
+const guardianErase = 'I understand that my Windows account will no longer be an administrator, and that Windows will sign me out.';
+let guardianTimer = null;
 
 function guardianTime(ms) {
     const minutes = Math.ceil(ms / 60000);
     if (minutes < 60) return `${minutes} min`;
     const hours = Math.ceil(minutes / 60);
     return hours < 48 ? `${hours} hours` : `${Math.ceil(hours / 24)} days`;
+}
+
+function guardianClock(ms) {
+    const seconds = Math.ceil(ms / 1000);
+    if (seconds >= 3600) return guardianTime(ms);
+    return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+}
+
+function guardianTick(ms, show, done) {
+    clearInterval(guardianTimer);
+    const endsAt = Date.now() + ms;
+    const tick = () => {
+        const left = Math.max(0, endsAt - Date.now());
+        show(left);
+        if (left > 0) return;
+        clearInterval(guardianTimer);
+        done();
+    };
+    guardianTimer = setInterval(tick, 1000);
+    tick();
 }
 
 function guardianScreen({ server, computer }) {
@@ -17,6 +38,7 @@ function guardianScreen({ server, computer }) {
         const notes = [
             'Your Windows account is an administrator, so Eagle Blocker can be removed at any time.',
             'Turning this on creates a second administrator called EagleGuardian and makes your account a standard one. Its password is kept encrypted on the server and given back only after your delay or your partner\u2019s approval.',
+            'Windows signs you out 60 seconds after you turn this on, and anything not saved is lost. Save your work first.',
         ];
         if (computer.other_admins.length) {
             notes.push(`These other accounts are administrators and can still remove the app: ${computer.other_admins.join(', ')}.`);
@@ -42,11 +64,11 @@ function guardianRelease(server) {
 function guardianWaiting(request) {
     if (!request || request.ready) return '';
     if (request.method === 'partner') return 'Waiting for your accountability partner to approve.';
-    return `The password is released in ${guardianTime(request.remainingMs)}.`;
+    return `The password is released in ${guardianClock(request.remainingMs)}.`;
 }
 
 const guardianButtons = {
-    setup: ['Turn on uninstall protection', () => invoke('guardian_computer', { step: 'setup' })],
+    setup: ['Turn on uninstall protection', turnOnGuardian],
     'ask-delay': ['Get the password after my time delay', () => invoke('guardian_server', { step: 'ask', method: 'delay' })],
     'ask-partner': ['Ask my accountability partner', () => invoke('guardian_server', { step: 'ask', method: 'partner' })],
     cancel: ['Cancel this request', () => invoke('guardian_server', { step: 'cancel' })],
@@ -54,6 +76,19 @@ const guardianButtons = {
     restore: ['Make me an administrator again', () => invoke('guardian_computer', { step: 'restore' })],
     renew: ['Lock again with a new password', () => invoke('guardian_computer', { step: 'renew' })],
 };
+
+async function turnOnGuardian() {
+    const signOutInMs = await invoke('guardian_computer', { step: 'setup' });
+    if (!signOutInMs) return true;
+    const body = byId('guardianBody');
+    body.textContent = '';
+    const notice = element('p', '');
+    body.appendChild(notice);
+    guardianTick(signOutInMs, left => {
+        notice.textContent = `Uninstall protection is on. Windows signs you out in ${guardianClock(left)}. Save your work now.`;
+    }, () => {});
+    return false;
+}
 
 async function showGuardianPasswords() {
     const { passwords } = await invoke('guardian_reveal');
@@ -82,6 +117,7 @@ function guardianActionButton(name) {
 }
 
 async function loadGuardian() {
+    clearInterval(guardianTimer);
     const overview = await invoke('guardian_overview');
     const body = byId('guardianBody');
     body.textContent = '';
@@ -92,8 +128,17 @@ async function loadGuardian() {
     }
     const screen = guardianScreen(overview);
     screen.notes.forEach(note => body.appendChild(element('p', note)));
-    const waiting = guardianWaiting(overview.server.request);
-    if (waiting) body.appendChild(element('p', waiting));
+    const request = overview.server.request;
+    const waiting = guardianWaiting(request);
+    if (waiting) {
+        const line = element('p', waiting);
+        body.appendChild(line);
+        if (request.method !== 'partner') {
+            guardianTick(Math.max(request.remainingMs, 3000), left => {
+                line.textContent = guardianWaiting({ ...request, remainingMs: left });
+            }, () => loadGuardian().catch(() => {}));
+        }
+    }
     if (screen.actions.includes('setup')) {
         const label = element('label', ` ${guardianErase}`);
         const box = document.createElement('input');
@@ -108,5 +153,5 @@ async function loadGuardian() {
 }
 
 if (typeof module !== 'undefined') {
-    module.exports = { guardianScreen, guardianWaiting, guardianTime };
+    module.exports = { guardianScreen, guardianWaiting, guardianTime, guardianClock, guardianTick };
 }

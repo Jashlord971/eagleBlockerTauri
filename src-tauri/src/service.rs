@@ -29,6 +29,8 @@ use windows::Win32::Foundation::BOOL;
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId, WTSQueryUserToken};
+#[cfg(not(test))]
+use windows::Win32::System::RemoteDesktop::WTSLogoffSession;
 use windows::Win32::System::Threading::{
     CreateProcessAsUserW, OpenProcess, QueryFullProcessImageNameW, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
@@ -239,9 +241,31 @@ pub struct Server {
     guardian_lock: Mutex<()>,
     pc: Box<dyn crate::admin::Pc>,
     admin_lock: Mutex<()>,
+    sign_out: SignOut,
 }
 
 type Remote = Box<dyn Fn(String) -> Box<dyn guardian::Server> + Send + Sync>;
+
+type SignOut = Box<dyn Fn(u32, Duration) + Send + Sync>;
+
+const SIGN_OUT_AFTER: Duration = Duration::from_secs(60);
+
+#[cfg(not(test))]
+fn default_sign_out() -> SignOut {
+    Box::new(|session, wait| {
+        thread::spawn(move || {
+            thread::sleep(wait);
+            if let Err(error) = unsafe { WTSLogoffSession(HANDLE::default(), session, false) } {
+                eprintln!("sign out of session {session}: {error}");
+            }
+        });
+    })
+}
+
+#[cfg(test)]
+fn default_sign_out() -> SignOut {
+    Box::new(|_, _| {})
+}
 
 #[cfg(not(test))]
 fn default_accounts() -> Box<dyn guardian::Accounts + Send + Sync> {
@@ -303,7 +327,14 @@ impl Server {
             guardian_lock: Mutex::new(()),
             pc: default_pc(),
             admin_lock: Mutex::new(()),
+            sign_out: default_sign_out(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_sign_out(mut self, sign_out: SignOut) -> Server {
+        self.sign_out = sign_out;
+        self
     }
 
     #[cfg(test)]
@@ -426,6 +457,17 @@ impl Server {
         self.handle_from(request, client_exe, None)
     }
 
+    pub fn handle_client(&self, request: &Value, client_exe: Option<&Path>, user_sid: Option<&str>, session: Option<u32>) -> Value {
+        let mut response = self.handle_from(request, client_exe, user_sid);
+        let locked = request.get("op").and_then(Value::as_str).and_then(|op| op.strip_prefix(guardian::PREFIX)) == Some("setup")
+            && response.get("ok") == Some(&Value::Bool(true));
+        if let Some(session) = session.filter(|session| locked && *session != 0) {
+            (self.sign_out)(session, SIGN_OUT_AFTER);
+            response["signOutInMs"] = json!(SIGN_OUT_AFTER.as_millis() as u64);
+        }
+        response
+    }
+
     pub fn handle_from(&self, request: &Value, client_exe: Option<&Path>, user_sid: Option<&str>) -> Value {
         if let Some(allowed) = &self.allowed_dir {
             let permitted = client_exe.map(|exe| client_path_allowed(exe, allowed)).unwrap_or(false);
@@ -524,7 +566,7 @@ impl Server {
         let mut line = String::new();
         let read = BufReader::new((&mut file).take(MAX_REQUEST_BYTES)).read_line(&mut line);
         let response = match read.ok().and_then(|_| serde_json::from_str::<Value>(line.trim()).ok()) {
-            Some(request) => self.handle_from(&request, client_exe.as_deref(), user_sid.as_deref()),
+            Some(request) => self.handle_client(&request, client_exe.as_deref(), user_sid.as_deref(), client_session(pipe)),
             None => json!({ "ok": false, "error": "unreadable request" }),
         };
         let _ = writeln!(file, "{response}");
@@ -569,6 +611,15 @@ fn create_pipe_instance(name: &str, first: bool) -> Result<HANDLE, String> {
         }
         Ok(pipe)
     }
+}
+
+fn client_session(pipe: HANDLE) -> Option<u32> {
+    let (mut pid, mut session) = (0u32, 0u32);
+    unsafe {
+        GetNamedPipeClientProcessId(pipe, &mut pid).ok()?;
+        ProcessIdToSessionId(pid, &mut session).ok()?;
+    }
+    Some(session)
 }
 
 fn client_image_path(pipe: HANDLE) -> Option<PathBuf> {
@@ -1601,6 +1652,73 @@ mod tests {
         let forged = json!({ "op": "put", "file": guardian::STATE_FILE, "content": "{}" });
         assert_eq!(server.handle(&forged, Some(app))["error"], "unknown file");
         assert!(store.0.lock().unwrap().is_empty());
+    }
+
+    struct LockablePc(std::sync::atomic::AtomicBool);
+
+    impl guardian::Accounts for LockablePc {
+        fn is_admin(&self, _: &str) -> Result<bool, String> {
+            Ok(self.0.load(Ordering::SeqCst))
+        }
+
+        fn other_admins(&self, _: &str) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
+
+        fn exists(&self) -> Result<bool, String> {
+            Ok(false)
+        }
+
+        fn create(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn set_password(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn works_as_admin(&self, _: &str) -> bool {
+            true
+        }
+
+        fn delete(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn add_admin(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn remove_admin(&self, _: &str) -> Result<(), String> {
+            self.0.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct AgreeingCloud;
+
+    impl guardian::Server for AgreeingCloud {
+        fn call(&self, _: Value) -> Result<Value, String> {
+            Ok(json!({ "id": "1", "uid": "me", "locked": true }))
+        }
+    }
+
+    #[test]
+    fn only_a_successful_lock_signs_the_asking_session_out() {
+        let (server, _) = memory_server(None);
+        let signed_out = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&signed_out);
+        let server = server
+            .with_guardian(Box::new(LockablePc(true.into())), Box::new(|_| Box::new(AgreeingCloud)))
+            .with_sign_out(Box::new(move |session, wait| record.lock().unwrap().push((session, wait.as_secs()))));
+        let ask = |op: &str, session| server.handle_client(&json!({ "op": op, "token": "t" }), None, Some("S-1"), session);
+
+        assert!(ask("guardian_status", Some(2)).get("signOutInMs").is_none());
+        let locked = ask("guardian_setup", Some(2));
+        assert_eq!((&locked["ok"], &locked["signOutInMs"]), (&json!(true), &json!(60000)));
+        assert_eq!(ask("guardian_setup", Some(2))["ok"], json!(false));
+
+        assert_eq!(*signed_out.lock().unwrap(), [(2, 60)]);
     }
 
     struct FakeAdapters {

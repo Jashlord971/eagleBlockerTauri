@@ -94,11 +94,11 @@ pub async fn guardian_server(app_handle: tauri::AppHandle, step: String, method:
 }
 
 #[tauri::command]
-pub async fn guardian_computer(app_handle: tauri::AppHandle, step: String) -> Result<(), String> {
+pub async fn guardian_computer(app_handle: tauri::AppHandle, step: String) -> Result<Option<u64>, String> {
     if !SERVICE_STEPS.contains(&step.as_str()) {
         return Err("That is not a step of uninstall protection".to_string());
     }
-    in_background(move || ask_service(&step, &token(&app_handle)?).map(|_| ())).await
+    in_background(move || ask_service(&step, &token(&app_handle)?).map(|reply| reply["signOutInMs"].as_u64())).await
 }
 
 #[tauri::command]
