@@ -2629,6 +2629,13 @@ fn menu_shown_on(url: &str, has_account: bool) -> bool {
     !url.contains("signIn.html") || has_account
 }
 
+fn menu_visibility(label: &str, url: &str, has_account: bool) -> Option<bool> {
+    if is_dialog_label(label) {
+        return Some(false);
+    }
+    (label == "main").then(|| menu_shown_on(url, has_account))
+}
+
 fn build_menu() -> Menu {
     let home = CustomMenuItem::new("menu-home".to_string(), "Home");
     let block_apps = CustomMenuItem::new("menu-block-apps".to_string(), "Block Apps");
@@ -4041,12 +4048,12 @@ fn main() {
         })
         .menu(build_menu())
         .on_page_load(|window, payload| {
-            if window.label() != "main" {
-                return;
-            }
             let has_account = account::get_account(window.app_handle()).ok().flatten().is_some();
+            let Some(shown) = menu_visibility(window.label(), payload.url(), has_account) else {
+                return;
+            };
             let menu = window.menu_handle();
-            let done = if menu_shown_on(payload.url(), has_account) { menu.show() } else { menu.hide() };
+            let done = if shown { menu.show() } else { menu.hide() };
             if let Err(e) = done {
                 eprintln!("the menu could not be changed: {e}");
             }
@@ -4769,6 +4776,16 @@ mod tests {
         assert!(!menu_shown_on(welcome, false));
         assert!(menu_shown_on(welcome, true));
         assert!(menu_shown_on("https://tauri.localhost/index.html", false));
+    }
+
+    #[test]
+    fn popups_have_no_menu_bar() {
+        let page = "https://tauri.localhost/confirmDialog.html";
+        for prefix in [CONFIRM_DIALOG_LABEL, DNS_DIALOG_LABEL] {
+            assert_eq!(menu_visibility(&format!("{prefix}-1"), page, true), Some(false));
+        }
+        assert_eq!(menu_visibility("main", "https://tauri.localhost/index.html", false), Some(true));
+        assert_eq!(menu_visibility("overlay", page, true), None);
     }
 
     #[test]

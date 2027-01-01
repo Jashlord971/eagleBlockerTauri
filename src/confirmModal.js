@@ -133,6 +133,9 @@ function offerChoices(signedIn){
                 setTimeout(closeModal, 2500);
                 return;
             }
+            if(settingId === 'uninstallPermit' && await showStartedCountdown()){
+                return;
+            }
             closeModal();
         } catch (error) {
             body.textContent = method === 'partner'
@@ -166,6 +169,20 @@ function offerChoices(signedIn){
             void choose(method);
         }
     });
+}
+
+async function showStartedCountdown(){
+    const status = await invoke('get_change_status', { settingId }).catch(() => null);
+    if(!status || !status.isChanging){
+        return false;
+    }
+    showProgressBar(status.timeRemaining, status.delayTimeOutAtTimeOfChange || status.currentTimeout || 180000);
+    byId('progressTitle').textContent = 'Countdown started';
+    byId('cancelBtnForProgressBar').textContent = 'Cancel countdown';
+    const closeBtn = byId('closeCountdownBtn');
+    closeBtn.style.display = '';
+    closeBtn.addEventListener('click', closeModal);
+    return true;
 }
 
 function showWaiting(){
