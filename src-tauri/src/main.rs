@@ -2461,6 +2461,10 @@ fn process_base_name(name: &str) -> String {
     lowered.strip_suffix(".exe").unwrap_or(&lowered).to_string()
 }
 
+fn close_refused(window_label: &str) -> bool {
+    window_label == "main"
+}
+
 fn closable_process(window_label: &str, process: &str, allowed: &HashSet<String>, own_exe: &str) -> Result<String, String> {
     if !window_label.starts_with(OVERLAY_LABEL) {
         return Err("only the overlay can close programs".to_string());
@@ -4221,8 +4225,11 @@ fn main() {
         .on_window_event(|event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event.event() {
                 let label  = event.window().label();
-                if label == "main1" || label.starts_with(OVERLAY_LABEL) {
-                    if label.starts_with(OVERLAY_LABEL) && protective_service::DOWN.load(Ordering::SeqCst) {
+                if close_refused(label) {
+                    api.prevent_close();
+                }
+                if label.starts_with(OVERLAY_LABEL) {
+                    if protective_service::DOWN.load(Ordering::SeqCst) {
                         api.prevent_close();
                     }
                     let should_block = read_preferences_for_key(&event.window().app_handle(), WATCHDOG_KEY).unwrap_or(false);
@@ -5083,6 +5090,13 @@ mod tests {
         let with_own: HashSet<String> = ["eagleblocker"].map(String::from).into();
         assert!(closable_process("overlay_window", "eagleblocker.exe", &with_own, own).is_err());
         assert!(closable_process("overlay_window", "EagleBlocker", &with_own, own).is_err());
+    }
+
+    #[test]
+    fn only_the_app_window_refuses_to_close() {
+        assert!(close_refused("main"));
+        assert!(!close_refused("confirmDialog-1"));
+        assert!(!close_refused("overlay_window"));
     }
 
     fn prefs_with(watchdog: Option<bool>, protection: Option<bool>) -> Map<String, Value> {
