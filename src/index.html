@@ -191,20 +191,6 @@
 
     <div class="pref-row">
         <div class="label-text" style="display: flex; align-items: center; justify-content: space-between; gap: 12px;">
-            <span>Enable Protective DNS</span>
-            <button type="button" id="dnsButton" class="row-button is-hidden"></button>
-        </div>
-        <div class="timer-icon is-hidden" id="timer-enableProtectiveDNS" data-description="Is undergoing a delay change. Tap switch to see details.">⏱️</div>
-        <div class="info-icon" data-description="Protects your searches by filtering adult or harmful content, enforces safe search on Google, Bing, DuckDuckGo and Brave Search, blocks other well-known search engines and enforces that only our supported browsers will be allowed for browsing. In the case a proxy extension is found active in a supported browser, that supported browser will be blacklisted.">💡</div>
-        <label class="switch">
-            <input type="checkbox" id="enableProtectiveDNS">
-            <span class="slider"></span>
-        </label>
-        <div id="dnsOffNotice" class="row-notice is-hidden">The local filter is off because another program is using the DNS port. Only the family filter servers are protecting this PC.</div>
-    </div>
-
-    <div class="pref-row">
-        <div class="label-text" style="display: flex; align-items: center; justify-content: space-between; gap: 12px;">
             <span>Settings and App Protection</span>
             <button type="button" id="watchdogButton" class="row-button is-hidden"></button>
         </div>
@@ -220,15 +206,17 @@
     <div class="pref-row">
         <div class="label-text" style="display: flex; align-items: center; justify-content: space-between; gap: 12px;">
             <span>Content Protection</span>
+            <button type="button" id="dnsButton" class="row-button is-hidden"></button>
             <button type="button" id="settingsButton" class="row-button is-hidden"></button>
         </div>
         <div class="timer-icon is-hidden" id="timer-blockSettingsSwitch" data-description="Is undergoing a delay change. Tap switch to see details.">⏱️</div>
-        <div class="info-icon" data-description="Blocks the ways around your filter: VPNs and VPN extensions, Tor, proxies and similar tools. Also applies your blocked apps and app time limits. Needs Settings and App Protection to be on first.">💡</div>
+        <div class="info-icon" data-description="Filters adult or harmful content with protective DNS, enforces safe search on Google, Bing, DuckDuckGo and Brave Search and blocks other well-known search engines. Also blocks the ways around the filter: VPNs and VPN extensions, Tor, proxies and similar tools, and unsupported browsers. Applies your blocked apps and app time limits. Needs Settings and App Protection to be on first.">💡</div>
         <label class="switch">
             <input type="checkbox" id="blockSettingsSwitch">
             <span class="slider"></span>
         </label>
         <div id="contentNotice" class="row-notice is-hidden">Turn on Settings and App Protection first. Content Protection relies on its background service.</div>
+        <div id="dnsOffNotice" class="row-notice is-hidden">The local filter is off because another program is using the DNS port. Only the family filter servers are protecting this PC.</div>
     </div>
 
 

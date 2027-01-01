@@ -14,7 +14,7 @@ test('Protective Service is the first switch on the main screen', () => {
 
 test('the other switches check for the service before turning on', () => {
     const screen = read('mainConfig.js');
-    for (const input of ['protectiveDnsSwitch', 'settingsAndAppProtectionSwitch', 'watchdogSwitch', 'screenSwitch']) {
+    for (const input of ['contentSwitch', 'watchdogSwitch', 'screenSwitch']) {
         assert.ok(screen.includes(`withProtectiveService(${input},`), input);
     }
 });

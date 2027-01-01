@@ -1060,6 +1060,18 @@ async fn turn_off_dns(app_handle: tauri::AppHandle) -> Result<(), String> {
         return Err("protective DNS is locked".into());
     }
 
+    remove_dns(app_handle).await
+}
+
+fn dns_is_on(prefs: &Map<String, Value>) -> bool {
+    prefs.get(PROTECTIVE_DNS_KEY).and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn dns_goes_with_content(prefs: &Map<String, Value>) -> bool {
+    dns_is_on(prefs) && prefs.get(DNS_UNLOCKED).and_then(Value::as_bool).unwrap_or(false)
+}
+
+async fn remove_dns(app_handle: tauri::AppHandle) -> Result<(), String> {
     admin::run(admin::Task::DnsOff, &app_handle).await?;
 
     dns_runtime::stop();
@@ -2385,6 +2397,12 @@ async fn stop_settings_and_app_protection(app_handle: tauri::AppHandle) -> Resul
     if !read_preference(SETTINGS_UNLOCKED.to_string(), app_handle.clone())? {
         return Err("content protection is locked".into());
     }
+    let prefs = get_preferences_path(&app_handle).and_then(|path| read_preferences_file(&path))?;
+    if dns_goes_with_content(&prefs) {
+        remove_dns(app_handle.clone()).await?;
+    } else if !dns_is_on(&prefs) {
+        store_preference(DNS_UNLOCKED.to_string(), Value::Bool(false), app_handle.clone())?;
+    }
     if cfg!(debug_assertions) && tor_policy_is_set() {
         admin::run(admin::Task::TorRestore, &app_handle).await?;
     }
@@ -2735,6 +2753,9 @@ async fn turn_off_without_delay(setting_id: String, app_handle: tauri::AppHandle
     actions::perform(&action, &mut AppEffects { app_handle: &app_handle })?;
     if let Some(flag) = actions::unlock_flag(&setting_id) {
         if let Err(error) = turn_off_switch(&setting_id, app_handle.clone()).await {
+            if setting_id == CONTENT_KEY {
+                let _ = store_preference(DNS_UNLOCKED.to_string(), Value::Bool(false), app_handle.clone());
+            }
             let _ = store_preference(flag.to_string(), Value::Bool(false), app_handle);
             return Err(error);
         }
@@ -3574,6 +3595,23 @@ async fn activate_app_and_settings_protection(app_handle: tauri::AppHandle) -> R
     turn_on_settings_and_app_protection(app_handle).map_err(|e| format!("failed to turn on protection: {}", e))
 }
 
+#[tauri::command]
+fn may_turn_on_content_protection(app_handle: tauri::AppHandle) -> bool {
+    let prefs = get_preferences_path(&app_handle).and_then(|path| read_preferences_file(&path)).unwrap_or_default();
+    content_may_turn_on(&prefs, cfg!(debug_assertions))
+}
+
+#[tauri::command]
+async fn turn_on_content_protection(is_strict: bool, app_handle: tauri::AppHandle) -> Result<(), String> {
+    if !may_turn_on_content_protection(app_handle.clone()) {
+        return Err("turn on Settings and App Protection first".into());
+    }
+    turn_on_dns(is_strict, app_handle.clone()).await?;
+    activate_app_and_settings_protection(app_handle.clone()).await?;
+    let _ = app_handle.emit_all("preferences-updated", json!({}));
+    Ok(())
+}
+
 fn delete_eagle_task_schedule(task_name: &str) -> Result<bool, String> {
     let args = ["/Delete", "/TN", task_name, "/F"];
     let output = run_hidden_output("schtasks", &args).map_err(|e| format!("failed to spawn schtasks delete: {}", e))?;
@@ -4109,6 +4147,8 @@ fn main() {
             read_preference, 
             is_dns_made_safe,
             is_local_dns_off,
+            may_turn_on_content_protection,
+            turn_on_content_protection,
             turn_on_dns,
             turn_off_dns,
             is_dns_strict,
@@ -4832,6 +4872,19 @@ mod tests {
         assert!(main.contains("invoke('turn_off_without_delay', {settingId: key})"));
         let delay_screen = include_str!("../../src/delaySettings.js");
         assert!(delay_screen.contains("invoke('turn_off_without_delay', {settingId: key})"));
+    }
+
+    #[test]
+    fn content_protection_knows_when_dns_has_to_go_with_it() {
+        let mut prefs = Map::new();
+        assert!(!dns_is_on(&prefs));
+        apply_preference(&mut prefs, PROTECTIVE_DNS_KEY, json!(true));
+        assert!(dns_is_on(&prefs));
+        assert!(!dns_goes_with_content(&prefs));
+        apply_preference(&mut prefs, DNS_UNLOCKED, json!(true));
+        assert!(dns_goes_with_content(&prefs));
+        apply_preference(&mut prefs, PROTECTIVE_DNS_KEY, json!(false));
+        assert!(!dns_is_on(&prefs));
     }
 
     #[test]

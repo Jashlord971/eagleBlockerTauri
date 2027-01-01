@@ -13,7 +13,7 @@ const SWITCHES: [(&str, &str, &str); 6] = [
     (crate::SERVICE_KEY, crate::SERVICE_UNLOCKED, "turn off Protective Service"),
     (crate::PROTECTIVE_DNS_KEY, crate::DNS_UNLOCKED, "turn off Protective DNS"),
     (crate::DNS_LENIENT_REQUEST, crate::DNS_LENIENT_UNLOCKED, "switch to less strict DNS"),
-    (crate::CONTENT_KEY, crate::SETTINGS_UNLOCKED, "turn off Content Protection"),
+    (crate::CONTENT_KEY, crate::SETTINGS_UNLOCKED, "turn off Content Protection and Protective DNS"),
     (crate::WATCHDOG_KEY, crate::WATCHDOG_UNLOCKED, "turn off Settings and App Protection"),
     (crate::SCREEN_KEY, crate::SCREEN_UNLOCKED, "turn off screen protection"),
 ];
@@ -115,6 +115,9 @@ impl Action {
         match self {
             Action::ShortenDelay(ms) => steps(crate::delay_change_steps(Value::from(*ms))),
             Action::ShortenOverlayTimeout(ms) => steps(overlay_guard::change_steps(Value::from(*ms))),
+            Action::Unlock { flag, .. } if *flag == crate::SETTINGS_UNLOCKED => [crate::DNS_UNLOCKED, crate::SETTINGS_UNLOCKED]
+                .map(|flag| Write::Preference(flag, Value::Bool(true)))
+                .to_vec(),
             Action::Unlock { flag, .. } => vec![Write::Preference(flag, Value::Bool(true))],
             Action::TurnOff { key, .. } => vec![Write::Preference(key, Value::Bool(false))],
             Action::SetApproval(choice) => vec![Write::Preference(change_approval::KEY, Value::from(*choice))],
@@ -158,7 +161,8 @@ pub fn perform(action: &Action, effects: &mut dyn Effects) -> Result<(), String>
     let steps = action.writes();
     for step in &steps {
         if let Err(error) = write(step, effects) {
-            if let Some(relock) = steps.last().filter(|_| steps.len() > 1) {
+            let relocks = matches!(action, Action::ShortenDelay(_) | Action::ShortenOverlayTimeout(_));
+            if let Some(relock) = steps.last().filter(|_| relocks) {
                 let _ = write(relock, effects);
             }
             return Err(error);
@@ -214,7 +218,7 @@ mod tests {
             ("overlayTimeout", Some(30_000), "shorten the overlay timeout to 30 seconds", 3),
             (crate::PROTECTIVE_DNS_KEY, None, "turn off Protective DNS", 1),
             ("dnsLenient", None, "switch to less strict DNS", 1),
-            (crate::CONTENT_KEY, None, "turn off Content Protection", 1),
+            (crate::CONTENT_KEY, None, "turn off Content Protection and Protective DNS", 2),
             (crate::WATCHDOG_KEY, None, "turn off Settings and App Protection", 1),
             (crate::SCREEN_KEY, None, "turn off screen protection", 1),
             (crate::OVERLAY_KEY, None, "turn off the restricted content overlay", 1),

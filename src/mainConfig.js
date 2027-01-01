@@ -138,8 +138,7 @@ function init(){
     initializeUninstallProtection();
     initializeProtectiveService();
     initializeOverlaySwitch();
-    initializeEnableProtectiveDns();
-    initializeSettingsAndAppProtection();
+    initializeContentProtection();
     initializeWatchdog();
     initializeScreenCaptureProtection();
     listenForRefresh();
@@ -149,13 +148,14 @@ function init(){
     listen("block-data-updated", () => window.location.reload());
 
     Array.from(KEYS).map(key => showTimerIcon(key));
+    showTimerIcon('dnsLenient', CONTENT_KEY);
 }
 
-function showTimerIcon(key){
+function showTimerIcon(key, row = key === PROTECTIVE_DNS_KEY ? CONTENT_KEY : key){
     return invoke('get_change_status', {settingId: key})
         .then(status => {
             if(status && status.isChanging){
-                const timerIconKey = "timer-" + key;
+                const timerIconKey = "timer-" + row;
                 showElement(timerIconKey);
             }
         });
@@ -223,52 +223,6 @@ async function isProtectiveDnsOn(key){
     return valueInDb && isDnsMadeSafe;
 }
 
-async function initializeEnableProtectiveDns(){
-    const key = PROTECTIVE_DNS_KEY;
-    const protectiveDnsSwitch = document.getElementById(key);
-
-    if(!protectiveDnsSwitch){
-        return;
-    }
-
-    const isProtectiveDnsActive = await isProtectiveDnsOn(key);
-    protectiveDnsSwitch.checked = isProtectiveDnsActive;
-
-    if(isProtectiveDnsActive){
-        void watchLocalDnsNotice();
-    }
-
-    const turnOffDns = () => invoke('turn_off_dns')
-        .then(() => window.location.reload())
-        .catch(() => {});
-
-    if(await getPreference('dnsUnlocked')){
-        protectiveDnsSwitch.checked = true;
-        showRowButton('dnsButton', 'Remove lock', turnOffDns);
-    }
-    else if(isProtectiveDnsActive){
-        void initializeDnsLevelButton();
-    }
-
-    protectiveDnsSwitch.addEventListener('change', async () => {
-        if(await getPreference('dnsUnlocked')){
-            protectiveDnsSwitch.checked = true;
-            void turnOffDns();
-            return;
-        }
-
-        const isProtectiveDnsActiveNow = await isProtectiveDnsOn(key);
-        if(isProtectiveDnsActiveNow){
-            protectiveDnsSwitch.checked = true;
-            void turnOffOrAsk(key);
-        }
-        else{
-            protectiveDnsSwitch.checked = false;
-            void withProtectiveService(protectiveDnsSwitch, openDnsStrictnessLevelDialog);
-        }
-    });
-}
-
 async function watchLocalDnsNotice(){
     const notice = document.getElementById('dnsOffNotice');
     if(!notice){
@@ -311,52 +265,95 @@ async function initializeDnsLevelButton(){
     }
 }
 
-async function initializeSettingsAndAppProtection(){
+async function initializeContentProtection(){
     const key = CONTENT_KEY;
-    const settingsAndAppProtectionSwitch = document.getElementById(key);
+    const contentSwitch = document.getElementById(key);
 
-    if(!settingsAndAppProtectionSwitch){
+    if(!contentSwitch){
         return;
     }
 
-    const isChecked = await getPreference(key);
+    const isContentOn = await getPreference(key);
+    const isDnsOn = await isProtectiveDnsOn(PROTECTIVE_DNS_KEY);
     invoke('turn_on_settings_and_app_protection');
 
-    settingsAndAppProtectionSwitch.checked = isChecked;
+    contentSwitch.checked = Boolean(isContentOn || isDnsOn);
 
-    const turnOffSettingsProtection = () => invoke('stop_settings_and_app_protection')
+    if(isDnsOn){
+        void watchLocalDnsNotice();
+    }
+
+    const turnOffDns = () => invoke('turn_off_dns')
         .then(() => window.location.reload())
         .catch(() => {});
 
-    if(await getPreference('settingsUnlocked')){
-        showRowButton('settingsButton', 'Remove lock', turnOffSettingsProtection);
+    const turnOffContent = () => invoke('stop_settings_and_app_protection')
+        .then(() => window.location.reload())
+        .catch(() => {});
+
+    const addAppBlocking = () => invoke('activate_app_and_settings_protection')
+        .then(() => saveSharedPreference(key))
+        .then(() => window.location.reload())
+        .catch(showContentNotice);
+
+    const addDnsFilter = () => withProtectiveService(contentSwitch, openDnsStrictnessLevelDialog)
+        .then(() => { contentSwitch.checked = true; });
+
+    const isContentUnlocked = await getPreference('settingsUnlocked');
+    const isDnsUnlocked = await getPreference('dnsUnlocked');
+
+    if(isContentUnlocked){
+        showRowButton('settingsButton', 'Remove lock', turnOffContent);
+    }
+    else if(isDnsUnlocked){
+        contentSwitch.checked = true;
+        showRowButton('dnsButton', 'Remove lock', turnOffDns);
+    }
+    else{
+        if(isDnsOn){
+            void initializeDnsLevelButton();
+        }
+        if(isDnsOn && !isContentOn){
+            showRowButton('settingsButton', 'Finish turning on', addAppBlocking);
+        }
+        else if(isContentOn && !isDnsOn){
+            showRowButton('settingsButton', 'Finish turning on', addDnsFilter);
+        }
     }
 
-    settingsAndAppProtectionSwitch.addEventListener('change', async () => {
-        if(await getPreference('settingsUnlocked')){
-            settingsAndAppProtectionSwitch.checked = true;
-            void turnOffSettingsProtection();
+    contentSwitch.addEventListener('change', async () => {
+        const remove = await getPreference('settingsUnlocked') ? turnOffContent
+            : await getPreference('dnsUnlocked') ? turnOffDns
+            : null;
+        if(remove){
+            contentSwitch.checked = true;
+            void remove();
             return;
         }
 
-        const isSettingsProtectionActive = await getPreference(key);
-        if(isSettingsProtectionActive){
-            settingsAndAppProtectionSwitch.checked = true;
-            void turnOffOrAsk(key);
+        const onKey = await getPreference(key) ? key
+            : await isProtectiveDnsOn(PROTECTIVE_DNS_KEY) ? PROTECTIVE_DNS_KEY
+            : null;
+        if(onKey){
+            contentSwitch.checked = true;
+            void turnOffOrAsk(onKey);
+            return;
         }
-        else{
-            const notice = document.getElementById('contentNotice');
-            if(notice) notice.classList.add('is-hidden');
-            void withProtectiveService(settingsAndAppProtectionSwitch, () => invoke('activate_app_and_settings_protection')
-                .then(() => saveSharedPreference(key))
-                .catch(error => {
-                    settingsAndAppProtectionSwitch.checked = false;
-                    if(notice && String(error).includes('Settings and App Protection first')){
-                        notice.classList.remove('is-hidden');
-                    }
-                }));
+
+        contentSwitch.checked = false;
+        document.getElementById('contentNotice')?.classList.add('is-hidden');
+        if(!await invoke('may_turn_on_content_protection')){
+            showElement('contentNotice');
+            return;
         }
+        void withProtectiveService(contentSwitch, openDnsStrictnessLevelDialog);
     });
+}
+
+function showContentNotice(error){
+    if(String(error).includes('Settings and App Protection first')){
+        showElement('contentNotice');
+    }
 }
 
 async function initializeWatchdog(){

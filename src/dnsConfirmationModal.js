@@ -14,7 +14,7 @@ radioButtons.forEach(radio => {
     radio.addEventListener('change', (event) => confirmBtn.disabled = !event.target.checked);
 });
 
-const turnOnDNS = (isStrict) => invoke('turn_on_dns', {isStrict});
+const turnOnDNS = (isStrict) => invoke('turn_on_content_protection', {isStrict});
 
 confirmBtn.addEventListener('click', async () => {
     const selectedOption = document.querySelector('input[name="approvalOption"]:checked').value;
