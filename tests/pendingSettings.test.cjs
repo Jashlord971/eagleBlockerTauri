@@ -19,6 +19,7 @@ async function card(status) {
     holder.querySelectorAll = () => [controls];
     const calls = [];
     let reloaded = 0;
+    let refreshed = 0;
     const sandbox = {
         window: {
             __TAURI__: {
@@ -34,8 +35,10 @@ async function card(status) {
         setTimeout() {},
     };
     vm.runInNewContext(read('delaySettings.js').replace('void init();', ''), sandbox);
+    sandbox.keepCurrent(async () => { refreshed++; });
+    refreshed = 0;
     await sandbox.showPendingChange('dnsLenient', 'dnsLevelConfirm');
-    return { holder, controls, calls, reloaded: () => reloaded };
+    return { holder, controls, calls, reloaded: () => reloaded, refreshed: () => refreshed };
 }
 
 test('a waiting change replaces the choices with its progress bar', async () => {
@@ -46,7 +49,8 @@ test('a waiting change replaces the choices with its progress bar', async () => 
     assert.equal(track.children[0].style.width, '75%');
     await cancel.listeners.click();
     assert.deepEqual(shown.calls.at(-1), ['cancel_countdown_timer', 'dnsLenient']);
-    assert.equal(shown.reloaded(), 1);
+    assert.equal(shown.refreshed(), 1);
+    assert.equal(shown.reloaded(), 0);
 });
 
 test('a change waiting on the partner can be cancelled, with no bar', async () => {

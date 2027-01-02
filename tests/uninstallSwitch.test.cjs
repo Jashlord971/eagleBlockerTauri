@@ -13,7 +13,10 @@ async function screen(answer) {
         hidden: true,
         listeners: {},
         addEventListener(type, listener) { this.listeners[type] = listener; },
-        classList: { remove: () => { elements[id].hidden = false; } },
+        classList: {
+            add: () => { elements[id].hidden = true; },
+            remove: () => { elements[id].hidden = false; },
+        },
     });
     const visited = [];
     const opened = [];
