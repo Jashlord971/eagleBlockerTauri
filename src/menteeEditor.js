@@ -43,8 +43,8 @@ function preview(account, edits) {
             change(edit.allowed ? 'whitelistedWebsites' : 'blockedWebsites', edit.site, edit.add ? edit.site : undefined);
         }
         if (edit.type === 'app') {
-            const { processName, displayName, path } = edit;
-            change('blockedApps', processName, edit.add ? { processName, displayName, path } : undefined);
+            const { processName, displayName } = edit;
+            change('blockedApps', processName, edit.add ? { processName, displayName } : undefined);
         }
         if (edit.type === 'limit') {
             const { processName, displayName, minutes, days } = edit;
@@ -296,7 +296,7 @@ function createMenteeEditor({ root, person, invoke, say, current = () => true })
         const picker = appPicker(view.lists.blockedApps.map(entryName));
         box.appendChild(within(make('div', undefined, 'menteeRow'), picker, press('Block app', () => {
             const app = appFor(picker.value);
-            if (app) edit({ type: 'app', processName: app.processName, displayName: app.displayName, path: app.path, add: true });
+            if (app) edit({ type: 'app', processName: app.processName, displayName: app.displayName, add: true });
         })));
         view.lists.blockedWebsites.forEach(site => box.appendChild(listRow(site, '', null,
             () => edit({ type: 'website', site, allowed: false, add: false }), `website:false:${site}`)));
@@ -304,7 +304,7 @@ function createMenteeEditor({ root, person, invoke, say, current = () => true })
             const processName = typeof entry === 'string' ? entry : entry.processName;
             const app = appFor(processName) || { processName, displayName: entry.displayName };
             box.appendChild(listRow(entry.displayName || processName, '', app, () => edit(
-                { type: 'app', processName, displayName: entry.displayName || processName, path: '', add: false }),
+                { type: 'app', processName, displayName: entry.displayName || processName, add: false }),
                 `app:${processName.toLowerCase()}`));
         });
         removals(box, item => item.type === 'website' && !item.allowed && !item.add, item => item.site);

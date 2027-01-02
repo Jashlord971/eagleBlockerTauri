@@ -90,7 +90,7 @@ fn a_partner_manages_a_mentee_through_the_real_rules() {
         Edit::OverlayMessage { message: "Keep going".to_string() },
         Edit::Website { site: "bad.com".to_string(), allowed: false, add: true },
         Edit::Website { site: "old.com".to_string(), allowed: false, add: false },
-        Edit::App { process_name: "game.exe".to_string(), display_name: "Game".to_string(), path: String::new(), add: true },
+        Edit::App { process_name: "game.exe".to_string(), display_name: "Game".to_string(), add: true },
     ];
     accountability::send_edits(&database, &pat, "sam", &edits, "e1").unwrap();
 
