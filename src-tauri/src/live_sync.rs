@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::BufRead;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -21,6 +22,8 @@ const TICK: Duration = Duration::from_secs(2);
 const QUIET: Duration = Duration::from_secs(2);
 const LONGEST_WAIT: Duration = Duration::from_secs(10);
 const RETRY_REFRESH: Duration = Duration::from_secs(30);
+const LONGEST_RETRY: Duration = Duration::from_secs(60 * 60);
+const CONNECT_CHECK: Duration = Duration::from_secs(5);
 const FIRST_RECONNECT: Duration = Duration::from_secs(5);
 const LAST_RECONNECT: Duration = Duration::from_secs(300);
 const BLOCKED_LISTS: [&str; 2] = ["blockedWebsites", "blockedApps"];
@@ -402,6 +405,7 @@ struct Pending {
     not_before: Option<Instant>,
     local: bool,
     account: bool,
+    failures: u32,
 }
 
 impl Pending {
@@ -429,9 +433,43 @@ impl Pending {
     }
 
     fn retry(&mut self, now: Instant) {
+        self.failures = self.failures.saturating_add(1);
+        self.mark(now);
+        self.not_before = Some(now + retry_after(self.failures));
+    }
+
+    fn postpone(&mut self, now: Instant) {
         self.mark(now);
         self.not_before = Some(now + RETRY_REFRESH);
     }
+
+    fn succeeded(&mut self) {
+        self.failures = 0;
+    }
+
+    fn start_attempt(&mut self, now: Instant, connected: bool) {
+        self.take();
+        if !connected {
+            self.postpone(now);
+        }
+    }
+}
+
+fn retry_after(failures: u32) -> Duration {
+    let doubled = 1u32.checked_shl(failures.saturating_sub(1)).unwrap_or(u32::MAX);
+    RETRY_REFRESH.saturating_mul(doubled).min(LONGEST_RETRY)
+}
+
+fn reachable(address: &str) -> bool {
+    address
+        .to_socket_addrs()
+        .into_iter()
+        .flatten()
+        .any(|found| TcpStream::connect_timeout(&found, CONNECT_CHECK).is_ok())
+}
+
+fn online() -> bool {
+    reachable(&format!("{}:443", DATABASE_URL.trim_start_matches("https://")))
 }
 
 #[derive(Default)]
@@ -714,14 +752,21 @@ pub fn start(app_handle: tauri::AppHandle) {
                     }
                 }
                 if signal.with(|pending| pending.due(Instant::now())) {
-                    signal.with(Pending::take);
-                    if let Err(e) = refresh(&app_handle, &local) {
-                        eprintln!("live sync: {e}");
-                        signal.with(|pending| pending.retry(Instant::now()));
+                    let connected = !signal.with(|pending| pending.failures > 0) || online();
+                    signal.with(|pending| pending.start_attempt(Instant::now(), connected));
+                    if connected {
+                        match refresh(&app_handle, &local) {
+                            Ok(()) => signal.with(Pending::succeeded),
+                            Err(e) => {
+                                eprintln!("live sync: {e}");
+                                signal.with(|pending| pending.retry(Instant::now()));
+                            }
+                        }
                     }
                 }
             } else {
                 signal.with(Pending::take);
+                signal.with(Pending::succeeded);
             }
             signal.wait();
         }
@@ -901,6 +946,47 @@ mod tests {
         signal.with(|pending| pending.local = true);
 
         sleeper.join().unwrap();
+    }
+
+    #[test]
+    fn each_failure_waits_twice_as_long_up_to_an_hour_and_a_success_starts_over() {
+        let waits: Vec<u64> = [1, 2, 3, 7, 8, 99].iter().map(|failures| retry_after(*failures).as_secs()).collect();
+        assert_eq!(waits, [30, 60, 120, 1920, 3600, 3600]);
+
+        let start = Instant::now();
+        let mut pending = Pending::default();
+        pending.retry(start);
+        pending.start_attempt(start, true);
+        pending.retry(start);
+        assert_eq!(pending.due_in(start), Some(RETRY_REFRESH * 2));
+
+        pending.succeeded();
+        pending.start_attempt(start, true);
+        pending.retry(start);
+        assert_eq!(pending.due_in(start), Some(RETRY_REFRESH));
+    }
+
+    #[test]
+    fn with_no_connection_it_is_put_off_without_counting_as_a_failure() {
+        let start = Instant::now();
+        let mut pending = Pending::default();
+        pending.retry(start);
+
+        for _ in 0..3 {
+            pending.start_attempt(start, false);
+        }
+
+        assert_eq!((pending.failures, pending.due_in(start)), (1, Some(RETRY_REFRESH)));
+    }
+
+    #[test]
+    fn a_connection_is_only_there_if_something_answers() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        assert!(reachable(&address));
+        drop(listener);
+        assert!(!reachable(&address));
+        assert!(!reachable("no address"));
     }
 
     #[test]
