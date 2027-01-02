@@ -206,12 +206,23 @@ function createMenteeEditor({ root, person, invoke, say, current = () => true })
         return node;
     }
 
+    async function askForService() {
+        try {
+            await invoke('turn_on_for_mentee', { uid: person.uid, settingId: SERVICE_KEY });
+            say('Asked. They will see it in their notifications.');
+        } catch (error) {
+            say(String(error));
+        }
+    }
+
     function settingsSection(view) {
         const settings = view.settings;
         const box = section('Settings');
         const onOff = value => make('span', value ? 'On' : 'Off');
         const add = (key, node) => within(box, node, status(key));
-        box.appendChild(row('Protective Service (turned on at their computer)', onOff(settings[SERVICE_KEY])));
+        const service = row('Protective Service (turned on at their computer)', onOff(settings[SERVICE_KEY]));
+        if (!settings[SERVICE_KEY]) service.appendChild(press('Ask them to turn it on', askForService));
+        box.appendChild(service);
         const switchRow = (label, key, disabled) => add(`switch:${key}`, toggle(label, Boolean(settings[key]), disabled,
             on => edit({ type: 'switch', key, on })));
         switchRow('Settings and App Protection', WATCHDOG_KEY, Boolean(settings[WATCHDOG_KEY] && settings[CONTENT_KEY]));

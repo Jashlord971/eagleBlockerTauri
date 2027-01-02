@@ -70,6 +70,7 @@ function describe(note) {
             : `${who} ${outcome} your request to ${describeChange(note)}.`;
     }
     if (note.action === 'partner_changes') return `${who}: ${note.summary || 'made changes'}`;
+    if (asksForService(note)) return `${who} asks you to turn on Protective Service.`;
     if (note.action === 'turn_on') return `${who} turned on ${settingNames[note.settingId] || note.settingId}.`;
     if (note.action === 'partner_left') return `${who} is no longer your accountability partner.`;
     if (note.action === 'not_seen') {
@@ -78,6 +79,10 @@ function describe(note) {
     if (note.action === 'seen_again') return `${who}'s computer has been seen again.`;
     if (note.action === 'app_removed') return `An uninstall of Eagle Blocker was started on ${who}'s computer.`;
     return `Message from ${who}.`;
+}
+
+function asksForService(note) {
+    return note.action === 'turn_on' && note.settingId === SERVICE_KEY;
 }
 
 function notificationRow(note) {
@@ -96,6 +101,9 @@ function notificationRow(note) {
             await invoke('read_notification', { id: note.id });
             await load();
         }));
+    }
+    if (asksForService(note)) {
+        row.appendChild(button('Open the switch', () => window.location.assign('index.html')));
     }
     row.appendChild(button('Delete', async () => {
         await invoke('delete_notification', { id: note.id });

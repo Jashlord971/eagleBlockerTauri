@@ -79,6 +79,21 @@ test('the mentee screen has the Android sections and no focus activities', async
     assert.ok(shown.includes('Game'));
 });
 
+test('a partner can ask for Protective Service at once, without Save', async () => {
+    const page = await editor();
+    await page.click('Ask them to turn it on');
+    assert.deepEqual(page.calls.at(-1), ['turn_on_for_mentee', { uid: 'sam', settingId: 'protectiveService' }]);
+    assert.match(page.messages.at(-1), /^Asked/);
+    assert.deepEqual(page.draft(), []);
+});
+
+test('there is nothing to ask for when Protective Service is already on', async () => {
+    const found = account();
+    found.settings.protectiveService = true;
+    const page = await editor({ found });
+    assert.ok(!texts(page.root).includes('Ask them to turn it on'));
+});
+
 test('changes wait for Save and are then sent together', async () => {
     const page = await editor();
     page.made.edit({ type: 'switch', key: 'blockSettingsSwitch', on: true });

@@ -448,7 +448,7 @@ pub fn sync(database: &dyn Database, me: &Me, state: &mut State, shared: &Value)
 }
 
 pub fn turn_on_for(database: &dyn Database, me: &Me, mentee: &str, setting_id: &str, id: &str) -> Result<(), String> {
-    if !REMOTE_SWITCHES.contains(&setting_id) {
+    if !REMOTE_SWITCHES.contains(&setting_id) && setting_id != crate::SERVICE_KEY {
         return Err("This setting cannot be turned on remotely".to_string());
     }
     if partner_of(database, me, mentee)?.is_none_or(|partner| partner.uid != me.uid) {
@@ -1189,6 +1189,8 @@ mod tests {
         assert!(turn_on_for(&database, &me("pat"), "sam", "enforceSafeSearch", "n0").is_err());
         assert!(turn_on_for(&database, &me("eve"), "sam", crate::CONTENT_KEY, "n0").is_err());
 
+        turn_on_for(&database, &me("pat"), "sam", crate::SERVICE_KEY, "n9").unwrap();
+        assert!(!REMOTE_SWITCHES.contains(&crate::SERVICE_KEY));
         turn_on_for(&database, &me("pat"), "sam", crate::SCREEN_KEY, "n1").unwrap();
         database
             .update(
