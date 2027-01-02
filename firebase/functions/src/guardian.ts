@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { Auth, Database, MAX_DELAY_MS, partnerApproved, partnerOf, partnerRequest, refuse, requireGoogle } from './shared';
+import { recordedDelay } from './release';
 
 export const SETTING_ID = 'guardianRelease';
 export const MAX_PENDING = 5;
@@ -13,6 +14,7 @@ interface Sealed {
 interface Request {
   id: string;
   method: 'delay' | 'partner';
+  startedAt?: number;
   endsAt?: number;
   partner?: string;
 }
@@ -103,16 +105,21 @@ async function ready(db: Database, uid: string, request: Request | undefined, no
   return partnerApproved(db, uid, request.id, SETTING_ID);
 }
 
+async function delayFor(db: Database, uid: string, record: GuardianRecord, now: number): Promise<number> {
+  return (await recordedDelay(db, uid, now)) ?? record.delayMs ?? 0;
+}
+
 async function status({ db, uid, now }: Context) {
   const record = await recordOf(db, uid);
   const request = record.request;
   return {
     locked: Boolean(record.active),
-    delayMs: record.delayMs || 0,
+    delayMs: await delayFor(db, uid, record, now),
     hasPartner: Boolean(await partnerOf(db, uid)),
     request: request
       ? {
           method: request.method,
+          totalMs: request.method === 'delay' && request.startedAt !== undefined ? (request.endsAt as number) - request.startedAt : null,
           remainingMs: request.method === 'delay' ? Math.max((request.endsAt as number) - now, 0) : null,
           ready: await ready(db, uid, request, now),
         }
@@ -127,7 +134,8 @@ async function ask(context: Context, { method }: any) {
   if (record.request) refuse('already-exists', 'A request is already waiting. Cancel it first');
   const id = crypto.randomBytes(12).toString('hex');
   if (method === 'delay') {
-    await db.update({ [`guardian/${uid}/request`]: { id, method, endsAt: now + (record.delayMs || 0) } });
+    const endsAt = now + (await delayFor(db, uid, record, now));
+    await db.update({ [`guardian/${uid}/request`]: { id, method, startedAt: now, endsAt } });
   } else if (method === 'partner') {
     const partner = await partnerOf(db, uid);
     if (!partner) refuse('failed-precondition', 'You do not have an accountability partner');

@@ -129,8 +129,9 @@ async function initializeUninstallProtection(){
     showElement('uninstallProtectionRow');
     input.checked = on;
     input.addEventListener('change', () => {
+        const turningOff = !input.checked;
         input.checked = !input.checked;
-        openGuardian();
+        turningOff ? turnOffGuardian() : openGuardian();
     });
     document.getElementById('guardianClose').addEventListener('click', () => closeGuardian());
     prefetchGuardian();

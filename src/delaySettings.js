@@ -179,6 +179,65 @@ function showProgressBar(timeRemaining, currentTimeout){
     const interval = setInterval(updateProgress, 1000);
 }
 
+async function showPendingChange(key, controlId){
+    const control = document.getElementById(controlId);
+    const card = control && control.closest('.modal-content');
+    if(!card){
+        return;
+    }
+    const status = await invoke('get_change_status', {settingId: key}).catch(() => null);
+    if(!status || !status.isChanging){
+        return;
+    }
+
+    card.querySelectorAll('.radio-group, .button-group').forEach(node => { node.style.display = 'none'; });
+
+    const box = document.createElement('div');
+    box.className = 'pending-change';
+    const label = document.createElement('p');
+    const cancel = document.createElement('button');
+    cancel.className = 'pending-cancel';
+    cancel.addEventListener('click', async () => {
+        cancel.disabled = true;
+        await invoke(status.awaitingPartner ? 'cancel_request' : 'cancel_countdown_timer', {settingId: key});
+        window.location.reload();
+    });
+    box.appendChild(label);
+
+    if(status.awaitingPartner){
+        label.textContent = 'Waiting for your accountability partner to approve this change.';
+        cancel.textContent = 'Cancel request';
+        box.appendChild(cancel);
+        card.appendChild(box);
+        return;
+    }
+
+    const track = document.createElement('div');
+    track.className = 'pending-track';
+    const bar = document.createElement('div');
+    bar.className = 'pending-bar';
+    track.appendChild(bar);
+    cancel.textContent = 'Cancel';
+    box.appendChild(track);
+    box.appendChild(cancel);
+    card.appendChild(box);
+
+    const endTime = Date.now() + status.timeRemaining;
+    const total = Number(status.delayTimeOutAtTimeOfChange) || Number(status.timeRemaining) || 1;
+    let timer = null;
+    const update = () => {
+        const remaining = Math.max(endTime - Date.now(), 0);
+        label.textContent = `Change in progress. Time remaining: ${Math.ceil(remaining / 1000)}s`;
+        bar.style.width = `${Math.min(100, Math.max(0, 100 - Math.floor((remaining / total) * 100)))}%`;
+        if(remaining <= 0){
+            clearInterval(timer);
+            setTimeout(() => window.location.reload(), 1500);
+        }
+    };
+    update();
+    timer = setInterval(update, 1000);
+}
+
 async function initializeOverlayTimeout(){
     const key = 'overlayTimeout';
     const radios = Array.from(document.querySelectorAll('input[name="overlayTimeoutChoice"]'));
@@ -212,10 +271,6 @@ async function initializeOverlayTimeout(){
         current = await invoke('get_overlay_timeout');
         select(current);
         updateConfirm();
-        const status = await invoke('get_change_status', {settingId: key}).catch(() => null);
-        if(status && status.isChanging){
-            say('A change to this setting is waiting on its delay or approval. Pick a value to see its status.');
-        }
     };
 
     const openStatus = () => invoke('open_dialog', {kind: 'confirm', key, displayName: '', title: 'Delay Status'})
@@ -490,6 +545,13 @@ async function init(){
     void initializeBlockSwitch(BLOCK_VMS_KEY);
     void initializeChangeApproval();
     void initializeOverlayMessage();
+    [
+        ['overlayTimeout', 'overlayTimeout'],
+        ['changeApproval', 'changeApprovalConfirm'],
+        ['dnsLenient', 'dnsLevelConfirm'],
+        [NEW_INSTALLS_KEY, NEW_INSTALLS_KEY],
+        [BLOCK_VMS_KEY, BLOCK_VMS_KEY],
+    ].forEach(([key, controlId]) => void showPendingChange(key, controlId));
     initializeCancelButton(confirmBtn, progressContainer, delayTimesDialog);
 
     const customDays = document.getElementById('customDays');

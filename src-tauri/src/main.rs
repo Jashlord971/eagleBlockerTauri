@@ -409,6 +409,10 @@ fn store_preference(key: String, value: serde_json::Value, app_handle: tauri::Ap
         Err(e) => println!("Failed to read back preferences after write: {}", e),
     }
 
+    if key == DELAY_SETTINGS {
+        account::report_delay_now(&app_handle);
+    }
+
     close_confirmation_dialog(app_handle);
 
     Ok(())
@@ -3429,6 +3433,9 @@ fn start_timer(setting_id: String, remaining_time: Option<u64>, target_timeout: 
         }
     });
 
+    if setting_id == DELAY_SETTINGS {
+        account::report_delay_now(&other_clone);
+    }
     ACTIVE_TIMERS.lock().map_err(|e| e.to_string())?.insert(setting_id, (stop_flag, handle, end_ts));
     let _ = tauri::Manager::emit_all(&other_clone, "timer-updated", serde_json::json!({}));
     Ok(())
@@ -3445,6 +3452,10 @@ fn cancel_countdown_timer(setting_id: String, app_handle: tauri::AppHandle) -> R
             ti.remove(&setting_id);
         }
         let _ = write_json_map(&path, &prefs);
+    }
+
+    if setting_id == DELAY_SETTINGS {
+        account::report_delay_now(&app_handle);
     }
 
     let app_clone = app_handle.clone();

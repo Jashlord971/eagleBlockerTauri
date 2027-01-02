@@ -30,6 +30,11 @@ const allowed = (delay: any): boolean => Number.isInteger(delay) && delay >= 0 &
 
 const inForce = ({ ms, next }: Delay, now: number): number => (next && now >= next.at ? next.ms : ms);
 
+export async function recordedDelay(db: Database, uid: string, now: number): Promise<number | null> {
+  const record: Delay | null = await db.get(`delays/${uid}`);
+  return record ? inForce(record, now) : null;
+}
+
 async function delayOf(db: Database, uid: string, now: number): Promise<number> {
   const record: Delay | null = await db.get(`delays/${uid}`);
   if (record) return inForce(record, now);
@@ -42,7 +47,7 @@ async function delay(context: Context, { ms }: any) {
   if (!allowed(ms)) refuse('invalid-argument', 'That delay is not allowed');
   if ((await situation(context)).held) refuse('permission-denied', 'Another PC holds this account');
   const record: Delay | null = await db.get(`delays/${uid}`);
-  const current = record ? inForce(record, now) : null;
+  const current: number | null = record ? inForce(record, now) : await db.get(`guardian/${uid}/delayMs`);
   let saved: Delay;
   if (current === null || ms >= current) saved = { ms };
   else if (record && record.next?.ms === ms) saved = record;

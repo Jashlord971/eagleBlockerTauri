@@ -102,8 +102,70 @@ function popup(overview, localStorage = storage()) {
     ids.guardianModal = node('div');
     ids.guardianModal.hidden = true;
     vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../src/guardian.js'), 'utf8'), page);
-    return { ids, asked, fail, ...page.module.exports };
+    return { ids, asked, fail, answers, ...page.module.exports };
 }
+
+const lockedOverview = (extra = {}) => ({ eligible: true, server: server(extra), computer: computer() });
+
+test('a saved delay choice starts the release without a pop-up', async () => {
+    const shown = popup(lockedOverview({ hasPartner: true }));
+    shown.answers.get_change_approval = 'delay';
+    await shown.turnOffGuardian();
+    assert.ok(shown.asked.includes('guardian_server'));
+    assert.equal(shown.ids.guardianModal.hidden, true);
+});
+
+test('a saved partner choice asks the partner and shows that it is waiting', async () => {
+    const shown = popup(lockedOverview({ hasPartner: true }));
+    shown.answers.get_change_approval = 'partner';
+    await shown.turnOffGuardian();
+    assert.ok(shown.asked.includes('guardian_server'));
+    assert.equal(shown.ids.guardianModal.hidden, false);
+});
+
+test('with no saved choice, or a request already waiting, the pop-up opens and nothing is asked', async () => {
+    for (const [choice, extra] of [
+        ['ask', {}],
+        ['delay', { request: { method: 'delay', ready: false, remainingMs: 5000, totalMs: 10000 } }],
+        ['partner', { hasPartner: false }],
+    ]) {
+        const shown = popup(lockedOverview(extra));
+        shown.answers.get_change_approval = choice;
+        await shown.turnOffGuardian();
+        assert.ok(!shown.asked.includes('guardian_server'));
+        assert.equal(shown.ids.guardianModal.hidden, false);
+    }
+});
+
+test('a release that cannot be asked for opens the pop-up with the problem', async () => {
+    const shown = popup(lockedOverview());
+    shown.answers.get_change_approval = 'delay';
+    shown.fail.command = 'guardian_server';
+    await shown.turnOffGuardian();
+    assert.equal(shown.ids.guardianModal.hidden, false);
+    assert.equal(shown.ids.guardianMessage.className, 'warning');
+});
+
+test('with a partner it is radios and a Confirm button, like other changes', async () => {
+    const shown = popup(lockedOverview({ hasPartner: true }));
+    await shown.openGuardian();
+    const confirm = shown.ids.guardianActions.children[0];
+    assert.equal(confirm.text, 'Confirm');
+    assert.equal(confirm.disabled, true);
+    const radio = shown.ids.guardianBody.children[1].children[0];
+    assert.equal(radio.type, 'radio');
+    radio.listeners.change();
+    assert.equal(confirm.disabled, false);
+});
+
+test('a running delay shows how far along it is', async () => {
+    const request = { method: 'delay', ready: false, remainingMs: 45000, totalMs: 180000 };
+    const shown = popup(lockedOverview({ request }));
+    await shown.openGuardian();
+    const track = shown.ids.guardianBody.children[2];
+    assert.equal(track.className, 'guardianTrack');
+    assert.equal(track.children[0].style.width, '75%');
+});
 
 test('an administrator sees the pop-up without waiting for the server', async () => {
     const shown = popup({ eligible: true, server: server({ locked: false }), computer: computer({ admin: true }) });

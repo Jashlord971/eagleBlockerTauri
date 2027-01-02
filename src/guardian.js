@@ -97,8 +97,6 @@ function guardianWaiting(request) {
 
 const guardianButtons = {
     setup: ['Turn on uninstall protection', turnOnGuardian],
-    'ask-delay': ['Get the password after my time delay', () => invoke('guardian_server', { step: 'ask', method: 'delay' })],
-    'ask-partner': ['Ask my accountability partner', () => invoke('guardian_server', { step: 'ask', method: 'partner' })],
     cancel: ['Cancel this request', () => invoke('guardian_server', { step: 'cancel' })],
     reveal: ['Show the password', showGuardianPasswords],
     restore: ['Make me an administrator again', () => invoke('guardian_computer', { step: 'restore' })],
@@ -210,6 +208,67 @@ function guardianActionButton(name) {
     return node;
 }
 
+const guardianMethods = { delay: 'Wait for the time delay', partner: 'Ask my accountability partner' };
+
+function guardianAsk(hasPartner) {
+    const confirm = guardianElement('button', 'Confirm');
+    let method = hasPartner ? null : 'delay';
+    confirm.disabled = !method;
+    if (hasPartner) {
+        Object.entries(guardianMethods).forEach(([value, text]) => {
+            const label = guardianElement('label', ` ${text}`);
+            const radio = document.createElement('input');
+            radio.type = 'radio';
+            radio.name = 'guardianMethod';
+            radio.style.width = 'auto';
+            radio.addEventListener('change', () => {
+                method = value;
+                confirm.disabled = false;
+            });
+            label.prepend(radio);
+            guardianById('guardianBody').appendChild(label);
+        });
+    }
+    confirm.addEventListener('click', async () => {
+        confirm.disabled = true;
+        await guardianRun(async () => {
+            await invoke('guardian_server', { step: 'ask', method });
+            guardianShown = '';
+            await loadGuardian();
+        });
+        confirm.disabled = false;
+    });
+    return confirm;
+}
+
+async function turnOffGuardian() {
+    const choice = await invoke('get_change_approval').catch(() => 'ask');
+    if (choice !== 'delay' && choice !== 'partner') return openGuardian();
+    const overview = await invoke('guardian_overview').catch(() => null);
+    const server = overview && overview.eligible ? overview.server : null;
+    if (!server || !server.locked || server.request || (choice === 'partner' && !server.hasPartner)) {
+        return openGuardian();
+    }
+    try {
+        await invoke('guardian_server', { step: 'ask', method: choice });
+    } catch (error) {
+        await openGuardian();
+        return guardianSay(String(error), true);
+    }
+    guardianForget();
+    return choice === 'partner' ? openGuardian() : prefetchGuardian();
+}
+
+function guardianBar(request) {
+    const track = guardianElement('div', '', 'guardianTrack');
+    const bar = guardianElement('div', '', 'guardianBar');
+    track.appendChild(bar);
+    const fill = left => {
+        bar.style.width = `${Math.round(100 * (1 - Math.min(left, request.totalMs) / request.totalMs))}%`;
+    };
+    return { track, fill };
+}
+
 function guardianNotes(notes) {
     const list = guardianElement('ul', '');
     notes.forEach(note => list.appendChild(guardianElement('li', note)));
@@ -283,8 +342,11 @@ function guardianRender(overview) {
         const line = guardianElement('p', waiting);
         body.appendChild(line);
         if (request.method !== 'partner') {
+            const progress = request.totalMs > 0 ? guardianBar(request) : null;
+            if (progress) body.appendChild(progress.track);
             guardianTick(Math.max(request.remainingMs, 3000), left => {
                 line.textContent = guardianWaiting({ ...request, remainingMs: left });
+                if (progress) progress.fill(left);
             }, () => {
                 guardianShown = '';
                 loadGuardian().catch(() => {});
@@ -300,9 +362,13 @@ function guardianRender(overview) {
         label.prepend(box);
         body.appendChild(label);
     }
-    screen.actions.forEach(name => actions.appendChild(guardianActionButton(name)));
+    if (screen.actions.some(name => name.startsWith('ask-'))) {
+        actions.appendChild(guardianAsk(screen.actions.includes('ask-partner')));
+    }
+    screen.actions.filter(name => !name.startsWith('ask-'))
+        .forEach(name => actions.appendChild(guardianActionButton(name)));
 }
 
 if (typeof module !== 'undefined') {
-    module.exports = { guardianScreen, guardianWaiting, guardianTime, guardianClock, guardianTick, openGuardian, closeGuardian, prefetchGuardian };
+    module.exports = { guardianScreen, guardianWaiting, guardianTime, guardianClock, guardianTick, openGuardian, closeGuardian, prefetchGuardian, turnOffGuardian };
 }

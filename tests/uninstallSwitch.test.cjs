@@ -25,6 +25,7 @@ async function screen(answer) {
         },
         document: { getElementById: element },
         openGuardian: () => opened.push('open'),
+        turnOffGuardian: () => opened.push('turn off'),
         closeGuardian: () => opened.push('close'),
         prefetchGuardian: () => {},
     };
@@ -47,7 +48,7 @@ test('the switch shows whether protection is on', async () => {
     assert.equal((await screen(() => false)).input.checked, false);
 });
 
-test('flipping the switch keeps its state and opens a pop-up on the same page', async () => {
+test('flipping the switch keeps its state and stays on the same page, on or off', async () => {
     for (const state of [true, false]) {
         const shown = await screen(() => state);
         shown.input.checked = !state;
@@ -55,7 +56,7 @@ test('flipping the switch keeps its state and opens a pop-up on the same page', 
         shown.close.listeners.click();
         assert.equal(shown.input.checked, state);
         assert.deepEqual(shown.visited, []);
-        assert.deepEqual(shown.opened, ['open', 'close']);
+        assert.deepEqual(shown.opened, [state ? 'turn off' : 'open', 'close']);
     }
 });
 

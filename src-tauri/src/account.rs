@@ -529,9 +529,26 @@ fn report_delay(app_handle: &tauri::AppHandle) -> Result<(), String> {
     let preferences = crate::read_preferences_file(&crate::get_preferences_path(app_handle)?)?;
     let device = this_device(app_handle)?;
     let (uid, token) = crate::accountability::with_cloud(app_handle, |_, me, _| Ok((me.uid.clone(), me.token.clone())))?;
-    let delay = crate::service::delay_of(Some(&preferences));
-    crate::account_release::report_delay(&uid, &token, &device.id, delay);
+    crate::account_release::report_delay(&uid, &token, &device.id, delay_to_report(&preferences));
     Ok(())
+}
+
+pub fn report_delay_now(app_handle: &tauri::AppHandle) {
+    let app_handle = app_handle.clone();
+    thread::spawn(move || {
+        if let Err(e) = report_delay(&app_handle) {
+            eprintln!("delay report: {e}");
+        }
+    });
+}
+
+fn delay_to_report(preferences: &serde_json::Map<String, serde_json::Value>) -> u64 {
+    preferences
+        .get("timerInfo")
+        .and_then(|timers| timers.get(crate::DELAY_SETTINGS))
+        .and_then(|entry| entry.get("targetTimeout"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_else(|| crate::service::delay_of(Some(preferences)))
 }
 
 pub fn watch_device(app_handle: tauri::AppHandle) {
@@ -551,6 +568,20 @@ mod tests {
 
     #[derive(Default)]
     struct FakeFiles(RefCell<HashMap<PathBuf, String>>);
+
+    #[test]
+    fn the_server_is_told_the_delay_a_countdown_is_heading_to() {
+        let saved = |value: Value| value.as_object().cloned().unwrap();
+        assert_eq!(delay_to_report(&saved(json!({ "delayTimeOut": 180000 }))), 180000);
+        assert_eq!(
+            delay_to_report(&saved(json!({ "delayTimeOut": 180000, "timerInfo": { "delayTimeOut": { "targetTimeout": 0 } } }))),
+            0
+        );
+        assert_eq!(
+            delay_to_report(&saved(json!({ "delayTimeOut": 180000, "timerInfo": { "logout": { "targetTimeout": null } } }))),
+            180000
+        );
+    }
 
     #[test]
     fn the_uninstall_report_reads_the_files_the_app_writes() {

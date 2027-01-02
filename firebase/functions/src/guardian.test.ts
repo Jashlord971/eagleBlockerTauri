@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { MAX_PENDING, seal, open, handle, holds } from './guardian';
+import { handle as release } from './release';
 
 const KEY = crypto.randomBytes(32);
 const secretText = KEY.toString('base64');
@@ -99,6 +100,21 @@ test('an unconfirmed newer password is released along with the confirmed one', a
   await call(db, { action: 'stage', password: NEWER });
   await call(db, { action: 'ask', method: 'delay' });
   assert.deepEqual((await call(db, { action: 'release' })).passwords, [PASSWORD, NEWER]);
+});
+
+test('a delay shortened the proper way is used, and only once the old delay has passed', async () => {
+  const db = fakeDatabase();
+  await lockedWith(db, HOUR);
+  const report = (ms: number, now: number) => release({ db, auth: google('me'), now }, { action: 'delay', ms, deviceId: 'pc' });
+
+  await report(0, 0);
+  await call(db, { action: 'ask', method: 'delay' }, HOUR - 1);
+  assert.equal(db.tree.guardian.me.request.endsAt, 2 * HOUR - 1);
+  await call(db, { action: 'cancel' }, HOUR - 1);
+
+  await call(db, { action: 'ask', method: 'delay' }, HOUR);
+  assert.equal(db.tree.guardian.me.request.endsAt, HOUR);
+  assert.deepEqual((await call(db, { action: 'release' }, HOUR)).passwords, [PASSWORD]);
 });
 
 test('nothing is released without a request', async () => {

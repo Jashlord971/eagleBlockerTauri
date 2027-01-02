@@ -212,6 +212,25 @@
             user-select: text;
         }
 
+        #guardianBox label {
+            display: block;
+            margin-top: 8px;
+        }
+
+        #guardianBox .guardianTrack {
+            background: #ddd;
+            height: 20px;
+            border-radius: 10px;
+            overflow: hidden;
+        }
+
+        #guardianBox .guardianBar {
+            background: #28a745;
+            height: 100%;
+            width: 0;
+            transition: width 1s;
+        }
+
         #guardianBox .warning {
             color: #ff6b6b;
             font-weight: bold;
