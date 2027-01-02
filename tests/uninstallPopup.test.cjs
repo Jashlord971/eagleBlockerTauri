@@ -25,7 +25,7 @@ async function confirm(key, started) {
         }
         return command === 'get_change_approval' ? 'ask' : null;
     };
-    vm.runInNewContext(read('confirmModal.js'), {
+    vm.runInNewContext(read('countdown.js') + read('confirmModal.js'), {
         window: { __TAURI__: { tauri: { invoke }, event: {} }, location: { search: `?key=${key}` } },
         document: { getElementById: element },
         URLSearchParams,
@@ -45,7 +45,7 @@ test('confirming an uninstall shows that the countdown started', async () => {
     assert.ok(!calls.includes('close_invoking_window'));
     assert.equal(element('progressTitle').textContent, 'Countdown started');
     assert.equal(element('progressContainer').style.display, 'block');
-    assert.equal(element('timeRemaining').innerText, '180s');
+    assert.equal(element('timeRemaining').innerText, '3m');
     assert.equal(element('cancelBtnForProgressBar').textContent, 'Cancel countdown');
     assert.ok(!calls.includes('cancel_countdown_timer'));
 });

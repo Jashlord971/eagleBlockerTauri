@@ -181,7 +181,7 @@ function showProgressBar(timeRemaining, currentTimeout){
         const remaining = Math.max(endTime - Date.now(), 0);
         const percent = Math.min(100, Math.max(0, 100 - Math.floor((remaining / total) * 100)));
 
-        document.getElementById('timeRemaining').innerText = `${Math.ceil(remaining / 1000)}s`;
+        document.getElementById('timeRemaining').innerText = countdownText(remaining);
         document.getElementById('progressBar').style.width = `${percent}%`;
 
         if (remaining <= 0) {
@@ -253,7 +253,7 @@ async function showPendingChange(key, controlId){
     const total = Number(status.delayTimeOutAtTimeOfChange) || Number(status.timeRemaining) || 1;
     const update = () => {
         const remaining = Math.max(endTime - Date.now(), 0);
-        label.textContent = `Change in progress. Time remaining: ${Math.ceil(remaining / 1000)}s`;
+        label.textContent = `Change in progress. Time remaining: ${countdownText(remaining)}`;
         bar.style.width = `${Math.min(100, Math.max(0, 100 - Math.floor((remaining / total) * 100)))}%`;
         if(remaining <= 0){
             clearInterval(entry.timer);
