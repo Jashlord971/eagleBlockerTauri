@@ -148,6 +148,18 @@ mod tests {
     }
 
     #[test]
+    fn a_cancelled_update_starts_the_service_and_app_again() {
+        let installer = include_str!("../installer/forget_settings.wxs");
+        let action = installer.lines().find(|line| line.contains(r#"Id="RestartEagleService""#)).unwrap();
+        assert!(action.contains(r#"Execute="rollback" Impersonate="no" Return="ignore""#));
+        assert!(action.contains("start &quot;&quot; /b"));
+        assert!(action.contains("for /L %i in (1,1,60)"));
+        let at = |step: &str| action.find(step).unwrap_or_else(|| panic!("{step}"));
+        assert!(at("sc start EagleBlockerService") < at("schtasks /Run /TN &quot;Eagle Recurring Start&quot;"));
+        assert!(installer.contains(r#"<Custom Action="RestartEagleService" Before="StopEagleService">NOT (REMOVE="ALL")</Custom>"#));
+    }
+
+    #[test]
     fn a_refused_uninstall_says_how_to_ask_and_an_allowed_one_says_nothing() {
         let told = std::cell::RefCell::new(Vec::new());
         let tell = |title: &str, text: &str| told.borrow_mut().push((title.to_string(), text.to_string()));
