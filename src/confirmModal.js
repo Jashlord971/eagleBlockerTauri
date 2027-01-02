@@ -101,7 +101,6 @@ async function init(){
         ? buildDeleteProgressTitle(settingId, preferredDisplayName)
         : 'Delay Status';
     configureConfirmCopy(settingId, preferredDisplayName);
-    byId('cancelBtn').addEventListener('click', closeModal);
 
     const status = await invoke('get_change_status', { settingId });
     if(status.awaitingPartner){
@@ -120,12 +119,18 @@ async function init(){
 
 function offerChoices(signedIn){
     const confirmBtn = byId('confirmBtn');
-    const partnerBtn = byId('partnerBtn');
+    const delayChoice = byId('delayChoice');
+    const partnerChoice = byId('partnerChoice');
     const body = byId('confirmBody');
+    const lock = locked => {
+        confirmBtn.disabled = locked;
+        delayChoice.disabled = locked;
+        partnerChoice.disabled = locked;
+    };
 
     const choose = async method => {
-        confirmBtn.disabled = true;
-        partnerBtn.disabled = true;
+        lock(true);
+        body.className = '';
         try {
             const outcome = await request(method);
             if(outcome === 'sent'){
@@ -141,8 +146,8 @@ function offerChoices(signedIn){
             body.textContent = method === 'partner'
                 ? `${error} You can still use the time delay.`
                 : String(error);
-            confirmBtn.disabled = false;
-            partnerBtn.disabled = false;
+            body.className = 'error';
+            lock(false);
         }
     };
 
@@ -159,13 +164,16 @@ function offerChoices(signedIn){
 
     if(signedIn){
         body.textContent = `${byId('confirmTitle').textContent}: do you want to wait for the time delay, or ask your accountability partner?`;
-        confirmBtn.textContent = 'Time delay';
-        partnerBtn.style.display = '';
-        partnerBtn.addEventListener('click', () => choose('partner'));
+        byId('choices').style.display = '';
+        confirmBtn.disabled = true;
+        const picked = () => { confirmBtn.disabled = false; };
+        delayChoice.addEventListener('change', picked);
+        partnerChoice.addEventListener('change', picked);
     }
-    confirmBtn.addEventListener('click', () => choose('delay'));
+    confirmBtn.addEventListener('click', () => choose(partnerChoice.checked ? 'partner' : 'delay'));
     void preferred().then(method => {
         if(method){
+            (method === 'partner' ? partnerChoice : delayChoice).checked = true;
             void choose(method);
         }
     });
@@ -188,7 +196,6 @@ async function showStartedCountdown(){
 function showWaiting(){
     byId('confirmTitle').textContent = 'Waiting for your partner';
     byId('confirmBody').textContent = 'Your accountability partner has not answered yet. Nothing changes until they approve.';
-    byId('cancelBtn').textContent = 'Close';
     const confirmBtn = byId('confirmBtn');
     confirmBtn.textContent = 'Cancel request';
     confirmBtn.addEventListener('click', async () => {

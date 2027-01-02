@@ -7,11 +7,26 @@
     body {
       margin: 0;
       padding: 0;
-      background-color: #0047AB;
+      background-color: #ffffff;
+      color: #1a1a1a;
+      font-family: "Segoe UI", sans-serif;
+      font-size: 14px;
       display: flex;
       align-items: center;
       justify-content: center;
       height: 100vh;
+    }
+
+    .choices label {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 8px;
+      cursor: pointer;
+    }
+
+    #confirmBody.error {
+      color: #c62828;
     }
 
     .modal-buttons button:disabled {
@@ -22,15 +37,9 @@
     }
 
     .modal-content {
-      background-color: #0047AB;
-      color: white;
-      padding: 20px;
-      border-radius: 8px;
       box-sizing: border-box;
-      width: 400px;
-      max-width: 90%;
-      box-shadow: 0 4px 8px rgba(0, 0, 0, 0.2);
-      position: relative;
+      width: 100%;
+      padding: 16px 24px;
     }
 
     .modal-header {
@@ -42,22 +51,14 @@
     .modal-header h2 {
       margin: 0;
       font-size: 20px;
-    }
-
-    .close-btn {
-      font-size: 24px;
-      font-weight: bold;
-      color: white;
-      cursor: pointer;
-      background: none;
-      border: none;
+      color: #0047AB;
     }
 
     .modal-buttons {
       display: flex;
       justify-content: flex-end;
       gap: 10px;
-      margin-top: 20px;
+      margin-top: 16px;
     }
 
     .modal-buttons button {
@@ -66,8 +67,8 @@
       cursor: pointer;
       border: none;
       border-radius: 4px;
-      background-color: white;
-      color: #0047AB;
+      background-color: #0047AB;
+      color: white;
       font-weight: bold;
     }
   </style>
@@ -82,10 +83,13 @@
   <p id="confirmBody">Are you sure you would like to disable this configuration? Clicking yes will set a timer and the setting will only be disabled once the delay timeout at the
     time of prompting has passed. </p>
 
+  <div class="choices" id="choices" style="display: none;">
+    <label><input type="radio" name="method" id="delayChoice"> Wait for the time delay</label>
+    <label><input type="radio" name="method" id="partnerChoice"> Ask my accountability partner</label>
+  </div>
+
   <div class="modal-buttons">
-    <button id="partnerBtn" style="display: none;">Accountability partner</button>
-    <button id="confirmBtn" >Confirm</button>
-    <button id="cancelBtn">Cancel</button>
+    <button id="confirmBtn">Confirm</button>
   </div>
 </div>
 
@@ -95,7 +99,7 @@
   </div>
     <p id="progressLabel">Time remaining: <span id="timeRemaining">--</span></p>
 
-    <div style="background: #666; height: 20px; border-radius: 10px; overflow: hidden;">
+    <div style="background: #ddd; height: 20px; border-radius: 10px; overflow: hidden;">
         <div id="progressBar" style="background: #28a745; width: 0%; height: 100%; transition: width 1s;"></div>
     </div>
 

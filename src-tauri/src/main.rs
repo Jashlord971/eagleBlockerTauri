@@ -2659,7 +2659,7 @@ async fn open_dialog(
     let label = format!("{}-{}", prefix, DIALOG_SEQUENCE.fetch_add(1, Ordering::SeqCst));
     let mut builder = tauri::WindowBuilder::new(&app_handle, label, tauri::WindowUrl::App(url.into()))
         .title(title.chars().take(120).collect::<String>())
-        .inner_size(450.0, 250.0)
+        .inner_size(450.0, 300.0)
         .always_on_top(true)
         .focused(true);
     if prefix == CONFIRM_DIALOG_LABEL {
