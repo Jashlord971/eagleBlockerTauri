@@ -68,6 +68,7 @@ async function settingsScreen({ strict = false, changed = true, unlocked = false
         addEventListener(type, listener) { this.choose = listener; },
     }));
     const notice = { textContent: '', hidden: true };
+    const confirm = { disabled: false, addEventListener(type, listener) { this.click = listener; } };
     const calls = [];
     const invoke = async (name, args = {}) => {
         calls.push([name, args]);
@@ -83,7 +84,7 @@ async function settingsScreen({ strict = false, changed = true, unlocked = false
         window: { __TAURI__: { tauri: { invoke }, event: { listen() {} } }, addEventListener() {} },
         document: {
             querySelectorAll: () => choices,
-            getElementById: id => id === 'dnsLevelNotice' ? notice : null,
+            getElementById: id => ({ dnsLevelNotice: notice, dnsLevelConfirm: confirm })[id] || null,
             addEventListener() {},
         },
         invoke,
@@ -91,13 +92,19 @@ async function settingsScreen({ strict = false, changed = true, unlocked = false
     };
     vm.runInNewContext(read('delaySettings.js').replace('void init();', ''), sandbox);
     await sandbox.initializeDnsLevel();
-    const choose = async value => {
+    const pick = async value => {
         calls.length = 0;
+        choices.forEach(choice => { choice.checked = choice.value === value; });
         await choices.find(choice => choice.value === value).choose();
         await settle();
     };
+    const choose = async value => {
+        await pick(value);
+        await confirm.click();
+        await settle();
+    };
     const called = name => calls.filter(([call]) => call === name).map(([, args]) => ({ ...args }));
-    return { choices, notice, choose, called };
+    return { choices, notice, confirm, pick, choose, called };
 }
 
 test('the DNS level lives in Settings and shows less strict by default', async () => {
@@ -108,7 +115,17 @@ test('the DNS level lives in Settings and shows less strict by default', async (
     assert.deepEqual(shown.choices.map(choice => choice.checked), [true, false]);
 });
 
-test('choosing a level saves it without asking anything', async () => {
+test('picking a level changes nothing until it is confirmed', async () => {
+    const shown = await settingsScreen();
+    assert.equal(shown.confirm.disabled, true);
+    await shown.pick('strict');
+    assert.equal(shown.confirm.disabled, false);
+    assert.deepEqual(shown.called('set_dns_level'), []);
+    await shown.pick('lenient');
+    assert.equal(shown.confirm.disabled, true);
+});
+
+test('confirming a level saves it without asking anything', async () => {
     const shown = await settingsScreen();
     await shown.choose('strict');
     assert.deepEqual(shown.called('set_dns_level'), [{ isStrict: true }]);

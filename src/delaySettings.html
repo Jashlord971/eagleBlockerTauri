@@ -119,7 +119,7 @@
             cursor: pointer;
         }
 
-        #confirmBtn, #overlayTimeoutConfirm, #changeApprovalConfirm {
+        #confirmBtn, #overlayTimeoutConfirm, #changeApprovalConfirm, #dnsLevelConfirm {
             background-color: #28a745; /* Regular green */
             color: white;
             cursor: pointer;
@@ -127,7 +127,7 @@
             transition: background-color 0.3s ease, opacity 0.3s ease;
         }
 
-        #confirmBtn:disabled, #overlayTimeoutConfirm:disabled, #changeApprovalConfirm:disabled {
+        #confirmBtn:disabled, #overlayTimeoutConfirm:disabled, #changeApprovalConfirm:disabled, #dnsLevelConfirm:disabled {
             background-color: #a9d6b5; /* Lighter green */
             color: white;
             cursor: not-allowed;
@@ -227,6 +227,9 @@
         <label class="radio-option"><input type="radio" name="dnsLevel" value="strict">Strict</label>
     </div>
     <p id="dnsLevelNotice" hidden></p>
+    <div class="button-group">
+        <button id="dnsLevelConfirm" disabled>Confirm</button>
+    </div>
 </div>
 
 <div class="modal-content">
@@ -259,7 +262,6 @@
     <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 8px;">
         <span id="overlayMessageCount">0 / 250</span>
         <span>
-            <button type="button" id="overlayMessageReset">Use default verse</button>
             <button type="button" id="overlayMessageSave">Save</button>
         </span>
     </div>

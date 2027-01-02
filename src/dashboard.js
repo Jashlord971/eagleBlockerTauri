@@ -272,8 +272,7 @@ async function confirmLogout() {
 }
 
 async function startUninstall() {
-    if (await invoke('get_delay_time_out') !== 0) return openDelayedAction('uninstallPermit', 'Uninstall');
-    say('You can uninstall Eagle Blocker from Windows Settings now.');
+    if (!await invoke('open_uninstall_page')) await openDelayedAction('uninstallPermit', 'Uninstall');
 }
 
 function closeDeleteDialog() {

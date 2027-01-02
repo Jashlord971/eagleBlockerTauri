@@ -1365,30 +1365,51 @@ fn get_active_window_title_fast() -> Result<String, String> {
     }
 }
 
-fn check_active_window_for_flags() -> Result<bool, String> {
+const TOOL_TITLES: [&str; 2] = ["task manager", "task scheduler"];
+const UNINSTALL_TITLES: [&str; 5] = [
+    "eagleblocker uninstall",
+    "apps & features",
+    "installed apps",
+    "programs and features",
+    "add or remove programs",
+];
+
+fn flagged_title(title: &str, uninstall_allowed: bool) -> Option<&'static str> {
+    let title = title.to_lowercase();
+    let uninstalling: &[&str] = if uninstall_allowed { &[] } else { &UNINSTALL_TITLES };
+    TOOL_TITLES.iter().chain(uninstalling).copied().find(|flagged| title.contains(flagged))
+}
+
+fn uninstall_allowed_now(app_handle: &tauri::AppHandle) -> bool {
+    get_preferences_path(app_handle)
+        .ok()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .is_some_and(|saved| uninstall_gate::may_uninstall(Some(&saved), accountability::now_ms()).is_ok())
+}
+
+#[tauri::command]
+fn open_uninstall_page(app_handle: tauri::AppHandle) -> Result<bool, String> {
+    if !uninstall_allowed_now(&app_handle) {
+        return Ok(false);
+    }
+    Command::new("explorer.exe")
+        .arg("ms-settings:appsfeatures")
+        .spawn()
+        .map_err(|e| format!("could not open Windows Settings: {e}"))?;
+    Ok(true)
+}
+
+fn check_active_window_for_flags(uninstall_allowed: bool) -> Result<bool, String> {
     let start_time = std::time::Instant::now();
-    
-    let flagged_titles = [
-        "eagleblocker uninstall",
-        "task manager",
-        "task scheduler", 
-        "apps & features",
-        "installed apps",
-        "programs and features",
-        "add or remove programs"
-    ];
 
     let title = get_active_window_title_fast()?;
-    let title_lower = title.to_lowercase();
-    
-    for flagged in &flagged_titles {
-        if title_lower.contains(flagged) {
-            let duration = start_time.elapsed();
-            println!("check_active_window_for_flags: found flagged title '{}' contains '{}' in {:?}", title, flagged, duration);
-            return Ok(true);
-        }
+
+    if let Some(flagged) = flagged_title(&title, uninstall_allowed) {
+        let duration = start_time.elapsed();
+        println!("check_active_window_for_flags: found flagged title '{}' contains '{}' in {:?}", title, flagged, duration);
+        return Ok(true);
     }
-    
+
     let duration = start_time.elapsed();
     println!("check_active_window_for_flags: completed in {:?} (no flagged titles found)", duration);
     Ok(false)
@@ -1998,7 +2019,7 @@ fn turn_on_settings_and_app_protection(app_handle: tauri::AppHandle) -> Result<b
             }
 
             if tamper_on && last_title_refresh.elapsed() >= title_refresh_interval {
-                title_flagged_snapshot = check_active_window_for_flags().unwrap_or(false);
+                title_flagged_snapshot = check_active_window_for_flags(uninstall_allowed_now(&app_clone)).unwrap_or(false);
                 last_title_refresh = std::time::Instant::now();
             }
 
@@ -2637,6 +2658,10 @@ fn is_dialog_label(label: &str) -> bool {
     [CONFIRM_DIALOG_LABEL, CLOSE_NOTICE_LABEL].iter().any(|prefix| label.starts_with(prefix))
 }
 
+fn starts_without_a_dialog(key: &str, preference: &str, waiting: bool) -> bool {
+    preference == "delay" && !waiting && !matches!(key, "changeApproval" | "uninstallPermit")
+}
+
 fn dialog_page(
     kind: &str,
     key: Option<&str>,
@@ -2682,6 +2707,17 @@ async fn open_dialog(
 
     let (url, prefix) = dialog_page(&kind, key.as_deref(), display_name.as_deref(), target)?;
     close_dialogs(&app_handle);
+
+    if let Some(key) = key.as_deref().map(str::trim) {
+        let preference = get_change_approval(app_handle.clone()).unwrap_or_default();
+        let waiting = get_change_status(key.to_string(), app_handle.clone())
+            .map_or(true, |status| status.get("isChanging").and_then(Value::as_bool).unwrap_or(false));
+        if starts_without_a_dialog(key, &preference, waiting)
+            && request_change(key.to_string(), target, "delay".to_string(), app_handle.clone()).await.is_ok()
+        {
+            return Ok(());
+        }
+    }
 
     let label = format!("{}-{}", prefix, DIALOG_SEQUENCE.fetch_add(1, Ordering::SeqCst));
     let mut builder = tauri::WindowBuilder::new(&app_handle, label, tauri::WindowUrl::App(url.into()))
@@ -4446,6 +4482,7 @@ fn main() {
             may_turn_on_content_protection,
             turn_on_content_protection,
             set_dns_level,
+            open_uninstall_page,
             turn_off_dns,
             is_dns_strict,
             turn_on_settings_and_app_protection,
@@ -5487,6 +5524,24 @@ mod tests {
         assert!(route_request("delay", true, true).is_err());
         assert!(route_request("partner", true, true).is_err());
         assert!(route_request("now", false, true).is_err());
+        assert!(starts_without_a_dialog("overlayTimeout", "delay", false));
+        assert!(starts_without_a_dialog("blockedWebsites-->example.com", "delay", false));
+        assert!(!starts_without_a_dialog("overlayTimeout", "ask", false));
+        assert!(!starts_without_a_dialog("overlayTimeout", "partner", false));
+        assert!(!starts_without_a_dialog("overlayTimeout", "delay", true));
+        assert!(!starts_without_a_dialog("changeApproval", "delay", false));
+        assert!(!starts_without_a_dialog("uninstallPermit", "delay", false));
+    }
+
+    #[test]
+    fn the_uninstall_pages_are_open_only_while_uninstalling_is_allowed() {
+        assert_eq!(flagged_title("Settings - Installed apps", false), Some("installed apps"));
+        assert_eq!(flagged_title("Programs and Features", false), Some("programs and features"));
+        assert_eq!(flagged_title("Settings - Installed apps", true), None);
+        assert_eq!(flagged_title("EagleBlocker Uninstall", true), None);
+        assert_eq!(flagged_title("Task Manager", true), Some("task manager"));
+        assert_eq!(flagged_title("Task Scheduler", true), Some("task scheduler"));
+        assert_eq!(flagged_title("Notepad", false), None);
     }
 
     #[test]
