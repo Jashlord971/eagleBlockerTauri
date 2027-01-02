@@ -156,10 +156,11 @@ function showProgressBar(timeRemaining, currentTimeout){
     progressContainer.style.display = 'block';
 
     const endTime = Date.now() + timeRemaining;
+    const total = Number(currentTimeout) || Number(timeRemaining) || 1;
 
     const updateProgress = () => {
         const remaining = Math.max(endTime - Date.now(), 0);
-        const percent = 100 - Math.floor((remaining / currentTimeout) * 100);
+        const percent = Math.min(100, Math.max(0, 100 - Math.floor((remaining / total) * 100)));
 
         document.getElementById('timeRemaining').innerText = `${Math.ceil(remaining / 1000)}s`;
         document.getElementById('progressBar').style.width = `${percent}%`;

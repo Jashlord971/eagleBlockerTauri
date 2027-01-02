@@ -3412,6 +3412,15 @@ fn cancel_countdown_timer(setting_id: String, app_handle: tauri::AppHandle) -> R
     Ok(true)
 }
 
+fn delay_when_started(preferences: &Map<String, Value>, setting_id: &str) -> Value {
+    preferences
+        .get("timerInfo")
+        .and_then(|timers| timers.get(setting_id))
+        .and_then(|entry| entry.get(DELAY_TIMEOUT_KEY))
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
 #[tauri::command]
 fn get_change_status(setting_id: String, app_handle: tauri::AppHandle) -> Result<serde_json::Value, String> {
     let current_timeout = get_delay_time_out(app_handle.clone())?;
@@ -3427,18 +3436,6 @@ fn get_change_status(setting_id: String, app_handle: tauri::AppHandle) -> Result
         Ok(map) => {
             let _keys: Vec<String> = map.keys().cloned().collect();
 
-            if let Some((_, _, end_ts)) = map.get(&setting_id) {
-                let remaining = if *end_ts > now_ms { *end_ts - now_ms } else { 0u64 };
-                let payload = json!({
-                    "currentTimeout": current_timeout,
-                    "isChanging": true,
-                    "timeRemaining": remaining,
-                    "newValue": serde_json::Value::Null,
-                    "delayTimeOutAtTimeOfChange": serde_json::Value::Null
-                });
-                return Ok(payload);
-            }
-
             for (k, (_stop, _h, end_ts)) in map.iter() {
                 if k.eq_ignore_ascii_case(&setting_id) {
                     let remaining = if *end_ts > now_ms { *end_ts - now_ms } else { 0u64 };
@@ -3446,16 +3443,7 @@ fn get_change_status(setting_id: String, app_handle: tauri::AppHandle) -> Result
                     let delay_at_change = get_app_file_path(&app_handle, "savedPreferences.json")
                         .ok()
                         .and_then(|p| read_json_map(&p).ok())
-                        .and_then(|prefs_read| {
-                            prefs_read.get("timerInfo")
-                                .and_then(|ti| ti.as_object())
-                                .and_then(|map| map.get(k))
-                                .and_then(|entry| {
-                                    entry.get(DELAY_TIMEOUT_KEY)
-                                         .cloned()
-                                         .or_else(|| entry.get("delayTimeoutAtTimeOfChange").cloned())
-                                })
-                        })
+                        .map(|saved| delay_when_started(&saved, k))
                         .unwrap_or(serde_json::Value::Null);
 
                     let payload = json!({
@@ -5225,6 +5213,13 @@ mod tests {
         assert_eq!(unlock_flag(PROTECTIVE_DNS_KEY), Some(DNS_UNLOCKED));
         assert_eq!(unlock_flag(DNS_LENIENT_REQUEST), Some(DNS_LENIENT_UNLOCKED));
         assert_eq!(unlock_flag(CONTENT_KEY), Some(SETTINGS_UNLOCKED));
+    }
+
+    #[test]
+    fn a_running_countdown_knows_how_long_it_was_to_begin_with() {
+        let saved = prefs_of(json!({ "timerInfo": { DELAY_SETTINGS: { DELAY_TIMEOUT_KEY: 3_600_000u64 } } }));
+        assert_eq!(delay_when_started(&saved, DELAY_SETTINGS), json!(3_600_000u64));
+        assert_eq!(delay_when_started(&saved, "logout"), Value::Null);
     }
 
     #[test]
