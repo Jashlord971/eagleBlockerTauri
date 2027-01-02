@@ -187,9 +187,6 @@ async function showStartedCountdown(){
     showProgressBar(status.timeRemaining, status.delayTimeOutAtTimeOfChange || status.currentTimeout || 180000);
     byId('progressTitle').textContent = 'Countdown started';
     byId('cancelBtnForProgressBar').textContent = 'Cancel countdown';
-    const closeBtn = byId('closeCountdownBtn');
-    closeBtn.style.display = '';
-    closeBtn.addEventListener('click', closeModal);
     return true;
 }
 

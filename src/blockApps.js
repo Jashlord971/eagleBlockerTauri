@@ -304,7 +304,6 @@ function renderAppSearchModal() {
     const modal = document.getElementById('appSelectionModal');
     const tbody = document.getElementById('appList');
     const searchInput = document.getElementById('appSearchInput');
-    const cancelBtn = document.getElementById('cancelSelectionBtn');
     const blockBtn = document.getElementById('blockSelectedBtn');
     const topCancelButton = document.getElementById("closeAppModal");
 
@@ -393,7 +392,6 @@ function renderAppSearchModal() {
             tbody.innerHTML = '<tr><td colspan="2" style="text-align: center; padding: 20px; color: red;">Failed to load apps</td></tr>';
         });
 
-    cancelBtn.onclick = () => modal.style.display = 'none';
     topCancelButton.onclick = () => modal.style.display = 'none';
 }
 

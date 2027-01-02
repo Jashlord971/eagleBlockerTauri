@@ -11,7 +11,7 @@ async function confirm(key, started) {
     const elements = {};
     const element = id => elements[id] || (elements[id] = {
         textContent: '',
-        style: { display: id === 'closeCountdownBtn' ? 'none' : '' },
+        style: {},
         listeners: {},
         addEventListener(type, listener) { this.listeners[type] = listener; },
     });
@@ -47,8 +47,6 @@ test('confirming an uninstall shows that the countdown started', async () => {
     assert.equal(element('progressContainer').style.display, 'block');
     assert.equal(element('timeRemaining').innerText, '180s');
     assert.equal(element('cancelBtnForProgressBar').textContent, 'Cancel countdown');
-    element('closeCountdownBtn').listeners.click();
-    assert.ok(calls.includes('close_invoking_window'));
     assert.ok(!calls.includes('cancel_countdown_timer'));
 });
 
@@ -62,6 +60,11 @@ test('other changes still close the popup once confirmed', async () => {
     assert.ok(calls.includes('close_invoking_window'));
 });
 
-test('the popup page has the close button', () => {
-    assert.match(read('confirmDialog.html'), /id="closeCountdownBtn"/);
+test('pop-ups with an X have no second button for closing', () => {
+    assert.doesNotMatch(read('confirmDialog.html'), />\s*Close\s*</);
+    for (const page of ['blockApps', 'appLimits']) {
+        assert.match(read(`${page}.html`), /id="closeAppModal"/);
+        assert.doesNotMatch(read(`${page}.html`), /cancelSelectionBtn/);
+        assert.doesNotMatch(read(`${page}.js`), /cancelSelectionBtn/);
+    }
 });

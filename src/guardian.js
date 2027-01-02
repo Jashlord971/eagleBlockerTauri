@@ -99,7 +99,12 @@ const guardianButtons = {
     setup: ['Turn on uninstall protection', turnOnGuardian],
     cancel: ['Cancel this request', () => invoke('guardian_server', { step: 'cancel' })],
     reveal: ['Show the password', showGuardianPasswords],
-    restore: ['Make me an administrator again', () => invoke('guardian_computer', { step: 'restore' })],
+    restore: ['Make me an administrator again', async () => {
+        await invoke('guardian_computer', { step: 'restore' });
+        guardianForget();
+        await closeGuardian();
+        return false;
+    }],
     renew: ['Lock again with a new password', () => invoke('guardian_computer', { step: 'renew' })],
 };
 

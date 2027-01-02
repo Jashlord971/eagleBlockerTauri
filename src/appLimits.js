@@ -307,8 +307,7 @@ function openAppPicker() {
         };
     });
 
-    document.getElementById('cancelSelectionBtn').onclick = close;
-    document.getElementById('closeAppModal').onclick = close;
+      document.getElementById('closeAppModal').onclick = close;
 }
 
 window.addEventListener('DOMContentLoaded', () => {

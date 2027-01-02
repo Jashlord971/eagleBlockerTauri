@@ -107,6 +107,18 @@ function popup(overview, localStorage = storage()) {
 
 const lockedOverview = (extra = {}) => ({ eligible: true, server: server(extra), computer: computer() });
 
+test('getting admin rights back closes the pop-up instead of offering to turn protection on', async () => {
+    const shown = popup(lockedOverview({ request: { method: 'delay', ready: true, remainingMs: 0 } }));
+    await shown.openGuardian();
+    const restore = shown.ids.guardianActions.children.find(button => button.text === 'Make me an administrator again');
+    shown.answers.guardian_switch = false;
+    await restore.listeners.click();
+    assert.ok(shown.asked.includes('guardian_computer'));
+    assert.equal(shown.ids.guardianModal.hidden, true);
+    assert.equal(shown.ids.guardianActions.children.length, 0);
+    assert.equal(shown.ids.uninstallProtection.checked, false);
+});
+
 test('a saved delay choice starts the release without a pop-up', async () => {
     const shown = popup(lockedOverview({ hasPartner: true }));
     shown.answers.get_change_approval = 'delay';
