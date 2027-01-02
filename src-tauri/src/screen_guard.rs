@@ -6,10 +6,14 @@ use std::sync::{Arc, Mutex};
 
 use tract_onnx::prelude::*;
 
+use crate::picture_finder;
+
 const MODEL_BYTES: &[u8] = include_bytes!("../models/image-safety.onnx");
 const SIDE: usize = 224;
 const NSFW_INDEX: usize = 1;
 const THRESHOLD: f32 = 0.85;
+const TILE_ALONE: f32 = 0.95;
+const TILES_TOGETHER: usize = 2;
 const HITS_NEEDED: u32 = 2;
 const CLEARS_NEEDED: u32 = 3;
 
@@ -253,6 +257,7 @@ pub fn mean_brightness(frame: &Frame) -> f32 {
 #[derive(Default)]
 pub struct ScoreCache {
     scores: HashMap<usize, (u64, f32)>,
+    tiles: HashMap<usize, HashMap<u64, f32>>,
 }
 
 impl ScoreCache {
@@ -300,8 +305,53 @@ fn find_adult_content(judge: &mut dyn Judge, frames: &[Frame], cache: &mut Score
         if score >= THRESHOLD {
             return Ok(Some(Hit { monitor, area }));
         }
+        if let Some(area) = find_adult_picture(judge, monitor, frame, cache)? {
+            return Ok(Some(Hit { monitor, area }));
+        }
     }
     Ok(None)
+}
+
+fn find_adult_picture(
+    judge: &mut dyn Judge,
+    monitor: usize,
+    frame: &Frame,
+    cache: &mut ScoreCache,
+) -> Result<Option<Area>, String> {
+    let started = std::time::Instant::now();
+    let pictures = picture_finder::pictures(frame);
+    let before = cache.tiles.remove(&monitor).unwrap_or_default();
+    let mut after = HashMap::new();
+    let mut suspects = Vec::new();
+    let mut highest = 0.0f32;
+    let mut scored = 0;
+    let mut found = None;
+    for &area in &pictures {
+        let stamp = area_fingerprint(frame, area);
+        let score = match before.get(&stamp) {
+            Some(&score) => score,
+            None => {
+                scored += 1;
+                judge.adult_score(frame, area)?
+            }
+        };
+        after.insert(stamp, score);
+        highest = highest.max(score);
+        if score >= THRESHOLD {
+            suspects.push((score, area));
+        }
+        if score >= TILE_ALONE || suspects.len() >= TILES_TOGETHER {
+            found = suspects.iter().max_by(|a, b| a.0.total_cmp(&b.0)).map(|&(_, area)| area);
+            break;
+        }
+    }
+    cache.tiles.insert(monitor, after);
+    debug_note(format!(
+        "monitor {monitor} found {} pictures, scored {scored} anew, highest {highest:.3}, took {} ms",
+        pictures.len(),
+        started.elapsed().as_millis()
+    ));
+    Ok(found)
 }
 
 #[derive(Default)]
@@ -739,8 +789,79 @@ mod tests {
         assert_eq!(most_common(&[]), None);
     }
 
+    struct PictureJudge {
+        scores: Vec<f32>,
+        calls: usize,
+    }
+
+    impl Judge for PictureJudge {
+        fn adult_score(&mut self, frame: &Frame, area: Area) -> Result<f32, String> {
+            self.calls += 1;
+            if area == whole_screen(frame) {
+                return Ok(0.1);
+            }
+            Ok(self.scores[area.x / 160])
+        }
+    }
+
+    fn folder(pictures: usize) -> Frame {
+        let mut screen = frame(640, 240, 32);
+        for picture in 0..pictures {
+            for y in 40..136 {
+                for x in picture * 160 + 40..picture * 160 + 136 {
+                    let mixed = (x as u32).wrapping_mul(73_856_093) ^ (y as u32).wrapping_mul(19_349_663);
+                    let colour = mixed.wrapping_mul(2_654_435_761) >> 4;
+                    screen.bgra[(y * 640 + x) * 4..(y * 640 + x) * 4 + 4].copy_from_slice(&colour.to_le_bytes());
+                }
+            }
+        }
+        screen
+    }
+
+    fn look(scores: &[f32]) -> Option<Hit> {
+        let mut judge = PictureJudge { scores: scores.to_vec(), calls: 0 };
+        find_adult_content(&mut judge, &[folder(scores.len())], &mut ScoreCache::new()).unwrap()
+    }
+
     #[test]
-    fn the_screen_is_looked_at_once_and_never_cut_into_boxes() {
+    fn one_small_picture_is_flagged_only_when_the_model_is_very_sure() {
+        assert_eq!(look(&[0.1, 0.94, 0.1]), None);
+        let hit = look(&[0.1, 0.96, 0.1]).unwrap();
+        assert_eq!(hit, Hit { monitor: 0, area: Area { x: 200, y: 40, width: 96, height: 96 } });
+    }
+
+    #[test]
+    fn two_likely_pictures_are_flagged_and_the_surer_one_is_named() {
+        let hit = look(&[0.86, 0.1, 0.9]).unwrap();
+        assert_eq!(hit.area, Area { x: 360, y: 40, width: 96, height: 96 });
+        assert_eq!(look(&[0.86, 0.84, 0.1]), None);
+    }
+
+    #[test]
+    fn unchanged_pictures_are_not_scored_again() {
+        let mut judge = PictureJudge { scores: vec![0.1; 4], calls: 0 };
+        let mut cache = ScoreCache::new();
+        let mut screen = folder(3);
+        find_adult_content(&mut judge, &[screen.clone()], &mut cache).unwrap();
+        assert_eq!(judge.calls, 4);
+        screen.bgra[0] = 200;
+        find_adult_content(&mut judge, &[screen], &mut cache).unwrap();
+        assert_eq!(judge.calls, 5);
+        find_adult_content(&mut judge, &[folder(4)], &mut cache).unwrap();
+        assert_eq!(judge.calls, 7);
+    }
+
+    #[test]
+    fn a_warning_stays_up_while_a_small_picture_is_still_showing() {
+        let mut judge = PictureJudge { scores: vec![0.99], calls: 0 };
+        let mut watcher = Watcher::default();
+        for _ in 0..5 {
+            assert_eq!(watcher.gone(&mut judge, &[folder(1)]), Ok(false));
+        }
+    }
+
+    #[test]
+    fn a_screen_with_no_pictures_is_scored_once_as_a_whole() {
         let mut judge = FakeJudge { score: 0.1, calls: 0 };
         find_adult_content(&mut judge, &[frame(1920, 1080, 5)], &mut ScoreCache::new()).unwrap();
         assert_eq!(judge.calls, 1);
