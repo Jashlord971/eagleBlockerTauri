@@ -245,14 +245,31 @@ fn ask_service(task: &Task) -> Result<(), String> {
     answered(&service::request_at(service::PIPE_NAME, &request).map_err(|e| e.to_string())?)
 }
 
+pub fn one_command(
+    tasks: &[Task],
+    preferences: &Map<String, Value>,
+    blocks: &Map<String, Value>,
+    pc: &dyn Pc,
+) -> Result<Option<String>, String> {
+    let mut commands = Vec::new();
+    for task in tasks {
+        commands.extend(command(task, preferences, blocks, pc)?);
+    }
+    Ok((!commands.is_empty()).then(|| commands.join(" && ")))
+}
+
 pub async fn run(task: Task, app_handle: &tauri::AppHandle) -> Result<(), String> {
+    run_together(vec![task], app_handle).await
+}
+
+pub async fn run_together(tasks: Vec<Task>, app_handle: &tauri::AppHandle) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let preferences_path = crate::get_preferences_path(app_handle)?;
     let blocks_path = crate::get_app_file_path(app_handle, "blockData.json")?;
     if !service::protected_install_path(&exe) {
         let preferences = crate::read_json_map(&preferences_path)?;
         let blocks = crate::read_json_map(&blocks_path)?;
-        return match command(&task, &preferences, &blocks, &RealPc::for_app())? {
+        return match one_command(&tasks, &preferences, &blocks, &RealPc::for_app())? {
             Some(command) => crate::run_elevated_command(command).await.map_err(declined),
             None => Ok(()),
         };
@@ -262,7 +279,7 @@ pub async fn run(task: Task, app_handle: &tauri::AppHandle) -> Result<(), String
         for file in [preferences_path, blocks_path] {
             crate::write_json_map(&file, &crate::read_json_map(&file)?)?;
         }
-        ask_service(&task)
+        tasks.iter().try_for_each(ask_service)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -348,6 +365,16 @@ mod tests {
 
     fn built(task: Task, preferences: Value) -> Result<Option<String>, String> {
         command(&task, &map(preferences), &Map::new(), &FakePc::default())
+    }
+
+    #[test]
+    fn dns_and_tor_share_one_command_so_windows_asks_once() {
+        let dns = Task::DnsOn { strict: true, local_v4: true, local_v6: true };
+        let alone = built(dns.clone(), json!({})).unwrap().unwrap();
+        let tor = built(Task::TorOff, json!({})).unwrap().unwrap();
+        let both = one_command(&[dns, Task::TorOff], &Map::new(), &Map::new(), &FakePc::default()).unwrap().unwrap();
+        assert_eq!(both, format!("{alone} && {tor}"));
+        assert_eq!(one_command(&[], &Map::new(), &Map::new(), &FakePc::default()), Ok(None));
     }
 
     #[test]

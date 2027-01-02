@@ -825,6 +825,10 @@ fn is_local_dns_off() -> bool {
 }
 
 async fn turn_on_dns(is_strict: bool, app_handle: tauri::AppHandle) -> Result<(), String> {
+    turn_on_dns_with(is_strict, Vec::new(), app_handle).await
+}
+
+async fn turn_on_dns_with(is_strict: bool, also: Vec<admin::Task>, app_handle: tauri::AppHandle) -> Result<(), String> {
     require_protective_service(&app_handle)?;
     let interface_name = get_active_interface_name()?;
     let preferences = read_json_map(&get_preferences_path(&app_handle)?)?;
@@ -847,7 +851,8 @@ async fn turn_on_dns(is_strict: bool, app_handle: tauri::AppHandle) -> Result<()
 
     let local = dns_runtime::start(is_strict, dns_source(&app_handle)?);
     let task = admin::Task::DnsOn { strict: is_strict, local_v4: local.v4, local_v6: local.v6 };
-    admin::run(task, &app_handle).await.map_err(|e| {
+    let tasks = std::iter::once(task).chain(also).collect();
+    admin::run_together(tasks, &app_handle).await.map_err(|e| {
         dns_runtime::stop();
         eprintln!("turn_on_dns: {}", e);
         e
@@ -3822,9 +3827,17 @@ async fn activate_app_and_settings_protection(app_handle: tauri::AppHandle) -> R
     if !content_may_turn_on(&prefs, cfg!(debug_assertions)) {
         return Err("turn on Settings and App Protection first".into());
     }
-    if cfg!(debug_assertions) {
-        admin::run(admin::Task::TorOff, &app_handle).await?;
+    for task in content_protection_admin_tasks(cfg!(debug_assertions)) {
+        admin::run(task, &app_handle).await?;
     }
+    start_content_protection(app_handle)
+}
+
+fn content_protection_admin_tasks(dev_build: bool) -> Vec<admin::Task> {
+    if dev_build { vec![admin::Task::TorOff] } else { Vec::new() }
+}
+
+fn start_content_protection(app_handle: tauri::AppHandle) -> Result<bool, String> {
     store_preference(CONTENT_KEY.to_string(), Value::Bool(true), app_handle.clone())?;
     turn_on_settings_and_app_protection(app_handle).map_err(|e| format!("failed to turn on protection: {}", e))
 }
@@ -3841,8 +3854,9 @@ async fn turn_on_content_protection(app_handle: tauri::AppHandle) -> Result<(), 
         return Err("turn on Settings and App Protection first".into());
     }
     let preferences = read_json_map(&get_preferences_path(&app_handle)?)?;
-    turn_on_dns(chosen_strict(&preferences), app_handle.clone()).await?;
-    activate_app_and_settings_protection(app_handle.clone()).await?;
+    let also = content_protection_admin_tasks(cfg!(debug_assertions));
+    turn_on_dns_with(chosen_strict(&preferences), also, app_handle.clone()).await?;
+    start_content_protection(app_handle.clone())?;
     let _ = app_handle.emit_all("preferences-updated", json!({}));
     Ok(())
 }
@@ -5312,6 +5326,12 @@ mod tests {
         assert!(service::protected_install_path_in(installed, &folders));
         let copied = std::path::Path::new(r"D:\Downloads\eagleblocker.exe");
         assert!(!service::protected_install_path_in(copied, &folders));
+    }
+
+    #[test]
+    fn content_protection_needs_the_tor_step_only_in_a_dev_build() {
+        assert_eq!(content_protection_admin_tasks(true), [admin::Task::TorOff]);
+        assert!(content_protection_admin_tasks(false).is_empty());
     }
 
     #[test]
