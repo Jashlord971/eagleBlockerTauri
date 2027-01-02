@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::BufRead;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -604,7 +604,7 @@ fn stream(
     path: &str,
     alive: &dyn Fn() -> bool,
     sign_in_ended: &dyn Fn(),
-    received: &mut dyn FnMut(bool),
+    received: &mut dyn FnMut(&Value, bool),
     dropped: &dyn Fn(),
 ) {
     let mut tree = None;
@@ -622,7 +622,7 @@ fn stream(
                 Ok(mut reader) => listen(reader.as_mut(), &mut tree, alive, &mut |latest, is_new| {
                     live_cache::HEARD.keep(path, latest);
                     heard |= is_new;
-                    received(is_new);
+                    received(latest, is_new);
                 }),
             },
         };
@@ -639,18 +639,41 @@ fn stream(
     }
 }
 
+fn new_messages(known: &mut Option<BTreeSet<String>>, inbox: &Value) -> bool {
+    let now: BTreeSet<String> = inbox.as_object().map(|messages| messages.keys().cloned().collect()).unwrap_or_default();
+    let arrived = known.as_ref().is_none_or(|before| !now.is_subset(before));
+    *known = Some(now);
+    arrived
+}
+
+fn inbox_changed(known: &mut Option<BTreeSet<String>>, inbox: &Value, fetch_again: &dyn Fn(), redraw: &dyn Fn()) {
+    if new_messages(known, inbox) {
+        fetch_again();
+    }
+    redraw();
+}
+
 fn follow(app_handle: tauri::AppHandle, signal: Arc<Signal>, generation: u64, uid: String) {
     let path = format!("{DOORBELL}/{uid}");
+    let mut known = None;
     stream(
         &app_handle,
         &path,
         &|| signal.generation.load(Ordering::SeqCst) == generation,
         &|| signal.with(|pending| pending.mark(Instant::now())),
-        &mut |is_new| {
+        &mut |inbox, is_new| {
             if is_new {
-                live_cache::HEARD.changed_by_others(&uid);
-                signal.with(|pending| pending.mark(Instant::now()));
-                let _ = app_handle.emit_all("accountability-updated", json!({}));
+                inbox_changed(
+                    &mut known,
+                    inbox,
+                    &|| {
+                        live_cache::HEARD.changed_by_others(&uid);
+                        signal.with(|pending| pending.mark(Instant::now()));
+                    },
+                    &|| {
+                        let _ = app_handle.emit_all("accountability-updated", json!({}));
+                    },
+                );
             }
         },
         &|| live_cache::HEARD.changed_by_others(&uid),
@@ -676,7 +699,7 @@ pub fn watch_mentee(app_handle: tauri::AppHandle, uid: Option<String>) -> Result
             &format!("shared/{uid}/view"),
             &|| MENTEE_WATCH.load(Ordering::SeqCst) == generation,
             &|| {},
-            &mut |is_new| {
+            &mut |_, is_new| {
                 if is_new {
                     let _ = app_handle.emit_all("mentee-updated", json!({ "uid": uid }));
                 }
@@ -1053,6 +1076,34 @@ mod tests {
         assert_eq!(heard(first, &mut tree).1, 0);
         let other = "event: patch\ndata: {\"path\":\"/\",\"data\":{\"b\":{\"at\":2}}}\n\n";
         assert_eq!(heard(other, &mut tree).1, 1);
+    }
+
+    #[test]
+    fn only_a_new_message_downloads_records_again_while_every_change_redraws() {
+        let stream = concat!(
+            "event: put\ndata: {\"path\":\"/\",\"data\":{\"a\":{\"at\":1},\"b\":{\"at\":2}}}\n\n",
+            "event: patch\ndata: {\"path\":\"/a\",\"data\":{\"read\":true,\"handled\":true}}\n\n",
+            "event: put\ndata: {\"path\":\"/b\",\"data\":null}\n\n",
+            "event: put\ndata: {\"path\":\"/c\",\"data\":{\"at\":3}}\n\n",
+            "event: put\ndata: {\"path\":\"/\",\"data\":null}\n\n",
+        );
+        let (fetched, redrawn) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let mut known = None;
+        let mut fetched_after = Vec::new();
+        listen(&mut stream.as_bytes(), &mut None, &|| true, &mut |inbox, _| {
+            inbox_changed(&mut known, inbox, &|| fetched.set(fetched.get() + 1), &|| redrawn.set(redrawn.get() + 1));
+            fetched_after.push(fetched.get());
+        });
+        assert_eq!(fetched_after, [1, 1, 1, 2, 2]);
+        assert_eq!(redrawn.get(), 5);
+    }
+
+    #[test]
+    fn the_first_look_at_an_empty_inbox_still_downloads_records() {
+        let mut known = None;
+        assert!(new_messages(&mut known, &Value::Null));
+        assert!(!new_messages(&mut known, &json!({})));
+        assert!(new_messages(&mut known, &json!({ "a": {} })));
     }
 
     #[test]
