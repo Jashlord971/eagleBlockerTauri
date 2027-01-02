@@ -6,7 +6,7 @@ const vm = require('node:vm');
 
 const settled = () => new Promise(resolve => setImmediate(resolve));
 
-async function dashboard(delay) {
+async function dashboard(allowed) {
     const calls = [];
     const elements = {};
     const element = id => elements[id] ||= {
@@ -17,7 +17,7 @@ async function dashboard(delay) {
     };
     const invoke = async (command, args) => {
         calls.push([command, args?.key]);
-        return command === 'get_delay_time_out' ? delay : null;
+        return command === 'open_uninstall_page' ? allowed : null;
     };
     const sandbox = vm.createContext({
         URLSearchParams,
@@ -39,13 +39,13 @@ async function dashboard(delay) {
     return { calls, element };
 }
 
-test('with a delay, uninstalling asks through the delayed change dialog', async () => {
-    const page = await dashboard(180000);
-    assert.deepEqual(page.calls, [['get_delay_time_out', undefined], ['open_dialog', 'uninstallPermit']]);
+test('while uninstalling is not allowed yet, it asks through the delayed change dialog', async () => {
+    const page = await dashboard(false);
+    assert.deepEqual(page.calls, [['open_uninstall_page', undefined], ['open_dialog', 'uninstallPermit']]);
 });
 
-test('with no delay, there is nothing to wait for', async () => {
-    const page = await dashboard(0);
-    assert.deepEqual(page.calls, [['get_delay_time_out', undefined]]);
-    assert.match(page.element('message').textContent, /Windows Settings/);
+test('once uninstalling is allowed, it goes to the Windows page and says nothing', async () => {
+    const page = await dashboard(true);
+    assert.deepEqual(page.calls, [['open_uninstall_page', undefined]]);
+    assert.equal(page.element('message').textContent, '');
 });

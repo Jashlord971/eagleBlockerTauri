@@ -333,7 +333,6 @@ async function initializeChangeApproval(){
             await invoke('set_change_approval', {value: picked.value});
             current = picked.value;
             updateConfirm();
-            say('Saved.');
         }
         catch(error){
             select(current);
@@ -346,9 +345,16 @@ async function initializeChangeApproval(){
 async function initializeDnsLevel(){
     const choices = Array.from(document.querySelectorAll('input[name="dnsLevel"]'));
     const notice = document.getElementById('dnsLevelNotice');
-    if(!choices.length || !notice){
+    const confirm = document.getElementById('dnsLevelConfirm');
+    if(!choices.length || !notice || !confirm){
         return;
     }
+    let current = 'lenient';
+    const chosen = () => choices.find(choice => choice.checked);
+    const updateConfirm = () => {
+        const picked = chosen();
+        confirm.disabled = !picked || picked.value === current;
+    };
 
     const say = text => {
         notice.textContent = text;
@@ -357,7 +363,9 @@ async function initializeDnsLevel(){
 
     const refresh = async () => {
         const isStrict = await invoke('is_dns_strict').catch(() => false);
-        choices.forEach(choice => { choice.checked = choice.value === (isStrict ? 'strict' : 'lenient'); });
+        current = isStrict ? 'strict' : 'lenient';
+        choices.forEach(choice => { choice.checked = choice.value === current; });
+        updateConfirm();
         if(!isStrict){
             say('');
             return;
@@ -373,9 +381,15 @@ async function initializeDnsLevel(){
     await refresh();
     window.__TAURI__.event.listen('preferences-updated', refresh);
 
-    choices.forEach(choice => choice.addEventListener('change', async () => {
+    choices.forEach(choice => choice.addEventListener('change', updateConfirm));
+    confirm.addEventListener('click', async () => {
+        const picked = chosen();
+        if(!picked || picked.value === current){
+            return;
+        }
+        confirm.disabled = true;
         try{
-            const changed = await invoke('set_dns_level', {isStrict: choice.value === 'strict'});
+            const changed = await invoke('set_dns_level', {isStrict: picked.value === 'strict'});
             await refresh();
             if(!changed){
                 await invoke('open_dialog', {kind: 'confirm', key: 'dnsLenient', displayName: '', title: 'Delay Status'});
@@ -385,7 +399,7 @@ async function initializeDnsLevel(){
             await refresh();
             say(String(error));
         }
-    }));
+    });
 }
 
 async function initializeBlockSwitch(key){
@@ -425,8 +439,7 @@ async function initializeOverlayMessage(){
     const count = document.getElementById('overlayMessageCount');
     const notice = document.getElementById('overlayMessageNotice');
     const save = document.getElementById('overlayMessageSave');
-    const reset = document.getElementById('overlayMessageReset');
-    if(!box || !save || !reset){
+    if(!box || !save){
         return;
     }
 
@@ -452,7 +465,6 @@ async function initializeOverlayMessage(){
         try{
             box.value = await invoke('set_overlay_message', {message: text});
             refreshCount();
-            say('Saved.', false);
         }
         catch(error){
             say(String(error), true);
@@ -460,10 +472,6 @@ async function initializeOverlayMessage(){
     };
 
     save.addEventListener('click', () => store(box.value));
-    reset.addEventListener('click', async () => {
-        const defaultText = await invoke('default_overlay_message');
-        await store(defaultText);
-    });
 }
 
 async function init(){
