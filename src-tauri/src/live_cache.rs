@@ -117,6 +117,22 @@ fn as_fetched(value: &Value) -> Value {
     }
 }
 
+pub struct Held<'a>(pub &'a Store);
+
+impl Database for Held<'_> {
+    fn get(&self, path: &str, _id_token: &str) -> Result<Value, String> {
+        self.0.read(path).ok_or_else(|| "not held in memory".to_string())
+    }
+
+    fn update(&self, _path: &str, _id_token: &str, _changes: &Value) -> Result<(), String> {
+        Err("memory cannot be written to".to_string())
+    }
+
+    fn refresh(&self, _refresh_token: &str) -> Result<Session, String> {
+        Err("memory has no session".to_string())
+    }
+}
+
 pub struct Live<'a, D: Database> {
     pub real: D,
     pub heard: &'a Store,

@@ -834,8 +834,22 @@ pub fn sync_now(app_handle: &tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+fn held_overview(heard: &crate::live_cache::Store, uid: String, email: String, state: &State, now: u64) -> Option<Overview> {
+    let me = Me { uid, email, token: String::new() };
+    overview(&crate::live_cache::Held(heard), &me, state, now).ok()
+}
+
 #[tauri::command]
 pub async fn accountability_overview(app_handle: tauri::AppHandle) -> Result<Overview, String> {
+    if let Some(Account { uid: Some(uid), email: Some(email), .. }) =
+        account::load(&crate::RealMachine, &account::paths(&app_handle)?.account)
+    {
+        let path = crate::get_app_file_path(&app_handle, STATE_FILE)?;
+        let state = load_state(&crate::RealMachine, &path, &uid);
+        if let Some(found) = held_overview(&crate::live_cache::HEARD, uid, email, &state, now_ms()) {
+            return Ok(found);
+        }
+    }
     let handle = app_handle.clone();
     tauri::async_runtime::spawn_blocking(move || sync_now(&handle)).await.map_err(|e| e.to_string())??;
     in_background(app_handle, |database, me, state| overview(database, me, state, now_ms())).await
@@ -881,6 +895,39 @@ pub async fn delete_notification(app_handle: tauri::AppHandle, id: String) -> Re
     in_background(app_handle, move |database, me, _| delete(database, me, &id)).await
 }
 
+fn keep_copy(saved: &mut Value, found: &Value) {
+    match found.as_object() {
+        Some(fields) => {
+            let mut view = fields.clone();
+            view.remove("apps");
+            saved["view"] = Value::Object(view);
+        }
+        None => {
+            if let Some(kept) = saved.as_object_mut() {
+                kept.remove("view");
+            }
+        }
+    }
+}
+
+fn last_copy(saved: &Value) -> Value {
+    let mut view = saved["view"].clone();
+    if let (Some(fields), false) = (view.as_object_mut(), saved["list"].is_null()) {
+        fields.insert("apps".to_string(), saved["list"].clone());
+    }
+    view
+}
+
+#[tauri::command]
+pub fn saved_mentee(app_handle: tauri::AppHandle, uid: String) -> Result<Value, String> {
+    let path = crate::get_app_file_path(&app_handle, MENTEE_APPS_FILE)?;
+    let saved = crate::RealMachine
+        .read(&path)
+        .and_then(|content| serde_json::from_str::<Value>(&content).ok())
+        .unwrap_or_default();
+    Ok(last_copy(&saved[&uid]))
+}
+
 #[tauri::command]
 pub async fn mentee_account(app_handle: tauri::AppHandle, uid: String) -> Result<Value, String> {
     let path = crate::get_app_file_path(&app_handle, MENTEE_APPS_FILE)?;
@@ -893,6 +940,7 @@ pub async fn mentee_account(app_handle: tauri::AppHandle, uid: String) -> Result
             .unwrap_or_else(|| json!({}));
         let before = saved[&uid].clone();
         let found = mentee(database, me, &uid, &mut saved[&uid])?;
+        keep_copy(&mut saved[&uid], &found);
         if saved[&uid] != before {
             files.write(&path, &saved.to_string())?;
         }
@@ -1081,6 +1129,37 @@ mod tests {
         invite(&database, &me("sam"), &mut mine, "jash.mond@gmail.com", "n1", 0).unwrap();
         assert_eq!(database.0.at("invites/sam/jash"), json!(true));
         assert!(invite(&database, &me("sam"), &mut state("sam"), "jashmond@gmail.com", "n2", 0).is_err());
+    }
+
+    #[test]
+    fn a_screen_is_built_from_memory_only_when_everything_it_needs_is_held() {
+        let heard = crate::live_cache::Store::new();
+        heard.own(Some("sam"));
+        let state = State { uid: "sam".to_string(), ..State::default() };
+        let shown = || held_overview(&heard, "sam".to_string(), "sam@example.com".to_string(), &state, 1);
+
+        heard.keep("partnerships/sam", &json!({ "partnerUid": "pat", "partnerEmail": "pat@example.com" }));
+        heard.keep("mentees/sam", &json!({}));
+        assert!(shown().is_none());
+
+        heard.keep("notifications/sam", &json!({}));
+        assert_eq!(shown().unwrap().partner.unwrap().email, "pat@example.com");
+
+        heard.forget("notifications/sam");
+        assert!(shown().is_none());
+    }
+
+    #[test]
+    fn the_last_copy_of_a_mentee_comes_back_with_their_apps() {
+        let mut saved = json!({ "version": "v1", "list": [{ "processName": "chat.exe" }] });
+        keep_copy(&mut saved, &json!({ "lastSeenAt": 5, "apps": [{ "processName": "chat.exe" }] }));
+        assert!(saved["view"].get("apps").is_none());
+        assert_eq!(last_copy(&saved), json!({ "lastSeenAt": 5, "apps": [{ "processName": "chat.exe" }] }));
+
+        keep_copy(&mut saved, &Value::Null);
+        assert_eq!(last_copy(&saved), Value::Null);
+        assert_eq!(saved["version"], "v1");
+        assert_eq!(last_copy(&Value::Null), Value::Null);
     }
 
     fn me(name: &str) -> Me {

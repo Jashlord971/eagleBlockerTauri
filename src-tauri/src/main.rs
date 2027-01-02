@@ -4516,6 +4516,7 @@ fn main() {
             accountability::read_notification,
             accountability::delete_notification,
             accountability::mentee_account,
+            accountability::saved_mentee,
             live_sync::watch_mentee,
             accountability::stop_mentoring,
             accountability::change_for_mentee,

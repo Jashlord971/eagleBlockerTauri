@@ -1,3 +1,4 @@
+const MENTEE_WAIT_MS = 10000;
 const menteeDelays = [0, 180000, 3600000, 21600000, 43200000, 86400000];
 const menteeOverlayTimes = [0, 7000, 30000, 60000, 300000];
 const menteeDays = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -414,7 +415,10 @@ function createMenteeEditor({ root, person, invoke, say, current = () => true })
     }
 
     async function refresh() {
-        const found = await invoke('mentee_account', { uid: person.uid });
+        show(await invoke('mentee_account', { uid: person.uid }));
+    }
+
+    function show(found) {
         const text = JSON.stringify(found && { ...found, lastSeenAt: 0 });
         account = found;
         if (text === seen) {
@@ -426,9 +430,20 @@ function createMenteeEditor({ root, person, invoke, say, current = () => true })
         if (first || !draft.length) render();
     }
 
-    function reopen() {
+    async function reopen() {
         seen = null;
-        return refresh();
+        const last = await invoke('saved_mentee', { uid: person.uid });
+        if (last) return show(last);
+        setTimeout(fetchIfStillEmpty, MENTEE_WAIT_MS);
+    }
+
+    async function fetchIfStillEmpty() {
+        if (seen !== null || !current()) return;
+        try {
+            await refresh();
+        } catch (error) {
+            say(String(error));
+        }
     }
 
     return { refresh, reopen, save, edit, draft: () => draft };

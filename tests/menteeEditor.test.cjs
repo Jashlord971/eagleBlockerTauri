@@ -39,13 +39,15 @@ const account = () => ({
     apps: [{ processName: 'chat.exe', displayName: 'Chat', path: 'C:\\chat.exe' }],
 });
 
-async function editor({ found = account(), fail = false } = {}) {
+async function editor({ found = account(), fail = false, last = null } = {}) {
     const calls = [];
     let queue = [...((found && found.pending) || [])];
     const messages = [];
+    const timers = [];
     const root = node('div');
     const sandbox = vm.createContext({
         document: { createElement: node },
+        setTimeout: callback => timers.push(callback),
         duration: ms => `${ms} ms`,
         dayNames: days => days,
     });
@@ -57,6 +59,7 @@ async function editor({ found = account(), fail = false } = {}) {
         invoke: async (command, args) => {
             calls.push([command, JSON.parse(JSON.stringify(args))]);
             if (command === 'mentee_account') return found && { ...found, pending: [...queue] };
+            if (command === 'saved_mentee') return last;
             if (fail) throw new Error('offline');
             if (command === 'change_for_mentee') queue.push(...args.edits.map((edit, index) => ({ id: `n${index}`, edit })));
             if (command === 'cancel_mentee_change') queue = queue.filter(item => item.id !== args.id);
@@ -65,7 +68,7 @@ async function editor({ found = account(), fail = false } = {}) {
     });
     await made.refresh();
     const click = label => all(root).find(item => item.tag === 'button' && item.textContent === label).listeners.click();
-    return { made, root, calls, messages, click, draft: () => JSON.parse(JSON.stringify(made.draft())) };
+    return { made, root, calls, messages, timers, click, draft: () => JSON.parse(JSON.stringify(made.draft())) };
 }
 
 test('the mentee screen has the Android sections and no focus activities', async () => {
@@ -122,6 +125,38 @@ test('a waiting change shows as pending with the value still in force, after reo
     await page.made.reopen();
     assert.ok(texts(page.root).includes('Pending (now 180000 ms)'));
     assert.ok(texts(page.root).includes('1 change waiting for their computer.'));
+});
+
+test('opening a mentee shows the last copy without asking the server', async () => {
+    const page = await editor({ last: account() });
+    page.calls.length = 0;
+    await page.made.reopen();
+    assert.deepEqual(page.calls.map(([command]) => command), ['saved_mentee']);
+    assert.ok(texts(page.root).includes('a.com'));
+});
+
+test('a mentee with no copy yet waits for the listener instead of fetching too', async () => {
+    const page = await editor();
+    page.calls.length = 0;
+    await page.made.reopen();
+    assert.deepEqual(page.calls.map(([command]) => command), ['saved_mentee']);
+});
+
+test('the mentee is fetched if the listener brings nothing', async () => {
+    const page = await editor();
+    page.calls.length = 0;
+    await page.made.reopen();
+    await page.timers[0]();
+    assert.deepEqual(page.calls.map(([command]) => command), ['saved_mentee', 'mentee_account']);
+});
+
+test('nothing more is fetched once the listener has drawn the screen', async () => {
+    const page = await editor();
+    await page.made.reopen();
+    await page.made.refresh();
+    page.calls.length = 0;
+    await page.timers[0]();
+    assert.deepEqual(page.calls, []);
 });
 
 test('a waiting change can be cancelled', async () => {
