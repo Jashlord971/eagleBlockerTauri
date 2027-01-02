@@ -248,7 +248,7 @@ function showProgressBar(timeRemaining, delayTimeOutAtTimeOfChange){
         const percentagePassed = (remaining / delayTimeOutAtTimeOfChange);
         const percent = 100 - Math.floor(percentagePassed * 100);
 
-        timeEl.innerText = `${Math.ceil(remaining / 1000)}s`;
+        timeEl.innerText = countdownText(remaining);
         barEl.style.width = `${percent}%`;
 
         if (remaining <= 0) {

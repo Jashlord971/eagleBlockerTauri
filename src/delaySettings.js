@@ -118,7 +118,7 @@ function initializeConfirmButton(confirmBtn){
             if(selectedValue > delayTimeoutValue){
                 await setDelayTimeOut(selectedValue);
                 confirmBtn.disabled = true;
-                location.reload();
+                await refreshScreen();
             }
             else{
                 await openDelayDialog(selectedValue);
@@ -148,6 +148,25 @@ function initializeCancelButton(confirmBtn, progressContainer, delayTimesDialog)
     });
 }
 
+const refreshers = [];
+const pendingCards = {};
+let progressTimer = null;
+
+function keepCurrent(refresh){
+    refreshers.push(refresh);
+    return refresh();
+}
+
+function refreshScreen(){
+    return Promise.allSettled(refreshers.map(refresh => refresh()));
+}
+
+function hideProgressBar(){
+    clearInterval(progressTimer);
+    document.getElementById('progressContainer').style.display = 'none';
+    document.getElementById('delayTimes').style.display = 'block';
+}
+
 function showProgressBar(timeRemaining, currentTimeout){
     const delayTimesDialog = document.getElementById("delayTimes");
     const progressContainer = document.getElementById('progressContainer');
@@ -162,21 +181,20 @@ function showProgressBar(timeRemaining, currentTimeout){
         const remaining = Math.max(endTime - Date.now(), 0);
         const percent = Math.min(100, Math.max(0, 100 - Math.floor((remaining / total) * 100)));
 
-        document.getElementById('timeRemaining').innerText = `${Math.ceil(remaining / 1000)}s`;
+        document.getElementById('timeRemaining').innerText = countdownText(remaining);
         document.getElementById('progressBar').style.width = `${percent}%`;
 
         if (remaining <= 0) {
-            clearInterval(interval);
-            progressContainer.style.display = 'none';
-            delayTimesDialog.style.display = 'block';
+            hideProgressBar();
 
             const confirmBtn = document.getElementById('confirmBtn');
             confirmBtn.disabled = true;
         }
     };
 
+    clearInterval(progressTimer);
+    progressTimer = setInterval(updateProgress, 1000);
     updateProgress();
-    const interval = setInterval(updateProgress, 1000);
 }
 
 async function showPendingChange(key, controlId){
@@ -186,6 +204,13 @@ async function showPendingChange(key, controlId){
         return;
     }
     const status = await invoke('get_change_status', {settingId: key}).catch(() => null);
+    const shown = pendingCards[controlId];
+    if(shown){
+        clearInterval(shown.timer);
+        shown.box.remove();
+        delete pendingCards[controlId];
+        card.querySelectorAll('.radio-group, .button-group').forEach(node => { node.style.display = ''; });
+    }
     if(!status || !status.isChanging){
         return;
     }
@@ -200,9 +225,11 @@ async function showPendingChange(key, controlId){
     cancel.addEventListener('click', async () => {
         cancel.disabled = true;
         await invoke(status.awaitingPartner ? 'cancel_request' : 'cancel_countdown_timer', {settingId: key});
-        window.location.reload();
+        await refreshScreen();
     });
     box.appendChild(label);
+    const entry = {box, timer: null};
+    pendingCards[controlId] = entry;
 
     if(status.awaitingPartner){
         label.textContent = 'Waiting for your accountability partner to approve this change.';
@@ -224,18 +251,17 @@ async function showPendingChange(key, controlId){
 
     const endTime = Date.now() + status.timeRemaining;
     const total = Number(status.delayTimeOutAtTimeOfChange) || Number(status.timeRemaining) || 1;
-    let timer = null;
     const update = () => {
         const remaining = Math.max(endTime - Date.now(), 0);
-        label.textContent = `Change in progress. Time remaining: ${Math.ceil(remaining / 1000)}s`;
+        label.textContent = `Change in progress. Time remaining: ${countdownText(remaining)}`;
         bar.style.width = `${Math.min(100, Math.max(0, 100 - Math.floor((remaining / total) * 100)))}%`;
         if(remaining <= 0){
-            clearInterval(timer);
-            setTimeout(() => window.location.reload(), 1500);
+            clearInterval(entry.timer);
+            setTimeout(refreshScreen, 1500);
         }
     };
+    entry.timer = setInterval(update, 1000);
     update();
-    timer = setInterval(update, 1000);
 }
 
 async function initializeOverlayTimeout(){
@@ -276,7 +302,7 @@ async function initializeOverlayTimeout(){
     const openStatus = () => invoke('open_dialog', {kind: 'confirm', key, displayName: '', title: 'Delay Status'})
         .catch(error => console.error('open status failed', error));
 
-    await refresh();
+    await keepCurrent(refresh);
     window.__TAURI__.event.listen('preferences-updated', refresh);
 
     radios.forEach(radio => radio.addEventListener('change', () => {
@@ -358,7 +384,7 @@ async function initializeChangeApproval(){
         updateConfirm();
     };
 
-    await refresh();
+    await keepCurrent(refresh);
     if(partnerRadio.disabled){
         say('Sign in with Google to choose your accountability partner.');
     }
@@ -433,7 +459,7 @@ async function initializeDnsLevel(){
         say(status.isChanging ? 'Less strict is waiting for the delay.' : '');
     };
 
-    await refresh();
+    await keepCurrent(refresh);
     window.__TAURI__.event.listen('preferences-updated', refresh);
 
     choices.forEach(choice => choice.addEventListener('change', updateConfirm));
@@ -467,7 +493,7 @@ async function initializeBlockSwitch(key){
         toggle.checked = await invoke('read_preference', {key});
     };
 
-    await refresh();
+    await keepCurrent(refresh);
     window.__TAURI__.event.listen('preferences-updated', refresh);
 
     toggle.addEventListener('change', async () => {
@@ -508,8 +534,15 @@ async function initializeOverlayMessage(){
         count.textContent = Array.from(box.value).length + ' / ' + MAX;
     };
 
-    box.value = await invoke('get_overlay_message');
-    refreshCount();
+    let saved = box.value;
+    await keepCurrent(async () => {
+        const message = await invoke('get_overlay_message');
+        if(box.value === saved){
+            box.value = message;
+            refreshCount();
+        }
+        saved = message;
+    });
     box.addEventListener('input', () => {
         say('');
         refreshCount();
@@ -519,6 +552,7 @@ async function initializeOverlayMessage(){
         say('');
         try{
             box.value = await invoke('set_overlay_message', {message: text});
+            saved = box.value;
             refreshCount();
         }
         catch(error){
@@ -529,30 +563,52 @@ async function initializeOverlayMessage(){
     save.addEventListener('click', () => store(box.value));
 }
 
-async function init(){
-    const customRadio = document.getElementById('customRadio');
-    const customInput = document.getElementById('customInput');
+const SETTINGS_MEMORY = [
+    ['input[type="radio"]', ['checked']],
+    ['input[type="checkbox"]', ['checked']],
+    ['#customInput', ['display']],
+    ['#customDays', ['value']],
+    ['#overlayMessage', ['value']],
+    ['#overlayMessageCount', ['textContent']],
+];
 
-    const confirmBtn = document.getElementById('confirmBtn');
-    const delayTimesDialog = document.getElementById("delayTimes");
-    const progressContainer = document.getElementById('progressContainer');
-
-    initializeConfirmButton(confirmBtn);
-    window.__TAURI__.event.listen('timer-updated', () => window.location.reload());
-    void initializeOverlayTimeout();
-    void initializeDnsLevel();
-    void initializeBlockSwitch(NEW_INSTALLS_KEY);
-    void initializeBlockSwitch(BLOCK_VMS_KEY);
-    void initializeChangeApproval();
-    void initializeOverlayMessage();
-    [
+function showPendingChanges(){
+    return Promise.all([
         ['overlayTimeout', 'overlayTimeout'],
         ['changeApproval', 'changeApprovalConfirm'],
         ['dnsLenient', 'dnsLevelConfirm'],
         [NEW_INSTALLS_KEY, NEW_INSTALLS_KEY],
         [BLOCK_VMS_KEY, BLOCK_VMS_KEY],
-    ].forEach(([key, controlId]) => void showPendingChange(key, controlId));
+    ].map(([key, controlId]) => showPendingChange(key, controlId)));
+}
+
+function init(){
+    const confirmBtn = document.getElementById('confirmBtn');
+    const delayTimesDialog = document.getElementById("delayTimes");
+    const progressContainer = document.getElementById('progressContainer');
+    const waiting = document.getElementById('waitingButton');
+
+    initializeConfirmButton(confirmBtn);
     initializeCancelButton(confirmBtn, progressContainer, delayTimesDialog);
+    waiting.addEventListener('click', () => openDelayDialog(null));
+    window.__TAURI__.event.listen('timer-updated', refreshScreen);
+
+    return openRemembered(screenMemory('settings', SETTINGS_MEMORY), () => Promise.allSettled([
+        initializeOverlayTimeout(),
+        initializeDnsLevel(),
+        initializeBlockSwitch(NEW_INSTALLS_KEY),
+        initializeBlockSwitch(BLOCK_VMS_KEY),
+        initializeChangeApproval(),
+        initializeOverlayMessage(),
+        keepCurrent(showPendingChanges),
+        initializeDelayChoice(),
+    ]));
+}
+
+async function initializeDelayChoice(){
+    const customRadio = document.getElementById('customRadio');
+    const customInput = document.getElementById('customInput');
+    const waiting = document.getElementById('waitingButton');
 
     const customDays = document.getElementById('customDays');
     customDays.addEventListener('input', validateForm);
@@ -564,23 +620,18 @@ async function init(){
         });
     });
 
-    setCurrentDelayTimeout(customInput, customDays, customRadio)
-        .catch(() => {});
-
-    invoke('get_delay_change_status')
-        .then(status => {
-            if (status && status.awaitingPartner) {
-                const waiting = document.getElementById('waitingButton');
-                waiting.hidden = false;
-                waiting.addEventListener('click', () => openDelayDialog(null));
-            }
-            else if (status && status.isChanging) {
-                showProgressBar(status.timeRemaining, status.delayTimeOutAtTimeOfChange);
-            }
-        })
-        .catch(() => {});
-
-    void validateForm();
+    await keepCurrent(async () => {
+        await setCurrentDelayTimeout(customInput, customDays, customRadio);
+        const status = await invoke('get_delay_change_status').catch(() => null);
+        waiting.hidden = !(status && status.awaitingPartner);
+        if (status && !status.awaitingPartner && status.isChanging) {
+            showProgressBar(status.timeRemaining, status.delayTimeOutAtTimeOfChange);
+        }
+        else {
+            hideProgressBar();
+        }
+        await validateForm();
+    });
 }
 
 function setCurrentDelayTimeout(customInput, customDays, customRadio){

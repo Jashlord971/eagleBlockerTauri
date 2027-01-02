@@ -90,7 +90,10 @@ async function initializeProtectiveService(){
         return;
     }
 
-    serviceSwitch.checked = await getPreference(key);
+    await keepCurrent(async () => {
+        serviceSwitch.checked = await getPreference(key);
+        setShown('serviceNotice', false);
+    });
 
     const stillOn = error => {
         if(String(error).includes('other protections first')){
@@ -105,7 +108,7 @@ async function initializeProtectiveService(){
             return;
         }
         invoke('start_protective_service')
-            .then(() => window.location.reload())
+            .then(refreshScreen)
             .catch(error => {
                 serviceSwitch.checked = false;
                 if(String(error).includes('installed copy')){
@@ -121,13 +124,18 @@ async function initializeUninstallProtection(){
         return;
     }
 
-    const on = await invoke('guardian_switch').catch(() => null);
+    const on = await keepCurrent(async () => {
+        const found = await invoke('guardian_switch').catch(() => null);
+        setShown('uninstallProtectionRow', found !== null);
+        if(found !== null){
+            input.checked = found;
+        }
+        return found;
+    });
     if(on === null){
         return;
     }
 
-    showElement('uninstallProtectionRow');
-    input.checked = on;
     input.addEventListener('change', () => {
         const turningOff = !input.checked;
         input.checked = !input.checked;
@@ -137,31 +145,52 @@ async function initializeUninstallProtection(){
     prefetchGuardian();
 }
 
+const refreshers = [];
+
+function keepCurrent(refresh){
+    refreshers.push(refresh);
+    return refresh();
+}
+
+function refreshScreen(){
+    return Promise.allSettled(refreshers.map(refresh => refresh()));
+}
+
+const HOME_MEMORY = [
+    ['.pref-row input', ['checked']],
+    ['.pref-row', ['isHidden']],
+    ['.timer-icon', ['isHidden']],
+    ['.row-button', ['isHidden', 'textContent']],
+    ['.row-notice', ['isHidden', 'textContent']],
+];
+
 function init(){
-    initializeUninstallProtection();
-    initializeProtectiveService();
-    initializeOverlaySwitch();
-    initializeContentProtection();
-    initializeWatchdog();
-    initializeScreenCaptureProtection();
     listenForRefresh();
     listenForTimerUpdate();
     initTooltips();
+    listen("block-data-updated", refreshScreen);
 
-    listen("block-data-updated", () => window.location.reload());
-
-    Array.from(KEYS).map(key => showTimerIcon(key));
-    showTimerIcon('dnsLenient', CONTENT_KEY);
+    return openRemembered(screenMemory('home', HOME_MEMORY), () => Promise.allSettled([
+        initializeUninstallProtection(),
+        initializeProtectiveService(),
+        initializeOverlaySwitch(),
+        initializeContentProtection(),
+        initializeWatchdog(),
+        initializeScreenCaptureProtection(),
+        keepCurrent(refreshTimerIcons),
+    ]));
 }
 
-function showTimerIcon(key, row = key === PROTECTIVE_DNS_KEY ? CONTENT_KEY : key){
-    return invoke('get_change_status', {settingId: key})
-        .then(status => {
-            if(status && status.isChanging){
-                const timerIconKey = "timer-" + row;
-                showElement(timerIconKey);
-            }
-        });
+async function refreshTimerIcons(){
+    const waits = [...KEYS, 'dnsLenient'].map(async key => {
+        const row = key === PROTECTIVE_DNS_KEY || key === 'dnsLenient' ? CONTENT_KEY : key;
+        const status = await invoke('get_change_status', {settingId: key}).catch(() => null);
+        return [row, Boolean(status && status.isChanging)];
+    });
+    const found = await Promise.all(waits);
+    new Set(found.map(([row]) => row)).forEach(row => {
+        setShown(`timer-${row}`, found.some(([name, changing]) => name === row && changing));
+    });
 }
 
 function getPreference(key){
@@ -182,13 +211,13 @@ function openConfirmationDialog(key){
 
 function turnOffOrAsk(key, onError = () => {}){
     return invoke('turn_off_without_delay', {settingId: key})
-        .then(turnedOff => turnedOff ? window.location.reload() : openConfirmationDialog(key))
+        .then(turnedOff => turnedOff ? refreshScreen() : openConfirmationDialog(key))
         .catch(onError);
 }
 
 function turnOnContentProtection(){
     return invoke('turn_on_content_protection')
-        .then(() => window.location.reload())
+        .then(refreshScreen)
         .catch(error => alert(String(error)));
 }
 
@@ -199,9 +228,10 @@ async function initializeOverlaySwitch() {
         return;
     }
 
-    const isChecked = await getPreference(key);
-    overlaySwitch.checked = isChecked;
-  
+    await keepCurrent(async () => {
+        overlaySwitch.checked = await getPreference(key);
+    });
+
     overlaySwitch.addEventListener('change', async () => {
         const value = await getPreference(key);
         if (value) {
@@ -214,11 +244,15 @@ async function initializeOverlaySwitch() {
     });
 }
 
-function showElement(id) {
+function setShown(id, shown) {
     const el = document.getElementById(id);
     if (el) {
-        el.classList.remove('is-hidden');
+        el.classList[shown ? 'remove' : 'add']('is-hidden');
     }
+}
+
+function showElement(id) {
+    setShown(id, true);
 }
 
 async function isProtectiveDnsOn(key){
@@ -255,34 +289,41 @@ async function initializeContentProtection(){
         return;
     }
 
-    const isContentOn = await getPreference(key);
-    const isDnsOn = await isProtectiveDnsOn(PROTECTIVE_DNS_KEY);
-    invoke('turn_on_settings_and_app_protection');
-
-    contentSwitch.checked = Boolean(isContentOn || isDnsOn);
-
-    if(isDnsOn){
-        void watchLocalDnsNotice();
-    }
-
     const turnOffDns = () => invoke('turn_off_dns')
-        .then(() => window.location.reload())
+        .then(refreshScreen)
         .catch(() => {});
 
     const turnOffContent = () => invoke('stop_settings_and_app_protection')
-        .then(() => window.location.reload())
+        .then(refreshScreen)
         .catch(() => {});
 
-    const isContentUnlocked = await getPreference('settingsUnlocked');
-    const isDnsUnlocked = await getPreference('dnsUnlocked');
+    let watchingDns = false;
+    await keepCurrent(async () => {
+        const isContentOn = await getPreference(key);
+        const isDnsOn = await isProtectiveDnsOn(PROTECTIVE_DNS_KEY);
+        invoke('turn_on_settings_and_app_protection');
 
-    if(isContentUnlocked){
-        showRowButton('settingsButton', 'Remove lock', turnOffContent);
-    }
-    else if(isDnsUnlocked){
-        contentSwitch.checked = true;
-        showRowButton('dnsButton', 'Remove lock', turnOffDns);
-    }
+        contentSwitch.checked = Boolean(isContentOn || isDnsOn);
+        setShown('contentNotice', false);
+
+        if(isDnsOn && !watchingDns){
+            watchingDns = true;
+            void watchLocalDnsNotice();
+        }
+
+        const isContentUnlocked = await getPreference('settingsUnlocked');
+        const isDnsUnlocked = await getPreference('dnsUnlocked');
+
+        setShown('settingsButton', false);
+        setShown('dnsButton', false);
+        if(isContentUnlocked){
+            showRowButton('settingsButton', 'Remove lock', turnOffContent);
+        }
+        else if(isDnsUnlocked){
+            contentSwitch.checked = true;
+            showRowButton('dnsButton', 'Remove lock', turnOffDns);
+        }
+    });
 
     contentSwitch.addEventListener('change', async () => {
         const remove = await getPreference('settingsUnlocked') ? turnOffContent
@@ -320,10 +361,8 @@ async function initializeWatchdog(){
         return;
     }
 
-    watchdogSwitch.checked = await getPreference(key);
-
     const turnOffWatchdog = () => invoke('stop_watchdog')
-        .then(() => window.location.reload())
+        .then(refreshScreen)
         .catch(error => {
             const notice = document.getElementById('watchdogNotice');
             if(notice && String(error).includes('Content Protection first')){
@@ -331,9 +370,14 @@ async function initializeWatchdog(){
             }
         });
 
-    if(await getPreference('watchdogUnlocked')){
-        showRowButton('watchdogButton', 'Remove lock', turnOffWatchdog);
-    }
+    await keepCurrent(async () => {
+        watchdogSwitch.checked = await getPreference(key);
+        setShown('watchdogNotice', false);
+        setShown('watchdogButton', false);
+        if(await getPreference('watchdogUnlocked')){
+            showRowButton('watchdogButton', 'Remove lock', turnOffWatchdog);
+        }
+    });
 
     watchdogSwitch.addEventListener('change', async () => {
         if(await getPreference('watchdogUnlocked')){
@@ -353,7 +397,7 @@ async function initializeWatchdog(){
         }
         else{
             void invoke('start_watchdog')
-                .then(() => window.location.reload())
+                .then(refreshScreen)
                 .catch(() => {
                     watchdogSwitch.checked = false;
                 });
@@ -368,15 +412,17 @@ async function initializeScreenCaptureProtection(){
         return;
     }
 
-    screenSwitch.checked = await getPreference(key);
-
     const turnOffScreenProtection = () => invoke('turn_off_screen_protection')
-        .then(() => window.location.reload())
+        .then(refreshScreen)
         .catch(() => {});
 
-    if(await getPreference('screenCaptureUnlocked')){
-        showRowButton('screenCaptureButton', 'Remove lock', turnOffScreenProtection);
-    }
+    await keepCurrent(async () => {
+        screenSwitch.checked = await getPreference(key);
+        setShown('screenCaptureButton', false);
+        if(await getPreference('screenCaptureUnlocked')){
+            showRowButton('screenCaptureButton', 'Remove lock', turnOffScreenProtection);
+        }
+    });
 
     screenSwitch.addEventListener('change', async () => {
         if(await getPreference('screenCaptureUnlocked')){
@@ -398,10 +444,10 @@ async function initializeScreenCaptureProtection(){
 function listenForRefresh(){
     return listen('preferences-updated', () => {
         invoke('close_confirmation_dialog');
-        window.location.reload();
+        void refreshScreen();
     });
 }
 
 function listenForTimerUpdate(){
-    return listen("timer-updated", () => window.location.reload());
+    return listen("timer-updated", refreshScreen);
 }
