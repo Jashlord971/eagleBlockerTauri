@@ -1038,8 +1038,26 @@ fn start_local_dns_if_on(app_handle: tauri::AppHandle) {
     });
 }
 
+fn filter_servers() -> impl Iterator<Item = &'static str> {
+    STRICT_DNS.into_iter().chain(LENIENT_DNS).chain(STRICT_DNS_V6).chain(LENIENT_DNS_V6)
+}
+
+fn filter_sweep_command() -> String {
+    let ours = filter_servers().map(|server| format!("'{server}'")).collect::<Vec<_>>().join(",");
+    format!(
+        "powershell -NoProfile -NonInteractive -Command \"$ErrorActionPreference = 'Stop'; $ours = {ours}; Get-DnsClientServerAddress | Where-Object {{ $_.ServerAddresses | Where-Object {{ $ours -contains $_ }} }} | ForEach-Object {{ Set-DnsClientServerAddress -InterfaceIndex $_.InterfaceIndex -ResetServerAddresses }}\""
+    )
+}
+
+fn without_our_servers(servers: Vec<String>) -> Vec<String> {
+    if servers.iter().any(|server| filter_servers().any(|ours| ours == server.as_str())) {
+        return Vec::new();
+    }
+    servers
+}
+
 fn recorded_servers(before: Option<&Value>, key: &str) -> Vec<String> {
-    before
+    let recorded = before
         .and_then(|b| b.get(key))
         .and_then(Value::as_array)
         .map(|list| {
@@ -1049,7 +1067,8 @@ fn recorded_servers(before: Option<&Value>, key: &str) -> Vec<String> {
                 .map(str::to_string)
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    without_our_servers(recorded)
 }
 
 fn startup_setup_command(exe_quoted: &str) -> String {
@@ -2483,6 +2502,9 @@ async fn stop_settings_and_app_protection(app_handle: tauri::AppHandle) -> Resul
     if dns_goes_with_content(&prefs) {
         remove_dns(app_handle.clone()).await?;
     } else if !dns_is_on(&prefs) {
+        if let Err(e) = admin::run(admin::Task::DnsSweep, &app_handle).await {
+            eprintln!("could not clear a leftover DNS filter: {e}");
+        }
         store_preference(DNS_UNLOCKED.to_string(), Value::Bool(false), app_handle.clone())?;
     }
     if cfg!(debug_assertions) && tor_policy_is_set() {
@@ -5203,6 +5225,29 @@ mod tests {
         assert_eq!(unlock_flag(PROTECTIVE_DNS_KEY), Some(DNS_UNLOCKED));
         assert_eq!(unlock_flag(DNS_LENIENT_REQUEST), Some(DNS_LENIENT_UNLOCKED));
         assert_eq!(unlock_flag(CONTENT_KEY), Some(SETTINGS_UNLOCKED));
+    }
+
+    #[test]
+    fn our_own_filter_is_never_restored_as_the_previous_dns() {
+        let before = json!({
+            "servers": ["1.1.1.1"],
+            "servers6": ["::1", "2620:119:35::123", "2620:119:53::123"],
+        });
+        assert_eq!(recorded_servers(Some(&before), "servers"), ["1.1.1.1"]);
+        assert!(recorded_servers(Some(&before), "servers6").is_empty());
+        let own_resolver = json!({ "servers": ["127.0.0.1"] });
+        assert_eq!(recorded_servers(Some(&own_resolver), "servers"), ["127.0.0.1"]);
+    }
+
+    #[test]
+    fn the_sweep_resets_only_adapters_that_still_point_at_the_filter() {
+        let command = filter_sweep_command();
+        for server in filter_servers() {
+            assert!(command.contains(&format!("'{server}'")), "{server}");
+        }
+        assert!(!command.contains("'::1'") && !command.contains("'127.0.0.1'"));
+        assert!(command.contains("Where-Object { $ours -contains $_ }"));
+        assert!(command.contains("-InterfaceIndex $_.InterfaceIndex -ResetServerAddresses"));
     }
 
     #[test]

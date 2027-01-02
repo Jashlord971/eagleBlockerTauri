@@ -17,6 +17,7 @@ const UNSAFE_IN_A_NAME: [char; 9] = ['"', '\'', '&', '|', '<', '>', '^', '%', '\
 pub enum Task {
     DnsOn { strict: bool, local_v4: bool, local_v6: bool },
     DnsOff,
+    DnsSweep,
     StartupOn,
     StartupOff,
     RemoveExtensions { browser: String, ids: Vec<String> },
@@ -166,10 +167,24 @@ pub fn command(
             };
             let interface = safe_name(&interface)?;
             let command = format!(
-                "{} && {} && {} && {}",
+                "{} && {} && {} && {} && {}",
                 crate::nrpt_command(&[]),
                 crate::dns_command("ipv4", interface, &recorded(before, "servers")),
                 crate::dns_command("ipv6", interface, &recorded(before, "servers6")),
+                crate::filter_sweep_command(),
+                crate::secure_dns_restore_command(policies)
+            );
+            Some(hosts_cleanup(command, blocks, pc))
+        }
+        Task::DnsSweep => {
+            unlocked(preferences, crate::SETTINGS_UNLOCKED)?;
+            if preferences.get(crate::PROTECTIVE_DNS_KEY).and_then(Value::as_bool).unwrap_or(false) {
+                return Err("protective DNS is on".to_string());
+            }
+            let command = format!(
+                "{} && {} && {}",
+                crate::nrpt_command(&[]),
+                crate::filter_sweep_command(),
                 crate::secure_dns_restore_command(policies)
             );
             Some(hosts_cleanup(command, blocks, pc))
@@ -336,8 +351,18 @@ mod tests {
     }
 
     #[test]
+    fn a_leftover_filter_is_swept_only_when_protective_dns_is_not_on() {
+        let swept = built(Task::DnsSweep, json!({ crate::SETTINGS_UNLOCKED: true })).unwrap().unwrap();
+        assert!(swept.contains("Remove-DnsClientNrptRule") && swept.contains("-ResetServerAddresses"));
+        assert!(!swept.contains("netsh"));
+        let on = json!({ crate::SETTINGS_UNLOCKED: true, crate::PROTECTIVE_DNS_KEY: true });
+        assert!(built(Task::DnsSweep, on).is_err());
+    }
+
+    #[test]
     fn a_locked_protection_cannot_be_turned_off() {
         for (task, flag) in [
+            (Task::DnsSweep, crate::SETTINGS_UNLOCKED),
             (Task::DnsOff, crate::DNS_UNLOCKED),
             (Task::StartupOff, crate::WATCHDOG_UNLOCKED),
             (Task::TorRestore, crate::SETTINGS_UNLOCKED),
