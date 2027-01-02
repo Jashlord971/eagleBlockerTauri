@@ -6,7 +6,7 @@ const MIN_SIDE: usize = 64;
 const MIN_FILL_PERCENT: usize = 60;
 const FLAT_SPREAD: u8 = 12;
 const MIN_GAP: usize = 2;
-pub const MAX_FOUND: usize = 16;
+pub const MAX_FOUND: usize = 8;
 
 fn is_busy(frame: &Frame, left: usize, top: usize) -> bool {
     let mut shades = [0u16; SHADES_NEEDED];
@@ -186,6 +186,17 @@ fn split_at_gaps(frame: &Frame, area: Area, found: &mut Vec<Area>) {
     found.push(area);
 }
 
+fn with_margin(frame: &Frame, area: Area) -> Area {
+    let x = area.x.saturating_sub(BLOCK);
+    let y = area.y.saturating_sub(BLOCK);
+    Area {
+        x,
+        y,
+        width: (area.x + area.width + BLOCK).min(frame.width) - x,
+        height: (area.y + area.height + BLOCK).min(frame.height) - y,
+    }
+}
+
 fn squares(area: Area) -> Vec<Area> {
     let side = area.width.min(area.height);
     let long = area.width.max(area.height);
@@ -207,7 +218,7 @@ pub fn pictures(frame: &Frame) -> Vec<Area> {
     let mut split = Vec::new();
     for region in merge_overlapping(blocks.regions()) {
         if blocks.mostly_filled(region) {
-            split_at_gaps(frame, region, &mut split);
+            split_at_gaps(frame, with_margin(frame, region), &mut split);
         }
     }
     let mut found: Vec<Area> = split.into_iter().flat_map(squares).collect();
@@ -267,6 +278,17 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_with_a_plain_edge_is_found_whole_wherever_it_sits() {
+        for shift in 0..BLOCK {
+            let picture = area(64 + shift, 64 + shift, 128, 128);
+            let mut frame = screen(640, 480);
+            paint(&mut frame, picture, |x, y| if (x + y) % 2 == 0 { 0x00c8_c8c8 } else { 0x0080_8080 });
+            photo(&mut frame, area(picture.x + 6, picture.y + 6, 116, 116));
+            assert_eq!(pictures(&frame), vec![picture], "shifted by {shift}");
+        }
+    }
+
+    #[test]
     fn each_thumbnail_in_a_folder_is_found_on_its_own() {
         let grid = [area(40, 40, 96, 96), area(160, 40, 96, 96), area(40, 176, 96, 96), area(160, 176, 96, 96)];
         assert_eq!(pictures(&with_photos(640, 480, &grid)), grid.to_vec());
@@ -314,7 +336,7 @@ mod tests {
         let mut grid: Vec<Area> = (0..20).map(|at| area(16 + at % 5 * 128, 16 + at / 5 * 128, 80, 80)).collect();
         grid[19] = area(16 + 4 * 128, 16 + 3 * 128, 104, 104);
         let found = pictures(&with_photos(672, 536, &grid));
-        assert_eq!(found.len(), MAX_FOUND);
+        assert_eq!(found.len(), 8);
         assert_eq!(found[0], grid[19]);
     }
 

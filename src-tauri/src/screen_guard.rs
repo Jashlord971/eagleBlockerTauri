@@ -1,5 +1,5 @@
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -257,7 +257,35 @@ pub fn mean_brightness(frame: &Frame) -> f32 {
 #[derive(Default)]
 pub struct ScoreCache {
     scores: HashMap<usize, (u64, f32)>,
-    tiles: HashMap<usize, HashMap<u64, f32>>,
+    pictures: Remembered,
+}
+
+const REMEMBERED: usize = 64;
+
+#[derive(Default)]
+struct Remembered {
+    scores: HashMap<u64, f32>,
+    oldest_first: VecDeque<u64>,
+}
+
+impl Remembered {
+    fn get(&mut self, stamp: u64) -> Option<f32> {
+        let score = self.scores.get(&stamp).copied()?;
+        self.keep(stamp, score);
+        Some(score)
+    }
+
+    fn keep(&mut self, stamp: u64, score: f32) {
+        if self.scores.insert(stamp, score).is_some() {
+            self.oldest_first.retain(|&other| other != stamp);
+        }
+        self.oldest_first.push_back(stamp);
+        if self.oldest_first.len() > REMEMBERED {
+            if let Some(forgotten) = self.oldest_first.pop_front() {
+                self.scores.remove(&forgotten);
+            }
+        }
+    }
 }
 
 impl ScoreCache {
@@ -268,7 +296,14 @@ impl ScoreCache {
 
 fn area_fingerprint(frame: &Frame, area: Area) -> u64 {
     let mut hasher = DefaultHasher::new();
-    (frame.width, frame.height, area.x, area.y, area.width, area.height).hash(&mut hasher);
+    (frame.width, frame.height, area.x, area.y).hash(&mut hasher);
+    content_fingerprint(frame, area).hash(&mut hasher);
+    hasher.finish()
+}
+
+fn content_fingerprint(frame: &Frame, area: Area) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (area.width, area.height).hash(&mut hasher);
     for y in area.y..area.y + area.height {
         let start = (y * frame.width + area.x) * 4;
         frame.bgra[start..start + area.width * 4].hash(&mut hasher);
@@ -320,22 +355,21 @@ fn find_adult_picture(
 ) -> Result<Option<Area>, String> {
     let started = std::time::Instant::now();
     let pictures = picture_finder::pictures(frame);
-    let before = cache.tiles.remove(&monitor).unwrap_or_default();
-    let mut after = HashMap::new();
     let mut suspects = Vec::new();
     let mut highest = 0.0f32;
     let mut scored = 0;
     let mut found = None;
     for &area in &pictures {
-        let stamp = area_fingerprint(frame, area);
-        let score = match before.get(&stamp) {
-            Some(&score) => score,
+        let stamp = content_fingerprint(frame, area);
+        let score = match cache.pictures.get(stamp) {
+            Some(score) => score,
             None => {
                 scored += 1;
-                judge.adult_score(frame, area)?
+                let score = judge.adult_score(frame, area)?;
+                cache.pictures.keep(stamp, score);
+                score
             }
         };
-        after.insert(stamp, score);
         highest = highest.max(score);
         if score >= THRESHOLD {
             suspects.push((score, area));
@@ -345,7 +379,6 @@ fn find_adult_picture(
             break;
         }
     }
-    cache.tiles.insert(monitor, after);
     debug_note(format!(
         "monitor {monitor} found {} pictures, scored {scored} anew, highest {highest:.3}, took {} ms",
         pictures.len(),
@@ -849,6 +882,42 @@ mod tests {
         assert_eq!(judge.calls, 5);
         find_adult_content(&mut judge, &[folder(4)], &mut cache).unwrap();
         assert_eq!(judge.calls, 7);
+    }
+
+    fn scrolled(screen: &Frame, lines: usize) -> Frame {
+        let mut moved = frame(screen.width, screen.height, 32);
+        let skipped = lines * screen.width * 4;
+        let kept = moved.bgra.len() - skipped;
+        moved.bgra[..kept].copy_from_slice(&screen.bgra[skipped..]);
+        moved
+    }
+
+    #[test]
+    fn a_picture_that_only_moved_is_not_scored_again() {
+        let mut judge = PictureJudge { scores: vec![0.1; 4], calls: 0 };
+        let mut cache = ScoreCache::new();
+        let screen = folder(3);
+        find_adult_content(&mut judge, &[screen.clone()], &mut cache).unwrap();
+        assert_eq!(judge.calls, 4);
+        for (looks, lines) in [3, 11, 24].into_iter().enumerate() {
+            find_adult_content(&mut judge, &[scrolled(&screen, lines)], &mut cache).unwrap();
+            assert_eq!(judge.calls, 5 + looks, "scrolled by {lines}");
+        }
+    }
+
+    #[test]
+    fn the_oldest_score_is_forgotten_once_the_memory_is_full() {
+        let mut remembered = Remembered::default();
+        for stamp in 0..REMEMBERED as u64 {
+            remembered.keep(stamp, 0.5);
+        }
+        assert_eq!(remembered.get(0), Some(0.5));
+        remembered.keep(1000, 0.9);
+        assert_eq!(remembered.get(1), None);
+        assert_eq!(remembered.get(0), Some(0.5));
+        assert_eq!(remembered.get(1000), Some(0.9));
+        assert_eq!(remembered.scores.len(), REMEMBERED);
+        assert_eq!(remembered.oldest_first.len(), REMEMBERED);
     }
 
     #[test]
