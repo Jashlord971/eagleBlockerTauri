@@ -343,9 +343,15 @@ pub fn shared_view(preferences: &Map<String, Value>, blocks: &Map<String, Value>
             .filter_map(|key| source.get(*key).map(|value| (key.to_string(), value.clone())))
             .collect::<Map<String, Value>>()
     };
+    let mut lists = pick(blocks, &SHARED_LISTS);
+    if let Some(apps) = lists.get_mut("blockedApps").and_then(Value::as_array_mut) {
+        apps.iter_mut().filter_map(Value::as_object_mut).for_each(|app| {
+            app.remove("path");
+        });
+    }
     json!({
         "settings": pick(preferences, &SHARED_SETTINGS),
-        "lists": pick(blocks, &SHARED_LISTS),
+        "lists": lists,
         "lastSeenAt": { ".sv": "timestamp" }
     })
 }
@@ -1355,6 +1361,19 @@ mod tests {
         assert_eq!(database.at("partnerships/sam"), Value::Null);
         assert_eq!(database.at("mentees/pat/sam"), Value::Null);
         assert_eq!(database.at("notifications/sam/n1/action"), json!(PARTNER_LEFT));
+    }
+
+    #[test]
+    fn a_partner_is_never_sent_where_an_app_is_installed() {
+        let database = partnered();
+        let mut mine = paired();
+        let apps = || vec![InstalledApp { display_name: "Game".into(), process_name: "game.exe".into(), path: r"C:\Users\sam\game.exe".into(), icon: None }];
+        publish_apps(&database, &me("sam"), &mut mine, APPS_EVERY_MS * 2, &apps).unwrap();
+        assert_eq!(database.at("shared/sam/apps"), json!([{ "displayName": "Game", "processName": "game.exe", "icon": null }]));
+
+        let blocks = json!({ "blockedApps": ["old.exe", { "processName": "game.exe", "path": r"C:\Users\sam\game.exe" }] });
+        let shared = shared_view(&Map::new(), blocks.as_object().unwrap());
+        assert_eq!(shared["lists"]["blockedApps"], json!(["old.exe", { "processName": "game.exe" }]));
     }
 
     #[test]

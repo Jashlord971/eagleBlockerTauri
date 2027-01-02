@@ -51,6 +51,7 @@ static ICONS: Lazy<Mutex<HashMap<String, Option<String>>>> = Lazy::new(|| Mutex:
 pub struct InstalledApp {
     pub display_name: String,
     pub process_name: String,
+    #[serde(skip_serializing)]
     pub path: String,
     pub icon: Option<String>,
 }
@@ -528,7 +529,7 @@ mod tests {
         let value = serde_json::to_value(&app).unwrap();
         assert_eq!(value["displayName"], "Brave");
         assert_eq!(value["processName"], "brave.exe");
-        assert_eq!(value["path"], r"C:\Brave\brave.exe");
+        assert_eq!(value.get("path"), None);
         assert_eq!(value["icon"], "data:image/png;base64,AQID");
     }
 }

@@ -4,7 +4,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-const source = fs.readFileSync(path.join(__dirname, '../src/delaySettings.js'), 'utf8').replace('void init();', '');
+const read = file => fs.readFileSync(path.join(__dirname, '../src', file), 'utf8');
+const source = read('countdown.js') + read('delaySettings.js').replace('void init();', '');
 
 function bar(timeRemaining, total) {
     const elements = {};

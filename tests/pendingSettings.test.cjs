@@ -34,7 +34,7 @@ async function card(status) {
         clearInterval() {},
         setTimeout() {},
     };
-    vm.runInNewContext(read('delaySettings.js').replace('void init();', ''), sandbox);
+    vm.runInNewContext(read('countdown.js') + read('delaySettings.js').replace('void init();', ''), sandbox);
     sandbox.keepCurrent(async () => { refreshed++; });
     refreshed = 0;
     await sandbox.showPendingChange('dnsLenient', 'dnsLevelConfirm');

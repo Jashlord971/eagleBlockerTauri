@@ -313,14 +313,6 @@ function stopPendingClock() {
     }
 }
 
-function clock(ms) {
-    const seconds = Math.ceil(ms / 1000);
-    const days = Math.floor(seconds / 86400);
-    const two = value => String(value).padStart(2, '0');
-    const time = `${two(Math.floor((seconds % 86400) / 3600))}:${two(Math.floor((seconds % 3600) / 60))}:${two(seconds % 60)}`;
-    return days > 0 ? `${days}d ${time}` : time;
-}
-
 function percentDone(remaining, total) {
     if (!total) return 0;
     return Math.min(100, Math.max(0, 100 - Math.floor((remaining / total) * 100)));
@@ -330,7 +322,7 @@ function updatePendingBars() {
     let finished = false;
     document.querySelectorAll('#pendingList li[data-end]').forEach(row => {
         const remaining = Math.max(Number(row.dataset.end) - Date.now(), 0);
-        row.querySelector('.time-left').textContent = remaining > 0 ? clock(remaining) : 'applying now';
+        row.querySelector('.time-left').textContent = remaining > 0 ? countdownText(remaining) : 'applying now';
         row.querySelector('.bar > div').style.width = `${percentDone(remaining, Number(row.dataset.total))}%`;
         if (remaining <= 0) finished = true;
     });
@@ -353,7 +345,7 @@ function pendingRow(change) {
         row.dataset.end = String(Date.now() + change.timeRemaining);
         row.dataset.total = String(change.totalDelay || change.timeRemaining);
         const label = element('div', 'Time remaining: ');
-        label.appendChild(element('span', clock(change.timeRemaining), 'time-left'));
+        label.appendChild(element('span', countdownText(change.timeRemaining), 'time-left'));
         row.appendChild(label);
         const bar = document.createElement('div');
         bar.className = 'bar';

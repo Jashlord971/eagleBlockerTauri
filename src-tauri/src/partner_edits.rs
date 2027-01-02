@@ -21,7 +21,7 @@ pub enum Edit {
     OverlayTimeout { ms: u64 },
     OverlayMessage { message: String },
     Website { site: String, allowed: bool, add: bool },
-    App { process_name: String, display_name: String, path: String, add: bool },
+    App { process_name: String, display_name: String, add: bool },
     Limit { process_name: String, display_name: String, minutes: u64, days: String },
     RemoveLimit { process_name: String },
 }
@@ -60,10 +60,9 @@ pub fn check(edit: &Edit) -> Result<Edit, String> {
         }
         Edit::OverlayMessage { message } => Edit::OverlayMessage { message: overlay_message::check(message)? },
         Edit::Website { site, allowed, add } => Edit::Website { site: site_of(site)?, allowed: *allowed, add: *add },
-        Edit::App { process_name, display_name, path, add } => Edit::App {
+        Edit::App { process_name, display_name, add } => Edit::App {
             process_name: app_of(process_name)?,
             display_name: named(display_name, process_name),
-            path: path.clone(),
             add: *add,
         },
         Edit::Limit { process_name, display_name, minutes, days } => {
@@ -189,8 +188,8 @@ pub fn change_lists(current: &Map<String, Value>, edits: &[Edit]) -> ListChange 
                 site_rules::whitelist_remove(&mut next, site);
                 Ok(())
             }
-            Edit::App { process_name, display_name, path, add: true } => {
-                let app = json!({ "processName": process_name, "displayName": display_name, "path": path });
+            Edit::App { process_name, display_name, add: true } => {
+                let app = json!({ "processName": process_name, "displayName": display_name });
                 add_entry(&mut next, APPS.0, app);
                 Ok(())
             }
@@ -375,14 +374,14 @@ pub(crate) mod tests {
     }
 
     fn app(name: &str, add: bool) -> Edit {
-        Edit::App { process_name: name.to_string(), display_name: "Game".to_string(), path: String::new(), add }
+        Edit::App { process_name: name.to_string(), display_name: "Game".to_string(), add }
     }
 
     #[test]
     fn edits_travel_as_tagged_camel_case_json() {
         let edit = app("game.exe", true);
         let sent = serde_json::to_value(&edit).unwrap();
-        assert_eq!(sent, json!({ "type": "app", "processName": "game.exe", "displayName": "Game", "path": "", "add": true }));
+        assert_eq!(sent, json!({ "type": "app", "processName": "game.exe", "displayName": "Game", "add": true }));
         assert_eq!(serde_json::from_value::<Edit>(sent).unwrap(), edit);
     }
 
