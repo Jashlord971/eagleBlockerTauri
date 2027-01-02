@@ -73,9 +73,6 @@ pub fn supports_tab_close(program: &str) -> bool {
 }
 
 pub fn remember_picture(frame: &Frame, area: Area) {
-    if !cfg!(debug_assertions) {
-        return;
-    }
     if let Ok(mut picture) = PICTURE.lock() {
         *picture = Some(picture_data_url(frame, area));
     }
@@ -665,6 +662,18 @@ mod tests {
         assert_eq!(base64(b"Ma"), "TWE=");
         assert_eq!(base64(b"Man"), "TWFu");
         assert_eq!(base64(b"Many hands"), "TWFueSBoYW5kcw==");
+    }
+
+    #[test]
+    fn the_flagged_picture_is_held_in_every_build_until_cleared() {
+        let source = include_str!("screen_guard.rs");
+        let remember = &source[source.find("pub fn remember_picture").unwrap()..source.find("pub fn picture()").unwrap()];
+        assert!(!remember.contains("debug_assertions"));
+
+        remember_picture(&frame(2, 2, 90), Area { x: 0, y: 0, width: 2, height: 2 });
+        assert!(picture().unwrap().starts_with("data:image/bmp;base64,"));
+        clear();
+        assert_eq!(picture(), None);
     }
 
     #[test]
