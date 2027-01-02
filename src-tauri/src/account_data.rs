@@ -104,7 +104,7 @@ pub fn resume(device: &dyn Device) -> Result<(), String> {
     let before = device.preferences()?;
     set(device, &[(crate::SIGNED_OUT_KEY, json!(false)), (crate::LOGOUT_UNLOCKED, json!(false))])?;
     if crate::signed_out(&before) && on(&before, crate::PROTECTIVE_DNS_KEY) {
-        device.restore_dns(before.get(crate::DNS_STRICT).and_then(Value::as_bool).unwrap_or(true));
+        device.restore_dns(before.get(crate::DNS_STRICT).and_then(Value::as_bool).unwrap_or(false));
     }
     device.start_blocking();
     Ok(())
@@ -142,7 +142,7 @@ pub fn adopt(device: &dyn Device, account: &Value) -> Result<(), String> {
             continue;
         }
         if !on(&device.preferences()?, protection.key()) {
-            if let Err(e) = device.turn_on(protection, strict.unwrap_or(true)) {
+            if let Err(e) = device.turn_on(protection, strict.unwrap_or(false)) {
                 eprintln!("account settings: could not turn on {}: {e}", protection.key());
             }
         }

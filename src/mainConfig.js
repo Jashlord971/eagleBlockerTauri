@@ -185,9 +185,10 @@ function turnOffOrAsk(key, onError = () => {}){
         .catch(onError);
 }
 
-function openDnsStrictnessLevelDialog(){
-    invoke('open_dialog', { kind: 'dns', title: 'DNS strictness level' })
-        .catch(error => console.error('openDnsStrictnessLevelDialog failed', error));
+function turnOnContentProtection(){
+    return invoke('turn_on_content_protection')
+        .then(() => window.location.reload())
+        .catch(error => alert(String(error)));
 }
 
 async function initializeOverlaySwitch() {
@@ -245,28 +246,6 @@ function showRowButton(id, label, onClick){
     showElement(id);
 }
 
-async function initializeDnsLevelButton(){
-    const isStrict = await invoke('is_dns_strict');
-    const isUnlocked = await getPreference('dnsLenientUnlocked');
-    const status = await invoke('get_change_status', {settingId: 'dnsLenient'});
-    const hasNoDelay = (Number(await invoke('get_delay_time_out')) || 0) <= 0;
-
-    const switchLevel = strict => invoke('turn_on_dns', {isStrict: strict})
-        .then(() => window.location.reload())
-        .catch(() => {});
-
-    if(!isStrict){
-        showRowButton('dnsButton', 'Switch to strict', () => switchLevel(true));
-    }
-    else if(isUnlocked || hasNoDelay){
-        showRowButton('dnsButton', 'Switch to less strict', () => switchLevel(false));
-    }
-    else{
-        showRowButton('dnsButton', status.isChanging ? 'Less strict pending' : 'Request less strict',
-            () => openConfirmationDialog('dnsLenient'));
-    }
-}
-
 async function initializeContentProtection(){
     const key = CONTENT_KEY;
     const contentSwitch = document.getElementById(key);
@@ -293,14 +272,6 @@ async function initializeContentProtection(){
         .then(() => window.location.reload())
         .catch(() => {});
 
-    const addAppBlocking = () => invoke('activate_app_and_settings_protection')
-        .then(() => saveSharedPreference(key))
-        .then(() => window.location.reload())
-        .catch(showContentNotice);
-
-    const addDnsFilter = () => withProtectiveService(contentSwitch, openDnsStrictnessLevelDialog)
-        .then(() => { contentSwitch.checked = true; });
-
     const isContentUnlocked = await getPreference('settingsUnlocked');
     const isDnsUnlocked = await getPreference('dnsUnlocked');
 
@@ -310,17 +281,6 @@ async function initializeContentProtection(){
     else if(isDnsUnlocked){
         contentSwitch.checked = true;
         showRowButton('dnsButton', 'Remove lock', turnOffDns);
-    }
-    else{
-        if(isDnsOn){
-            void initializeDnsLevelButton();
-        }
-        if(isDnsOn && !isContentOn){
-            showRowButton('settingsButton', 'Finish turning on', addAppBlocking);
-        }
-        else if(isContentOn && !isDnsOn){
-            showRowButton('settingsButton', 'Finish turning on', addDnsFilter);
-        }
     }
 
     contentSwitch.addEventListener('change', async () => {
@@ -348,14 +308,8 @@ async function initializeContentProtection(){
             showElement('contentNotice');
             return;
         }
-        void withProtectiveService(contentSwitch, openDnsStrictnessLevelDialog);
+        void withProtectiveService(contentSwitch, turnOnContentProtection);
     });
-}
-
-function showContentNotice(error){
-    if(String(error).includes('Settings and App Protection first')){
-        showElement('contentNotice');
-    }
 }
 
 async function initializeWatchdog(){

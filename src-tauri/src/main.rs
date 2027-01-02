@@ -106,7 +106,6 @@ static SCREEN_CLOSING: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const OVERLAY_LABEL: &str = "overlay_window";
 const CONFIRM_DIALOG_LABEL: &str = "confirmDialog";
-const DNS_DIALOG_LABEL: &str = "dnsDialog";
 const CLOSE_NOTICE_LABEL: &str = "closeNoticeDialog";
 static DIALOG_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 static OVERLAY_PROCESSES: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| Mutex::new(HashSet::new()));
@@ -825,7 +824,6 @@ fn is_local_dns_off() -> bool {
     dns_runtime::is_off()
 }
 
-#[tauri::command]
 async fn turn_on_dns(is_strict: bool, app_handle: tauri::AppHandle) -> Result<(), String> {
     require_protective_service(&app_handle)?;
     let interface_name = get_active_interface_name()?;
@@ -938,11 +936,55 @@ fn lenient_needs_delay(preferences: &Map<String, Value>, shown: &str, delay: u64
         && !is_set(DNS_UNLOCKED)
 }
 
+fn chosen_strict(preferences: &Map<String, Value>) -> bool {
+    preferences.get(DNS_STRICT).and_then(Value::as_bool).unwrap_or(false)
+}
+
+#[derive(Debug, PartialEq)]
+enum LevelChange {
+    Remember,
+    Switch,
+    Wait,
+}
+
+fn level_change(preferences: &Map<String, Value>, shown: &str, delay: u64, is_strict: bool) -> LevelChange {
+    if !dns_is_on(preferences) {
+        LevelChange::Remember
+    } else if !is_strict && lenient_needs_delay(preferences, shown, delay) {
+        LevelChange::Wait
+    } else {
+        LevelChange::Switch
+    }
+}
+
+fn shown_dns_if_on(preferences: &Map<String, Value>) -> Result<String, String> {
+    if !dns_is_on(preferences) {
+        return Ok(String::new());
+    }
+    show_dns_servers("ipv4", &get_active_interface_name()?)
+}
+
 #[tauri::command]
 async fn is_dns_strict(app_handle: tauri::AppHandle) -> Result<bool, String> {
     let preferences = read_json_map(&get_preferences_path(&app_handle)?)?;
-    let shown = show_dns_servers("ipv4", &get_active_interface_name()?)?;
-    Ok(strict_in_use(&preferences, &shown))
+    if !dns_is_on(&preferences) {
+        return Ok(chosen_strict(&preferences));
+    }
+    Ok(strict_in_use(&preferences, &shown_dns_if_on(&preferences)?))
+}
+
+#[tauri::command]
+async fn set_dns_level(is_strict: bool, app_handle: tauri::AppHandle) -> Result<bool, String> {
+    let preferences = read_json_map(&get_preferences_path(&app_handle)?)?;
+    let shown = shown_dns_if_on(&preferences)?;
+    let delay = get_delay_time_out(app_handle.clone())?;
+    match level_change(&preferences, &shown, delay, is_strict) {
+        LevelChange::Wait => return Ok(false),
+        LevelChange::Switch => turn_on_dns(is_strict, app_handle.clone()).await?,
+        LevelChange::Remember => store_preference(DNS_STRICT.to_string(), Value::Bool(is_strict), app_handle.clone())?,
+    }
+    let _ = app_handle.emit_all("preferences-updated", json!({}));
+    Ok(true)
 }
 
 fn dns_command(family: &str, interface_name: &str, servers: &[String]) -> String {
@@ -985,7 +1027,7 @@ fn start_local_dns_if_on(app_handle: tauri::AppHandle) {
         if !preferences.get(PROTECTIVE_DNS_KEY).and_then(Value::as_bool).unwrap_or(false) {
             return;
         }
-        let is_strict = preferences.get(DNS_STRICT).and_then(Value::as_bool).unwrap_or(true);
+        let is_strict = chosen_strict(&preferences);
         match dns_source(&app_handle) {
             Ok(source) => {
                 let local = dns_runtime::start(is_strict, source);
@@ -2565,7 +2607,7 @@ fn close_invoking_window(window: tauri::Window) -> Result<(), String> {
 }
 
 fn is_dialog_label(label: &str) -> bool {
-    [CONFIRM_DIALOG_LABEL, DNS_DIALOG_LABEL, CLOSE_NOTICE_LABEL].iter().any(|prefix| label.starts_with(prefix))
+    [CONFIRM_DIALOG_LABEL, CLOSE_NOTICE_LABEL].iter().any(|prefix| label.starts_with(prefix))
 }
 
 fn dialog_page(
@@ -2585,7 +2627,6 @@ fn dialog_page(
             }
             Ok((format!("confirmDialog.html?{}", query.finish()), CONFIRM_DIALOG_LABEL))
         }
-        "dns" => Ok(("dnsConfirmationModal.html".to_string(), DNS_DIALOG_LABEL)),
         other => Err(format!("unknown dialog: {}", other)),
     }
 }
@@ -2980,7 +3021,7 @@ impl partner_edits::Target for PartnerTarget<'_> {
                     return Err("turn on Settings and App Protection first".to_string());
                 }
                 if !dns_is_on(&prefs) {
-                    let strict = prefs.get(DNS_STRICT).and_then(Value::as_bool).unwrap_or(true);
+                    let strict = chosen_strict(&prefs);
                     tauri::async_runtime::block_on(turn_on_dns(strict, app_handle.clone()))?;
                 }
                 self.store(key, Value::Bool(true))?;
@@ -3785,11 +3826,12 @@ fn may_turn_on_content_protection(app_handle: tauri::AppHandle) -> bool {
 }
 
 #[tauri::command]
-async fn turn_on_content_protection(is_strict: bool, app_handle: tauri::AppHandle) -> Result<(), String> {
+async fn turn_on_content_protection(app_handle: tauri::AppHandle) -> Result<(), String> {
     if !may_turn_on_content_protection(app_handle.clone()) {
         return Err("turn on Settings and App Protection first".into());
     }
-    turn_on_dns(is_strict, app_handle.clone()).await?;
+    let preferences = read_json_map(&get_preferences_path(&app_handle)?)?;
+    turn_on_dns(chosen_strict(&preferences), app_handle.clone()).await?;
     activate_app_and_settings_protection(app_handle.clone()).await?;
     let _ = app_handle.emit_all("preferences-updated", json!({}));
     Ok(())
@@ -4379,7 +4421,7 @@ fn main() {
             is_local_dns_off,
             may_turn_on_content_protection,
             turn_on_content_protection,
-            turn_on_dns,
+            set_dns_level,
             turn_off_dns,
             is_dns_strict,
             turn_on_settings_and_app_protection,
@@ -5055,9 +5097,7 @@ mod tests {
     #[test]
     fn popups_have_no_menu_bar() {
         let page = "https://tauri.localhost/confirmDialog.html";
-        for prefix in [CONFIRM_DIALOG_LABEL, DNS_DIALOG_LABEL] {
-            assert_eq!(menu_visibility(&format!("{prefix}-1"), page, true), Some(false));
-        }
+        assert_eq!(menu_visibility(&format!("{CONFIRM_DIALOG_LABEL}-1"), page, true), Some(false));
         assert_eq!(menu_visibility("main", "https://tauri.localhost/index.html", false), Some(true));
         assert_eq!(menu_visibility("overlay", page, true), None);
     }
@@ -5122,6 +5162,29 @@ mod tests {
     }
 
     #[test]
+    fn the_dns_level_is_less_strict_until_strict_is_chosen() {
+        let mut prefs = Map::new();
+        assert!(!chosen_strict(&prefs));
+        apply_preference(&mut prefs, DNS_STRICT, json!(true));
+        assert!(chosen_strict(&prefs));
+    }
+
+    #[test]
+    fn a_level_is_remembered_while_off_and_only_loosening_waits_while_on() {
+        let mut prefs = Map::new();
+        for strict in [true, false] {
+            assert_eq!(level_change(&prefs, "", 1000, strict), LevelChange::Remember);
+        }
+        apply_preference(&mut prefs, PROTECTIVE_DNS_KEY, json!(true));
+        apply_preference(&mut prefs, DNS_STRICT, json!(true));
+        assert_eq!(level_change(&prefs, "", 1000, true), LevelChange::Switch);
+        assert_eq!(level_change(&prefs, "", 1000, false), LevelChange::Wait);
+        assert_eq!(level_change(&prefs, "", 0, false), LevelChange::Switch);
+        apply_preference(&mut prefs, DNS_LENIENT_UNLOCKED, json!(true));
+        assert_eq!(level_change(&prefs, "", 1000, false), LevelChange::Switch);
+    }
+
+    #[test]
     fn going_from_strict_to_lenient_needs_the_delay() {
         let mut prefs = Map::new();
         assert!(!lenient_needs_delay(&prefs, "", 1000));
@@ -5130,9 +5193,6 @@ mod tests {
         apply_preference(&mut prefs, DNS_STRICT, json!(true));
         assert!(lenient_needs_delay(&prefs, "", 1000));
         assert!(!lenient_needs_delay(&prefs, "", 0));
-        let screen = include_str!("../../src/mainConfig.js");
-        let button = &screen[screen.find("function initializeDnsLevelButton").unwrap()..];
-        assert!(button.find("invoke('get_delay_time_out')").unwrap() < button.find("'Request less strict'").unwrap());
         apply_preference(&mut prefs, DNS_LENIENT_UNLOCKED, json!(true));
         assert!(!lenient_needs_delay(&prefs, "", 1000));
         apply_preference(&mut prefs, PROTECTIVE_DNS_KEY, json!(true));
@@ -5319,7 +5379,6 @@ mod tests {
         assert!(is_overlay_label(&overlay_label(2)));
         assert!(!is_overlay_label("main"));
         assert!(!is_overlay_label(&format!("{CONFIRM_DIALOG_LABEL}-1")));
-        assert!(!is_overlay_label(&format!("{DNS_DIALOG_LABEL}-1")));
     }
 
     #[test]
@@ -5350,8 +5409,7 @@ mod tests {
         let (url, _) = dialog_page("confirm", Some("overlayTimeout"), None, Some(30_000)).unwrap();
         assert_eq!(url, "confirmDialog.html?key=overlayTimeout&displayName=&target=30000");
 
-        let (url, label) = dialog_page("dns", None, None, None).unwrap();
-        assert_eq!((url.as_str(), label), ("dnsConfirmationModal.html", DNS_DIALOG_LABEL));
+        assert!(dialog_page("dns", None, None, None).is_err());
 
         assert!(dialog_page("confirm", None, None, None).is_err());
         assert!(dialog_page("confirm", Some("  "), None, None).is_err());
@@ -5374,7 +5432,7 @@ mod tests {
     fn only_dialog_windows_count_as_dialogs() {
         assert!(is_dialog_label("confirmDialog"));
         assert!(is_dialog_label("confirmDialog-7"));
-        assert!(is_dialog_label("dnsDialog-2"));
+        assert!(!is_dialog_label("dnsDialog-2"));
         assert!(!is_dialog_label("main"));
         assert!(!is_dialog_label(OVERLAY_LABEL));
         assert!(!is_dialog_label(&overlay_label(1)));

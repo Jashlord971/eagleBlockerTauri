@@ -61,6 +61,73 @@ async function screen(preferences = {}, answers = {}) {
     return { element, toggle, called };
 }
 
+async function settingsScreen({ strict = false, changed = true, unlocked = false, pending = false } = {}) {
+    const choices = ['lenient', 'strict'].map(value => ({
+        value,
+        checked: false,
+        addEventListener(type, listener) { this.choose = listener; },
+    }));
+    const notice = { textContent: '', hidden: true };
+    const calls = [];
+    const invoke = async (name, args = {}) => {
+        calls.push([name, args]);
+        const answers = {
+            is_dns_strict: strict,
+            set_dns_level: changed,
+            read_preference: unlocked,
+            get_change_status: { isChanging: pending },
+        };
+        return answers[name];
+    };
+    const sandbox = {
+        window: { __TAURI__: { tauri: { invoke }, event: { listen() {} } }, addEventListener() {} },
+        document: {
+            querySelectorAll: () => choices,
+            getElementById: id => id === 'dnsLevelNotice' ? notice : null,
+            addEventListener() {},
+        },
+        invoke,
+        setInterval() {},
+    };
+    vm.runInNewContext(read('delaySettings.js').replace('void init();', ''), sandbox);
+    await sandbox.initializeDnsLevel();
+    const choose = async value => {
+        calls.length = 0;
+        await choices.find(choice => choice.value === value).choose();
+        await settle();
+    };
+    const called = name => calls.filter(([call]) => call === name).map(([, args]) => ({ ...args }));
+    return { choices, notice, choose, called };
+}
+
+test('the DNS level lives in Settings and shows less strict by default', async () => {
+    assert.match(read('delaySettings.html'), /name="dnsLevel" value="lenient"/);
+    assert.ok(!read('mainConfig.js').includes('Finish turning on'));
+    assert.ok(!read('mainConfig.js').includes('turn_on_dns'));
+    const shown = await settingsScreen();
+    assert.deepEqual(shown.choices.map(choice => choice.checked), [true, false]);
+});
+
+test('choosing a level saves it without asking anything', async () => {
+    const shown = await settingsScreen();
+    await shown.choose('strict');
+    assert.deepEqual(shown.called('set_dns_level'), [{ isStrict: true }]);
+    assert.deepEqual(shown.called('open_dialog'), []);
+});
+
+test('loosening that has to wait opens the delay dialog and stays strict', async () => {
+    const shown = await settingsScreen({ strict: true, changed: false });
+    await shown.choose('lenient');
+    assert.deepEqual(shown.called('set_dns_level'), [{ isStrict: false }]);
+    assert.equal(shown.called('open_dialog')[0].key, 'dnsLenient');
+    assert.deepEqual(shown.choices.map(choice => choice.checked), [false, true]);
+});
+
+test('a waiting or finished delay is explained', async () => {
+    assert.match((await settingsScreen({ strict: true, pending: true })).notice.textContent, /waiting/);
+    assert.match((await settingsScreen({ strict: true, unlocked: true })).notice.textContent, /delay has passed/);
+});
+
 test('the main screen has one switch for content protection and DNS', () => {
     const page = read('index.html');
     assert.ok(!page.includes('id="enableProtectiveDNS"'));
@@ -68,11 +135,12 @@ test('the main screen has one switch for content protection and DNS', () => {
     assert.match(page, /id="dnsButton"/);
 });
 
-test('turning it on asks for the DNS level', async () => {
+test('turning it on does so at once, with no level dialog', async () => {
     const shown = await screen();
     assert.equal(shown.element('content').checked, false);
     await shown.toggle();
-    assert.deepEqual(shown.called('open_dialog'), ['dns']);
+    assert.equal(shown.called('turn_on_content_protection').length, 1);
+    assert.deepEqual(shown.called('open_dialog'), []);
 });
 
 test('turning it on without Settings and App Protection explains why not', async () => {
@@ -93,15 +161,15 @@ test('turning it off when both are on asks for one change', async () => {
 test('DNS left on by itself still shows as on and can be turned off', async () => {
     const shown = await screen({ dns: true });
     assert.equal(shown.element('content').checked, true);
-    assert.equal(shown.element('settingsButton').textContent, 'Finish turning on');
+    assert.equal(shown.element('settingsButton').textContent, undefined);
     await shown.toggle();
     assert.deepEqual(shown.called('turn_off_without_delay'), ['dns']);
 });
 
-test('content protection left on without DNS offers to finish', async () => {
+test('content protection left on without DNS shows as on with no extra button', async () => {
     const shown = await screen({ content: true });
     assert.equal(shown.element('content').checked, true);
-    assert.equal(shown.element('settingsButton').textContent, 'Finish turning on');
+    assert.equal(shown.element('settingsButton').textContent, undefined);
 });
 
 test('once the delay has passed, flipping it removes the protection', async () => {
@@ -109,8 +177,4 @@ test('once the delay has passed, flipping it removes the protection', async () =
     assert.equal(shown.element('settingsButton').textContent, 'Remove lock');
     await shown.toggle();
     assert.deepEqual(shown.called('stop_settings_and_app_protection'), [undefined]);
-});
-
-test('the DNS dialog turns on the whole of content protection', () => {
-    assert.match(read('dnsConfirmationModal.js'), /invoke\('turn_on_content_protection', \{isStrict\}\)/);
 });

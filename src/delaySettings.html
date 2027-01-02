@@ -220,6 +220,16 @@
 </div>
 
 <div class="modal-content">
+    <h2>DNS filtering level</h2>
+    <p>Used by Content Protection. Both levels block adult content and enforce safe search. Going from Strict to Less strict while protection is on goes through the delay, or your accountability partner.</p>
+    <div class="radio-group">
+        <label class="radio-option"><input type="radio" name="dnsLevel" value="lenient">Less strict</label>
+        <label class="radio-option"><input type="radio" name="dnsLevel" value="strict">Strict</label>
+    </div>
+    <p id="dnsLevelNotice" hidden></p>
+</div>
+
+<div class="modal-content">
     <div class="switch-row">
         <h2>Block new installations</h2>
         <label class="switch">

@@ -70,7 +70,7 @@ function withEdit(account, edits, edit) {
 function currentValue(settings, edit) {
     const onOff = value => (value ? 'On' : 'Off');
     if (edit.type === 'switch') return onOff(settings[edit.key]);
-    if (edit.type === 'strictDns') return settings.dnsStrict === false ? 'Standard' : 'Strict';
+    if (edit.type === 'strictDns') return settings.dnsStrict === true ? 'Strict' : 'Standard';
     if (edit.type === 'delay') return duration(settings.delayTimeOut ?? 180000);
     if (edit.type === 'overlayTimeout') return duration(settings.overlayTimeout ?? 7000);
     return settings.overlayMessage || 'the default message';
@@ -220,7 +220,7 @@ function createMenteeEditor({ root, person, invoke, say, current = () => true })
         switchRow('Block new installations', NEW_INSTALLS_KEY, false);
         if (settings[CONTENT_KEY]) {
             add('strictDns', row('DNS filtering', select([['true', 'Strict'], ['false', 'Standard']],
-                settings.dnsStrict !== false, value => edit({ type: 'strictDns', strict: value === 'true' }))));
+                settings.dnsStrict === true, value => edit({ type: 'strictDns', strict: value === 'true' }))));
         }
         const delay = settings.delayTimeOut ?? 180000;
         const delays = [...new Set([...menteeDelays, delay])].sort((a, b) => a - b);

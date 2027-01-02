@@ -51,7 +51,7 @@ fn local_setting(preferences: &Map<String, Value>, key: &str) -> Value {
     match key {
         DELAY => json!(service::delay_of(Some(preferences))),
         OVERLAY => json!(overlay_guard::timeout_from(preferences)),
-        _ => json!(preferences.get(key).and_then(Value::as_bool).unwrap_or(key == crate::DNS_STRICT)),
+        _ => json!(preferences.get(key).and_then(Value::as_bool).unwrap_or(false)),
     }
 }
 

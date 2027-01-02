@@ -342,6 +342,51 @@ async function initializeChangeApproval(){
     });
 }
 
+async function initializeDnsLevel(){
+    const choices = Array.from(document.querySelectorAll('input[name="dnsLevel"]'));
+    const notice = document.getElementById('dnsLevelNotice');
+    if(!choices.length || !notice){
+        return;
+    }
+
+    const say = text => {
+        notice.textContent = text;
+        notice.hidden = !text;
+    };
+
+    const refresh = async () => {
+        const isStrict = await invoke('is_dns_strict').catch(() => false);
+        choices.forEach(choice => { choice.checked = choice.value === (isStrict ? 'strict' : 'lenient'); });
+        if(!isStrict){
+            say('');
+            return;
+        }
+        if(await invoke('read_preference', {key: 'dnsLenientUnlocked'})){
+            say('The delay has passed. Choose Less strict to switch.');
+            return;
+        }
+        const status = await invoke('get_change_status', {settingId: 'dnsLenient'});
+        say(status.isChanging ? 'Less strict is waiting for the delay.' : '');
+    };
+
+    await refresh();
+    window.__TAURI__.event.listen('preferences-updated', refresh);
+
+    choices.forEach(choice => choice.addEventListener('change', async () => {
+        try{
+            const changed = await invoke('set_dns_level', {isStrict: choice.value === 'strict'});
+            await refresh();
+            if(!changed){
+                await invoke('open_dialog', {kind: 'confirm', key: 'dnsLenient', displayName: '', title: 'Delay Status'});
+            }
+        }
+        catch(error){
+            await refresh();
+            say(String(error));
+        }
+    }));
+}
+
 async function initializeBlockSwitch(key){
     const toggle = document.getElementById(key);
     if(!toggle){
@@ -431,6 +476,7 @@ async function init(){
     initializeConfirmButton(confirmBtn);
     window.__TAURI__.event.listen('timer-updated', () => window.location.reload());
     void initializeOverlayTimeout();
+    void initializeDnsLevel();
     void initializeBlockSwitch(NEW_INSTALLS_KEY);
     void initializeBlockSwitch(BLOCK_VMS_KEY);
     void initializeChangeApproval();
