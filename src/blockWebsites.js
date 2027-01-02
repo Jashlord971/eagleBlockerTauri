@@ -26,6 +26,12 @@ function showWholeSiteWarning(value) {
     warning.style.display = warning.textContent ? 'block' : 'none';
 }
 
+function showModalError(message) {
+    const problem = document.getElementById('modal-error');
+    problem.textContent = message || '';
+    problem.style.display = message ? 'block' : 'none';
+}
+
 function dedupeBlockedWebsites(blockedWebsites = []) {
     const byKey = new Map();
     for (const raw of blockedWebsites) {
@@ -59,11 +65,15 @@ function init(){
         addBtn.addEventListener('click', () => {
             input.value = '';
             showWholeSiteWarning('');
+            showModalError('');
             modal.style.display = 'flex';
             input.focus();
         });
 
-        input.addEventListener('input', () => showWholeSiteWarning(input.value));
+        input.addEventListener('input', () => {
+            showWholeSiteWarning(input.value);
+            showModalError('');
+        });
 
         cancelBtn.addEventListener('click', () => closeModal(modal));
 
@@ -302,7 +312,7 @@ async function addToBlockListsForWebsites(modal, domain) {
         })
         .catch((error) => {
             console.error(error);
-            alert(error === "invalid website"
+            showModalError(error === "invalid website"
                 ? "Please enter a valid website domain (e.g., example.com)."
                 : String(error).includes("whitelist")
                     ? String(error)

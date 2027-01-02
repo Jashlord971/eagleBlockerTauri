@@ -108,23 +108,28 @@ window.addEventListener('DOMContentLoaded', () => {
     const cancelBtn = document.getElementById('cancel-btn');
     const addBtn = document.getElementById('add-btn');
     const close = () => { modal.style.display = 'none'; };
+    const problem = document.getElementById('modal-error');
+    const showProblem = message => {
+        problem.textContent = message || '';
+        problem.style.display = message ? 'block' : 'none';
+    };
 
     addBtn.addEventListener('click', () => {
         input.value = '';
+        showProblem('');
         modal.style.display = 'flex';
         input.focus();
     });
+    input.addEventListener('input', () => showProblem(''));
     cancelBtn.addEventListener('click', close);
     saveBtn.addEventListener('click', () => {
         const value = input.value.trim();
         if (!value) return;
         showNotice('');
+        showProblem('');
         whitelistSite(value)
             .then(close)
-            .catch(error => {
-                close();
-                showNotice(friendlyError(error));
-            });
+            .catch(error => showProblem(friendlyError(error)));
     });
 
     listen('block-data-updated', () => renderTable());
