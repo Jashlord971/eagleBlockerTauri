@@ -222,21 +222,46 @@ function renderTable() {
     return readLimits().then(renderRows).catch(error => console.error('Failed to render limits:', error));
 }
 
-function limitSelected(selected, limit) {
-    return selected.reduce(
-        (done, app) => done.then(() => invoke('set_app_limit', { processName: app.processName, displayName: app.displayName, ...limit })),
-        Promise.resolve()
-    ).then(() => renderTable());
+function limitApp(app, limit) {
+    return invoke('set_app_limit', { processName: app.processName, displayName: app.displayName, ...limit })
+        .then(() => renderTable());
+}
+
+function showPickerStep(step) {
+    ['appPickStep', 'appLimitStep'].forEach(id => {
+        document.getElementById(id).style.display = id === step ? 'block' : 'none';
+    });
+}
+
+function openLimitStep(app, close) {
+    document.getElementById('newLimitTitle').textContent = `Daily limit for ${app.displayName}`;
+    const read = limitFields(document.getElementById('newLimitFields'), 60, ALL_DAYS);
+    document.getElementById('saveNewLimitBtn').onclick = () => {
+        const limit = read();
+        if (!limit) return;
+        limitApp(app, limit)
+            .then(close)
+            .catch(error => showNotice(String(error)));
+    };
+    showPickerStep('appLimitStep');
 }
 
 function openAppPicker() {
     const modal = document.getElementById('appSelectionModal');
     const tbody = document.getElementById('appList');
     const searchInput = document.getElementById('appSearchInput');
-    const addButton = document.getElementById('blockSelectedBtn');
-    const read = limitFields(document.getElementById('newLimitFields'), 60, ALL_DAYS);
+    const confirmButton = document.getElementById('confirmAppBtn');
     const close = () => { modal.style.display = 'none'; };
+    let chosen = null;
 
+    showNotice('');
+    showPickerStep('appPickStep');
+    confirmButton.disabled = true;
+    confirmButton.onclick = () => { if (chosen) openLimitStep(chosen, close); };
+    document.getElementById('backToAppsBtn').onclick = () => {
+        showNotice('');
+        showPickerStep('appPickStep');
+    };
     tbody.innerHTML = '<tr><td colspan="2" style="text-align: center; padding: 20px;">Loading apps...</td></tr>';
     modal.style.display = 'block';
 
@@ -254,11 +279,15 @@ function openAppPicker() {
                 const row = document.createElement('tr');
                 const selectCell = document.createElement('td');
                 selectCell.style.padding = '10px';
-                const checkbox = document.createElement('input');
-                checkbox.type = 'checkbox';
-                checkbox.dataset.processName = app.processName;
-                checkbox.dataset.displayName = app.displayName;
-                selectCell.appendChild(checkbox);
+                const choice = document.createElement('input');
+                choice.type = 'radio';
+                choice.name = 'appToLimit';
+                choice.checked = chosen === app;
+                choice.onchange = () => {
+                    chosen = app;
+                    confirmButton.disabled = false;
+                };
+                selectCell.appendChild(choice);
                 const nameCell = document.createElement('td');
                 nameCell.appendChild(createAppIcon(app));
                 nameCell.appendChild(document.createTextNode(app.displayName || 'Unknown App'));
@@ -275,16 +304,6 @@ function openAppPicker() {
         searchInput.oninput = () => {
             const keyword = searchInput.value.toLowerCase();
             draw(available.filter(app => app.displayName && app.displayName.toLowerCase().includes(keyword)));
-        };
-
-        addButton.onclick = () => {
-            const limit = read();
-            if (!limit) return;
-            const selected = Array.from(tbody.querySelectorAll('input[type="checkbox"]:checked'))
-                .map(box => ({ processName: box.dataset.processName, displayName: box.dataset.displayName }));
-            limitSelected(selected, limit)
-                .then(close)
-                .catch(error => showNotice(String(error)));
         };
     });
 
