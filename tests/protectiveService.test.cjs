@@ -14,9 +14,15 @@ test('Protective Service is the first switch on the main screen', () => {
 
 test('the other switches check for the service before turning on', () => {
     const screen = read('mainConfig.js');
-    for (const input of ['contentSwitch', 'watchdogSwitch', 'screenSwitch']) {
+    for (const input of ['contentSwitch', 'screenSwitch']) {
         assert.ok(screen.includes(`withProtectiveService(${input},`), input);
     }
+});
+
+test('Settings and App Protection turns on without asking for the service first', () => {
+    const screen = read('mainConfig.js');
+    assert.ok(!screen.includes('withProtectiveService(watchdogSwitch,'));
+    assert.match(screen, /void invoke\('start_watchdog'\)/);
 });
 
 test('the override instructions name the account and the 3 day limit', () => {
